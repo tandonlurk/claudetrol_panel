@@ -1,20 +1,23 @@
 # Claudetrol security review
 
-- **Date:** 2026-12-04 (server review, F1–F13); 2026-12-05 (`web/` review, F14–F17; re-verification of F1–F17 against the fixes, and new findings F18–F21; in round 2, an independent review of B-front's round-1 `web/` changes, F22–F24)
+- **Date:** 2026-12-04 (server review, F1–F13); 2026-12-05 (`web/` review, F14–F17; re-verification of F1–F17 against the fixes, and new findings F18–F21; in round 2, an independent review of B-front's round-1 `web/` changes, F22–F24; then a re-verification of F14–F24 against round 2's fixes, and a review of the new round-2 work, F25–F28)
 - **Scope:**
   - Server review: `server/src/*.ts`, `hooks/claudetrol-hook.sh`, `scripts/install-hooks.ts`. Also read for context: `AGENTS.md`, `docs/PROTOCOL.md`, `shared/src/protocol.ts`, `server/src/types.ts`, `web/vite.config.ts`, `web/src/lib/ansi.ts`, `web/src/views/TerminalView.tsx`, `web/index.html`.
   - `web/` review: everything under `web/src`, plus `web/index.html`, `web/public/manifest.webmanifest`, `web/vite.config.ts` and the production build in `web/dist`.
+  - Round 2's re-verification: the round-2 changes in `server/`, `scripts/` and `web/` (`git diff 1d522bb 5b5de33`), and P6–P8 in `docs/PROTOCOL.md`.
 - **Code state:** the server review used the working tree at 18:30 on 2026-12-04 (newest source change 18:14). The `web/` review used the tree at 06:30 on 2026-12-05, before any B-front change. Other groups were still editing, so line numbers may drift.
   - The re-verification (2026-12-05) used server files last changed at 06:28 (`hooks/claudetrol-hook.sh` 06:13, `scripts/install-hooks.ts` 06:25), and the `web/` tree with B-front's changes as of 07:10.
   - The round-2 independent review (§3.6) used commit `1d522bb`. Its links point at the working tree, where the cited lines hadn't moved.
+  - Round 2's re-verification (§3.7) used commit `5b5de33`. Its notes, and F25–F28, give line numbers at that commit. Round 3 (status colours and the layout view) began changing `server/` and `web/` after that commit, so some of those lines have since moved. Round 3 isn't covered by this review.
   - The "Where" lines in each original finding point at the code as it was reviewed. The re-verification notes point at the fixed code.
-- **Independence.** No agent was running B-front, so the reviewer took that role too, after the `web/` review. Any `web/` change made after 06:30 on 2026-12-05 was written by the reviewer, and someone else should review it. That includes F16's client half and the multi-line confirm for F9. In round 2, a separate reviewer agent did that review (§3.6, F22–F24).
+- **Independence.** No agent was running B-front, so the reviewer took that role too, after the `web/` review. Any `web/` change made after 06:30 on 2026-12-05 was written by the reviewer, and someone else should review it. That includes F16's client half and the multi-line confirm for F9. In round 2, a separate reviewer agent did that review (§3.6, F22–F24). It wrote no code: R2-server-core, R2-server-ws and R2-web made round 2's fixes, and the reviewer re-verified them (§3.7).
 - **Method:** a read-only code review, the existing test suite, and live tests against an isolated tmux server (`tmux -L ct-sec`) with a temporary `CLAUDETROL_CONFIG_DIR`. During the review:
   - no existing file was modified;
   - cloudflared was never launched;
   - the default tmux server, `~/.claude` and `~/.config/claudetrol` were never touched.
   - The re-verification used `tmux -L ct-rev`, port 7790, and temporary `CLAUDETROL_CONFIG_DIR`, `HOME` and `CLAUDETROL_SETTINGS_PATH` directories (§3.5).
   - The round-2 review used `tmux -L ct-rev2`, port 7791, and a temporary `CLAUDETROL_CONFIG_DIR` (§3.6).
+  - Round 2's re-verification used the same tmux server and port, temporary `CLAUDETROL_CONFIG_DIR`, `HOME` and `CLAUDETROL_SETTINGS_PATH` directories, and headless Chrome with a temporary profile (§3.7). Apart from this document, the only thing it changed in the repo was the build output in `web/dist`, rebuilt with `npm run build` as the coordinator allowed.
 - **Threat model.**
   - **Primary:** a remote attacker who knows the `*.trycloudflare.com` URL but not the token.
   - **Secondary (local):**
@@ -25,21 +28,16 @@
 ## 1. Bottom line
 
 > [!IMPORTANT]
-> **After the fixes (re-verified 2026-12-05).** All thirteen server findings, F1–F13, are fixed. Every original live test that could be re-run now gives the safe result. The suite passes (15 files, 340 tests), and the typecheck is clean (§3.5).
+> **After round 2 (re-verified 2026-12-05, commit `5b5de33`).** Every finding is fixed, except F18, which is partly fixed, and the new F28, which is open. A few parts were deferred on purpose; they are listed in §7.1. Nothing needs fixing before a test on a real phone. The suite passes (server: 17 files, 386 tests; `web/`: 7 files, 60 tests), the typecheck is clean, and the production build has no mock code (§3.7).
 >
-> Still open:
-> - **F18 (new, Low).** A program listening on another loopback port receives the browser's loopback `ct_auth` cookie. It can replay that cookie from a script with a forged Origin. F1's fix only stops the cookie being used inside the browser.
->   - This is now the only way to run commands without credentials.
->   - It needs a local attacker who can't read the config dir, such as another macOS user.
-> - **F19 and F20 (new, Low).** Availability regressions introduced by the fixes:
->   - a server started as a background job stops at the first keystroke in its terminal;
->   - a history reply over 16 MiB drops a client that is reading normally.
-> - **F14, F15 and F17 (`web/`).** Fixes are requested but not applied yet.
-> - **F16.** The client half is done, and was reviewed independently in round 2 (§3.6). The server still doesn't clear a wrong cookie on 401.
-> - **F21.** Small Info items from the re-verification.
-> - **F22–F24 (new, round 2).** The independent review of F16's client half and F9's multi-line confirm (§3.6) found them correct against P3–P5: no stuck state, no leaked retry, no double send by the confirm, and nothing left behind after sign-out. It found:
->   - **F22 (Low):** after "Send N lines", the quick keys slide under the finger, so a double tap can type `3` or Ctrl-C into the pane;
->   - **F23 and F24 (Info):** accessibility, and smaller notes such as a held Ctrl+Enter passing the confirm.
+> Still open, none of it blocking:
+> - **F18 (Low), partly fixed.** Sessions signed in on this Mac now end after 1 hour idle or 12 hours, and with `--tunnel` the "Open on this Mac" link is printed only on request. Within that window, a program listening on another loopback port can still harvest the cookie and replay it. The complete fix is deferred.
+> - **F28 (new, Info), open.** Unicode bidi controls in pane titles, directory names and terminal output can reorder the text the phone shows, as in Trojan Source.
+> - **Deferred** (§7.1): F20's edge cases, four F21 items, tying "Checking…" to the real check, tmux older than 3.0, and two checks that need a real iPhone: sign-out under WebKit, and the home-screen app's cookies. §7.1 also lists an optional wording change (F25) and a server test that's sensitive to timing.
+>
+> New in round 2, and fixed: **F27 (Low before the fix):** a directory name could forge records in the pane list, for example a fake Claude pane that types into a shell. **F25 and F26 (Info):** slow history pulls; and held screens, subscribe bursts, cancelled history and long titles in `ws.ts`.
+
+**After round 1's fixes (re-verified 2026-12-05, before round 2).** F1–F13 were fixed, and the suite passed (15 files, 340 tests; §3.5). Still open then: F18; F19 and F20, availability regressions introduced by the fixes; F14, F15 and F17 in `web/`; F16's server half; the F21 items; and F22–F24, from the independent review of round 1's `web/` changes (§3.6). Round 2 closed or narrowed all of them.
 
 **Original bottom line (2026-12-04, before the fixes).** I found no way past authentication for the remote attacker:
 - The token is 256-bit and compared in constant time. The cookie was an HMAC of the token; since F6's fix it's a random per-login session.
@@ -63,7 +61,7 @@ The four `web/` findings (F14–F17) are about whether the phone shows the truth
 - **F14:** a production `?mock=1` link shows fake permission prompts on the real origin.
 - **F15:** terminal output can plant live links with fake text, or hide text from the phone.
 
-Status is as of the re-verification on 2026-12-05. The "Where" column gives the lines at review time.
+Status is as of round 2's re-verification on 2026-12-05 (§3.7). The "Where" column gives the lines at review time; for F25–F28, the lines at commit `5b5de33`.
 
 | # | Severity | Status | Finding | Where |
 |---|---|---|---|---|
@@ -80,37 +78,42 @@ Status is as of the re-verification on 2026-12-05. The "Where" column gives the 
 | F11 | Low | Fixed | Installer: non-atomic write, a lost-update race, and silent replacement of malformed entries | [install-hooks.ts:160](../scripts/install-hooks.ts#L160) |
 | F12 | Info | Fixed | No CSP, and in this app an XSS means code execution | [http.ts:154-157](../server/src/http.ts#L154-L157), [TerminalView.tsx:18](../web/src/views/TerminalView.tsx#L18) |
 | F13 | Info | Fixed | File modes, hook body read before the secret check, LAN bind, resource growth by authenticated clients | [config.ts](../server/src/config.ts), [http.ts:224-229](../server/src/http.ts#L224-L229) |
-| F14 | Low | Open | `?mock=1` works in the production build, so a crafted link shows fake panes and fake permission prompts on the real origin | [main.tsx:40-47](../web/src/main.tsx#L40-L47) |
-| F15 | Low | Open | OSC 8 links in terminal output become live links with spoofable text, and links with other schemes hide their text on the phone | [ansi.ts:82-89](../web/src/lib/ansi.ts#L82-L89), [TerminalView.tsx:16](../web/src/views/TerminalView.tsx#L16), [:64](../web/src/views/TerminalView.tsx#L64) |
-| F16 | Low | Partly fixed | Signed-out handling: a dead cookie is retried every 5 s, there's no sign-out, and 4401 and 429 aren't handled | [store.ts:160-169](../web/src/data/store.ts#L160-L169), [transport.ts:48-49](../web/src/data/transport.ts#L48-L49) |
-| F17 | Info | Open | Debug global, program-controlled pane titles, hard-wired proxy target, Vite dev-server CORS | [data/index.ts:28-30](../web/src/data/index.ts#L28-L30), [vite.config.ts:6](../web/vite.config.ts#L6) |
-| F18 | Low | Open | A program listening on another loopback port can harvest the loopback cookie and replay it with a forged Origin (residual of F1) | [auth.ts:209](../server/src/auth.ts#L209), [ws.ts:273-281](../server/src/ws.ts#L273-L281), [index.ts:136](../server/src/index.ts#L136) |
-| F19 | Low | Open | Regression from F7's fix: a server started as a background job stops at the first keystroke in its terminal | [index.ts:147-150](../server/src/index.ts#L147-L150) |
-| F20 | Low | Open | Regression from F13's fix: one history reply over 16 MiB drops a client that is reading normally | [ws.ts:214-223](../server/src/ws.ts#L214-L223), [:347-351](../server/src/ws.ts#L347-L351) |
-| F21 | Info | Open | Smaller items from the re-verification: SIGHUP cleanup, installer edge cases, link previews using up codes, no absolute session lifetime, and others | see [F21](#f21--smaller-items-from-the-re-verification) |
-| F22 | Low | Open | After "Send N lines", the quick keys slide under the finger, so a double tap types `3` or Ctrl-C into the pane | [Composer.tsx:152](../web/src/controls/Composer.tsx#L152), [:202-229](../web/src/controls/Composer.tsx#L202-L229) |
-| F23 | Info | Open | Accessibility: the rate-limit countdown is re-announced every second, focus falls to `body`, and the confirm buttons are 36 px tall | [ConnectionBanner.tsx:80](../web/src/controls/ConnectionBanner.tsx#L80), [:100-107](../web/src/controls/ConnectionBanner.tsx#L100-L107), [Dashboard.tsx:136-162](../web/src/views/Dashboard.tsx#L136-L162) |
-| F24 | Info | Open (one item fixed) | Smaller notes from the independent review: a held Ctrl+Enter passes the confirm, a double tap sends an extra Enter, sign-out on iOS, and others | see [F24](#f24--smaller-notes-from-the-independent-review) |
+| F14 | Low | Fixed | `?mock=1` works in the production build, so a crafted link shows fake panes and fake permission prompts on the real origin | [main.tsx:40-47](../web/src/main.tsx#L40-L47) |
+| F15 | Low | Fixed | OSC 8 links in terminal output become live links with spoofable text, and links with other schemes hide their text on the phone | [ansi.ts:82-89](../web/src/lib/ansi.ts#L82-L89), [TerminalView.tsx:16](../web/src/views/TerminalView.tsx#L16), [:64](../web/src/views/TerminalView.tsx#L64) |
+| F16 | Low | Fixed | Signed-out handling: a dead cookie is retried every 5 s, there's no sign-out, and 4401 and 429 aren't handled | [store.ts:160-169](../web/src/data/store.ts#L160-L169), [transport.ts:48-49](../web/src/data/transport.ts#L48-L49) |
+| F17 | Info | Fixed | Debug global, program-controlled pane titles, hard-wired proxy target, Vite dev-server CORS | [data/index.ts:28-30](../web/src/data/index.ts#L28-L30), [vite.config.ts:6](../web/vite.config.ts#L6) |
+| F18 | Low | Partly fixed | A program listening on another loopback port can harvest the loopback cookie and replay it with a forged Origin (residual of F1) | [auth.ts:209](../server/src/auth.ts#L209), [ws.ts:273-281](../server/src/ws.ts#L273-L281), [index.ts:136](../server/src/index.ts#L136) |
+| F19 | Low | Fixed | Regression from F7's fix: a server started as a background job stops at the first keystroke in its terminal | [index.ts:147-150](../server/src/index.ts#L147-L150) |
+| F20 | Low | Fixed (edge cases open) | Regression from F13's fix: one history reply over 16 MiB drops a client that is reading normally | [ws.ts:214-223](../server/src/ws.ts#L214-L223), [:347-351](../server/src/ws.ts#L347-L351) |
+| F21 | Info | Fixed (four items deferred) | Smaller items from the re-verification: SIGHUP cleanup, installer edge cases, link previews using up codes, no absolute session lifetime, and others | see [F21](#f21--smaller-items-from-the-re-verification) |
+| F22 | Low | Fixed | After "Send N lines", the quick keys slide under the finger, so a double tap types `3` or Ctrl-C into the pane | [Composer.tsx:152](../web/src/controls/Composer.tsx#L152), [:202-229](../web/src/controls/Composer.tsx#L202-L229) |
+| F23 | Info | Fixed | Accessibility: the rate-limit countdown is re-announced every second, focus falls to `body`, and the confirm buttons are 36 px tall | [ConnectionBanner.tsx:80](../web/src/controls/ConnectionBanner.tsx#L80), [:100-107](../web/src/controls/ConnectionBanner.tsx#L100-L107), [Dashboard.tsx:136-162](../web/src/views/Dashboard.tsx#L136-L162) |
+| F24 | Info | Fixed, except "Checking…" and two iPhone checks | Smaller notes from the independent review: a held Ctrl+Enter passes the confirm, a double tap sends an extra Enter, sign-out on iOS, and others | see [F24](#f24--smaller-notes-from-the-independent-review) |
+| F25 | Info | Fixed (trade-offs accepted) | Round 2: a history reply of up to 8 MiB on a slow link tripped the app's own 45 s silence watchdog and 20 s ack timeout, so slow pulls reconnected or failed | [store.ts:30](../web/src/data/store.ts#L30), [:312](../web/src/data/store.ts#L312), [:335](../web/src/data/store.ts#L335), [:512-521](../web/src/data/store.ts#L512-L521) |
+| F26 | Info | Fixed | Round 2: held-back screens were never resent, subscribe bursts weren't held back, queued history ran for closed sockets, and titles had no length cap | [ws.ts:261-285](../server/src/ws.ts#L261-L285), [:370-382](../server/src/ws.ts#L370-L382), [:401-407](../server/src/ws.ts#L401-L407), [tmux.ts:51-57](../server/src/tmux.ts#L51-L57) |
+| F27 | Low | Fixed | Round 2: a directory name holding `\x1f` or a newline could forge or rewrite records in the pane list, for example a fake Claude pane that types into a shell | [tmux.ts:12-20](../server/src/tmux.ts#L12-L20), [:63-99](../server/src/tmux.ts#L63-L99), [:118-128](../server/src/tmux.ts#L118-L128) |
+| F28 | Info | Open | Unicode bidi controls in pane titles, directory names and terminal output can reorder the text the phone shows (Trojan Source) | [PaneCard.tsx:60](../web/src/views/PaneCard.tsx#L60), [:65](../web/src/views/PaneCard.tsx#L65), [FocusView.tsx:111](../web/src/views/FocusView.tsx#L111), [:272](../web/src/views/FocusView.tsx#L272), [ansi.ts:110](../web/src/lib/ansi.ts#L110) |
 
 ## 2. Focus areas at a glance
 
 | Focus area | Status | After the fixes (2026-12-05) | Verdict (2026-12-04) | Findings |
 |---|---|---|---|---|
-| Auth bypass: the `/auth` token flow, the cookie, timing-safe compares | Fixed | Random per-login sessions bound to the Host, with logout and idle expiry. Links carry one-time 10-minute codes, never the token. Small leftovers in F21. | No bypass: 256-bit token, constant-time compares, HMAC cookie. The weak spots are how long credentials live and where they get exposed. | F6, F7 |
-| Rate-limit evasion via `cf-connecting-ip` / `x-forwarded-for` | Fixed | Valid credentials skip the limiter and wrong cookies count. The table is bounded, IPv6 is keyed by /64, and `cf-connecting-ip` is trusted only from loopback peers. | Can't be spoofed through Cloudflare, and XFF is ignored. IPv6 address rotation evades the per-IP limit, which doesn't matter for brute force. But the limiter is itself a DoS vector and a lockout tool. | F4, F5 |
-| WebSocket origin and cookie checks, cross-site WebSocket hijacking | Partly fixed | The Origin must equal the Host, and the Host is allow-listed. But a program listening on another loopback port receives the loopback cookie and can replay it with a forged Origin (F18). | Remote origins are refused, but **any loopback origin on any port is accepted**. | F1, F10 |
+| Auth bypass: the `/auth` token flow, the cookie, timing-safe compares | Fixed | Random per-login sessions bound to the Host, with logout, idle expiry and, since round 2, an absolute lifetime: 30 days, or 12 hours (1 hour idle) for sessions signed in on this Mac. A request without a Host matches no session. Links carry one-time 10-minute codes, never the token. Deferred: a link-preview-safe `/auth` (F21). | No bypass: 256-bit token, constant-time compares, HMAC cookie. The weak spots are how long credentials live and where they get exposed. | F6, F7, F18, F21 |
+| Rate-limit evasion via `cf-connecting-ip` / `x-forwarded-for` | Fixed | Valid credentials skip the limiter and wrong cookies count. The table is bounded, IPv6 is keyed by /64, and `cf-connecting-ip` is trusted only from loopback peers. Since round 2 a bare `/auth` isn't counted, and a 401 or 429 to a request with a wrong `ct_auth` clears it, so a stale cookie counts once (F16, F21). | Can't be spoofed through Cloudflare, and XFF is ignored. IPv6 address rotation evades the per-IP limit, which doesn't matter for brute force. But the limiter is itself a DoS vector and a lockout tool. | F4, F5, F16 |
+| WebSocket origin and cookie checks, cross-site WebSocket hijacking | Partly fixed | The Origin must equal the Host, and the Host is allow-listed. But a program listening on another loopback port receives the loopback cookie and can replay it with a forged Origin (F18). Since round 2 such a session lasts at most 12 hours (1 hour idle), and a refused upgrade no longer renews it; replay within that window still works. | Remote origins are refused, but **any loopback origin on any port is accepted**. | F1, F10, F18 |
 | `/api/hook` reachable through the tunnel | Fixed | `/api/hook` is served only on a 0600 Unix socket, and over TCP it's 404. The hook never uses TCP. | Blocked: `cf-*` or XFF headers → 403, loopback peers only, and the secret is required. The hook *client* leaks to a stale port. | F3, F10 |
 | Static file path traversal | No finding | Re-checked after the fixes (R24): nothing outside `web/dist` is served. | Not exploitable. | — |
 | tmux argument injection (pane ids, key names, input text) | Fixed | A trailing `;` is escaped, pane ids and key names are strict, and control characters are stripped. | None today: argv only, `--` before text, allow-lists, known-pane check. tmux eats a trailing `;`, and control characters pass through. | F8, F9 |
-| DoS: large messages, many subscriptions, slow clients | Partly fixed | Unauthenticated work is cheap and bounded, and queues and buffers are capped. Two regressions: a backgrounded server stops on a keystroke (F19), and a history reply over 16 MiB drops the client (F20). | Bounded for authenticated clients. Unauthenticated CPU use is the weak point. | F4, F13 |
-| Secrets in logs, argv, the Referer header, `runtime.json` | Fixed | Only one-time codes are printed, and SIGINT and SIGTERM remove `runtime.json`. Single-line input still passes through tmux argv (F13, accepted). | The hook secret is not in argv, requests aren't logged, and `no-referrer` is set. The token is printed and sits in URLs, and `runtime.json` outlives the server. | F3, F7, F13 |
-| Hook script injection, and the installer's edits to `settings.json` | Fixed | The hook runs a 0500 copy in the 0700 config dir, and the installer writes atomically. Two cosmetic edge cases remain (F21). | The script validates its inputs and the installer quotes the path correctly. The problems are where the script lives and the non-atomic write. | F2, F11 |
-| `web/`: server- and terminal-derived strings in the DOM (title, cwd, command, event messages, ack errors, `document.title`, ANSI output with OSC 8 links) | Open | Unchanged; F15's fix isn't applied. | Only terminal output becomes HTML, through ansi_up with escaping; everything else is React text. No XSS. OSC 8 links are live, and can hide text. Pane titles are program-controlled. | F15, F17 |
-| `web/`: `dangerouslySetInnerHTML` | Open | Unchanged (F15). | Two sinks, both fed by `renderAnsiLines` with `escape_html = true`. | F15 |
-| `web/`: `?mock=1` and crafted links | Open | Unchanged (F14). The new `signedOut=1` and `limited=1` mock flags are reachable in production too. | The mock ships in the production build and runs from a link. Hash routes only select known panes. | F14 |
-| `web/`: localStorage, sessionStorage, PWA and service-worker caching | Fixed | Still no web storage or service worker. Signing out, or being signed out, now clears panes, scrollback, drafts and toasts; round 2 confirmed it live (W22). | No web storage, no IndexedDB, no service worker. Drafts live in memory, but stay there after the session ends. | F16 |
-| `web/`: Vite proxy config | Open | The dev proxy still works under F1's check (W12, W13). The dev server's CORS is unchanged (F17). | Keeps `Host` (no `changeOrigin`), so F1's strict check holds in dev. The target is hard-wired; the dev server's CORS lets other localhost ports read the app's source. | F17 |
-| `web/`: sign-out, signed-out handling and the multi-line confirm (round 2) | Open | Correct against P3–P5, with no stuck state, leaked retry or double send (§3.6). A double tap after "Send N lines" can land on a quick key (F22). Accessibility and smaller notes in F23 and F24. | Not reviewed then: written on 2026-12-05. | F22, F23, F24 |
+| tmux pane-list parsing (round 2) | Fixed | tmux replaces control characters in the four text fields, and the parser accepts only records framed by a random per-call nonce, with validated fixed fields and duplicate ids dropped. A directory name can no longer forge pane records (F27). | Missed: the parser split on `\n` and `\x1f`, and a directory name can hold both. | F27 |
+| DoS: large messages, many subscriptions, slow clients | Fixed | Unauthenticated work is cheap and bounded, and queues and buffers are capped. Round 2 fixed both regressions: the server never reads its terminal (F19), and a history reply is trimmed to 8 MiB, while only a client's own backlog can get it dropped (F20). Held screens are resent once a backlog drains (F26), and slow history pulls finish (F25). Edge cases are in §7.1. | Bounded for authenticated clients. Unauthenticated CPU use is the weak point. | F4, F13, F19, F20, F25, F26 |
+| Secrets in logs, argv, the Referer header, `runtime.json` | Fixed | Only one-time codes are printed, and SIGINT, SIGTERM and, since round 2, SIGHUP remove `runtime.json` and the hook socket. Single-line input still passes through tmux argv (F13, accepted). | The hook secret is not in argv, requests aren't logged, and `no-referrer` is set. The token is printed and sits in URLs, and `runtime.json` outlives the server. | F3, F7, F13, F21 |
+| Hook script injection, and the installer's edits to `settings.json` | Fixed | The hook runs a 0500 copy in the 0700 config dir, and the installer writes atomically. Since round 2 the installer checks that it can write before changing anything, `--dry-run` writes nothing, and it warns when the hook socket path would be too long. Deferred: the hook still forwards the whole body (F21). | The script validates its inputs and the installer quotes the path correctly. The problems are where the script lives and the non-atomic write. | F2, F11, F21 |
+| `web/`: server- and terminal-derived strings in the DOM (title, cwd, command, event messages, ack errors, `document.title`, ANSI output with OSC 8 links) | Fixed (F28 open) | OSC 8 links are stripped before ansi_up and render as plain text, and ansi_up can't emit a link (F15). Titles are capped at 256 code points, and the tmux target, which a program can't change, now also shows in the focus tab and in toasts (F17, F26). New: bidi controls can reorder the text shown (F28). | Only terminal output becomes HTML, through ansi_up with escaping; everything else is React text. No XSS. OSC 8 links are live, and can hide text. Pane titles are program-controlled. | F15, F17, F26, F28 |
+| `web/`: `dangerouslySetInnerHTML` | Fixed | Still the two sinks fed by `renderAnsiLines` with `escape_html = true`. OSC 8 is stripped first, and `url_allowlist` is an empty null-prototype object, so no `<a>` can come out (F15, V3). | Two sinks, both fed by `renderAnsiLines` with `escape_html = true`. | F15 |
+| `web/`: `?mock=1` and crafted links | Fixed | The mock, its flags and `__ctMock` exist only on the dev server. The production build has no mock code, and `?mock=1`, `signedOut=1` and `limited=1` do nothing there (V1, V2). | The mock ships in the production build and runs from a link. Hash routes only select known panes. | F14 |
+| `web/`: localStorage, sessionStorage, PWA and service-worker caching | Fixed | Still no web storage or service worker. Signing out, or being signed out, now clears panes, scrollback, drafts and toasts; round 2 confirmed it live (W22), and again after its fixes (V13). | No web storage, no IndexedDB, no service worker. Drafts live in memory, but stay there after the session ends. | F16 |
+| `web/`: Vite proxy config | Fixed | The dev proxy still keeps the Host (no `changeOrigin`), so F1's check holds (W12, W13). Since round 2 its port comes from `CLAUDETROL_PORT`, with `strictPort`, and the dev server's CORS is off (F17). | Keeps `Host` (no `changeOrigin`), so F1's strict check holds in dev. The target is hard-wired; the dev server's CORS lets other localhost ports read the app's source. | F17 |
+| `web/`: sign-out, signed-out handling and the multi-line confirm (round 2) | Fixed | Correct against P3–P5, with no stuck state, leaked retry or double send (§3.6). Round 2 fixed F22, F23 and most of F24 (V12, V13). Open: "Checking…" isn't tied to the real check, and two checks need a real iPhone (F24). | Not reviewed then: written on 2026-12-05. | F22, F23, F24 |
 
 ## 3. Method and evidence
 
@@ -123,6 +126,8 @@ Status is as of the re-verification on 2026-12-05. The "Where" column gives the 
 The failure looks flaky, or was caused by the concurrent edits. Keep an eye on it.
 
 **Re-verification (2026-12-05):** 15 files, **340/340 passed**, including that e2e test. The run had `TMUX` unset, and a temporary `HOME`, config dir and settings path. `npm run typecheck` is clean for the server and for `web/`.
+
+**Round 2 (2026-12-05, commit `5b5de33`):** the root `npm test` now runs both suites. Server: 17 files, **386/386 passed**. `web/`: 7 files, **60/60 passed**. `npm run typecheck` is clean. One run by the coordinator, made while the reviewer's live tests were loading the machine, failed `server/test/poller.test.ts` "polls by interest…" (at least 8 polls expected in 300 ms, 7 seen). `poller.ts` and that test haven't changed since `1d522bb`, and the test passed on every rerun. So it's a timing-sensitive test from before round 2, not a regression (§7.1).
 
 ### 3.2 Live tests (isolated)
 
@@ -301,6 +306,46 @@ Every run had 0 CSP violations. The only console messages were Chrome's own "Fai
 
 **Conclusion.** F16's client half and F9's confirm match P3, P4 and P5. Nothing gets stuck, no retry or timer leaks, the confirm never sends twice, and nothing from the old session survives sign-out. The problems found are F22 (Low), and F23 and F24 (Info). None of them blocks a test on a real phone.
 
+### 3.7 Re-verification of round 2 (2026-12-05)
+
+R2-server-core, R2-server-ws and R2-web fixed F14–F24. Round 2 also found and fixed three problems outside the earlier findings (F25–F27). The reviewer re-verified all of it at commit `5b5de33`, against P6–P8 and the real server, and found one new problem (F28). The status of each finding is in §1, and each finding in §4 has a round-2 note.
+
+**Setup.**
+- `tmux -L ct-rev2` with `bash --norc` panes (bash 3.2.57), a window of dense colour output, and a second session grouped with the first.
+- The server from the working tree, whose code was the same as `5b5de33`: `npm start -- --socket ct-rev2 --port 7791 < /dev/null`, with temporary `CLAUDETROL_CONFIG_DIR`, `HOME` and `CLAUDETROL_SETTINGS_PATH` directories. It served the production build from V1.
+- Headless Chrome at 390×844 with touch emulation and a temporary profile, driven over the DevTools protocol. As in §3.6, some runs delayed incoming WebSocket frames by 300 ms inside the page.
+- Node v22.22.3, tmux 3.7, ws 8.23.1, Vite 8.4.1, ansi_up 6.0.6.
+- Cloudflare simulated by setting its headers by hand. cloudflared was never run.
+- Everything was torn down afterwards. Tokens, codes, cookies and the hook secret were redacted from every log.
+
+| ID | Test | Result | Covers |
+|---|---|---|---|
+| V1 | `npm run build` in the repo (allowed in this phase), then grep `web/dist` | One script, `index-BtRhdXOA.js` (287 kB), and the CSS; no mock chunk. 0 hits for `installMock`, `__ctStore`, `__ctMock`, `signedOut=1` and `limited=1`. `url_allowlist=Object.create(null)` is present. Round 3 has since rebuilt `web/dist` | F14, F15, F17 |
+| V2 | the built app in Chrome: `/?mock=1`, `&signedOut=1` and `&limited=1`, signed out and signed in; a pane printing seven OSC 8 lines (https with spoofed text, `file:`, `x:`, BEL, `javascript:`, `id=` parameters, nested); typing a command | The flags do nothing: no `__ctStore` or `__ctMock`, no MOCK strip, and the real signed-out card, or the real panes once signed in. 0 live links. The focus view shows the text of all seven lines, the same as `capture-pane -p`; the dashboard card previews only the newest lines, so it shows the last four. `echo P2WEB_$((6*7))` → `P2WEB_42`, mirrored back | F14, F15 |
+| V3 | `renderAnsiLines` on live, history and no-join captures of those lines; crafted lines; fuzzing | The same text as `capture-pane -p`, with 0 anchors. Crafted `javascript:`, `constructor:`, `__proto__:`, `toString:` and `hasOwnProperty:` links, nested and split, in BEL and ST forms → no `<a`, and the labels are kept. 200,000 random strings never left an `ESC ]8` behind, and 100,000 well-formed link lines kept all their text. Links nested three or more deep lose their escapes (a literal `]` is left) but keep their text | F15 |
+| V4 | `curl` against `/api/session`, `/auth`, `/ws` and `/api/logout` | A wrong or malformed cookie → 401 with `Set-Cookie: ct_auth=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`. No cookie, or only an unrelated one → 401 with no `Set-Cookie`. A loopback sign-in → 303 with `Max-Age=43200`; that cookie sent to `localhost:7791` → 401, and cleared. A WebSocket upgrade with a wrong cookie → 401. A bad code → a 401 page that names `kill -USR1`, with no pid. Logout → 204, cleared | F16, F18, F19 |
+| V5 | ten wrong cookies, an eleventh, then other requests during the wait | The 11th → 429 with `Retry-After: 60`, and the cookie cleared. While limited: the WebSocket → 429, a bad code → 429, and a bare `/auth` → 401, not counted | F16, F21 |
+| V6 | no `Host`; `x-forwarded-proto` and `cf-visitor` from loopback | No Host: HTTP/1.1 → 400 (from Node), HTTP/1.0 → 421, the WebSocket → 421. From loopback, `https` in either header → the cookie gets `; Secure`, and `http` → it doesn't. Non-loopback peers: [http.test.ts:211-222](../server/test/http.test.ts#L211-L222) | F21 |
+| V7 | `npm start … &` in a pty, then a keystroke in that terminal | Still serving: `/healthz` 200, `ps` state `SN`. The printed `kill -USR1 <pid>` printed a fresh, working link. Nothing left after `kill %1` | F19 |
+| V8 | the server in a pty: close the terminal (foreground), and `kill -HUP` (background) | Both removed `runtime.json` and the hook socket, and left no process | F21 |
+| V9 | the installer, with temporary `HOME`, config dir and settings path | A read-only `settings.json` or `.claude` → exit 1 and one line (`… is not writable; nothing was changed.` or `<dir> is not writable, so <file> can't be updated; nothing was changed.`); nothing written. `--dry-run` → exit 0, the JSON printed, no config dir created. A long config dir → a one-line warning that the hook socket path is longer than 103 bytes. Install, then uninstall → `{"theme":"dark"}` again. Already installed, and read-only → exit 0, "Claudetrol hooks already installed in …; refreshed the script copy at …" | F21 |
+| V10 | a pane holding 20,481,651 bytes in 5,007 lines of dense colour (`capture-pane -e -J -S -5000`), pulled as history; then again with the reader paused 3 s | A reply of 8,386,263 bytes (the cap is 8,388,608) with the newest 1,606 lines, then the ack (`ok`) and a pong; no drop. The same with the paused reader. `/healthz` 200 afterwards | F20 |
+| V11 | pane fields: a grouped second session; directory names holding control characters, `\x1f`, and a newline followed by a forged record; a title of 300 × U+1F600; a directory name holding U+202E | 14 rows from `list-panes -a` → 7 unique panes. Control characters → `_` (`\r\x01\x7f\x1b` → `____`), and so are `\x1f` and the newline. The forged record forged nothing: 0 forged or unknown panes, and no control characters left. The title → 256 code points (512 UTF-16 units), with no lone surrogate. U+202E passed unchanged (F28). In Chrome the cards show the `_`, and there's no forged card | F26, F27, F28 |
+| V12 | the composer at 390×844 with frames delayed 300 ms: W19–W21 again, ^C during a slow ack, and an ack held 25 s | Cancel is 71×44 and "Send 3 lines" 105×44. Both status containers stay mounted. Cancel → focus to the textarea, the draft kept. After the tap, the row stays, showing "Sending…", until the ack; once it collapses, the terminal, not a quick key, is under the finger. W19e/f, at the centre and the right edge, double taps 150, 300, 450, 600 and 800 ms apart → one `input`, 0 `keys`. W20: 150 and 300 ms → one send; 700 ms → the input, then an Enter at 764 ms (a deliberate second press). W21: 35 repeats → 0 sends, and the confirm still armed; then one deliberate press → one send. ^C is ignored at 1 s (`aria-disabled`) and sent at 2,679 ms. Ack held 25 s: the row stays until the 20 s ack timeout, then closes and keeps the text, though both lines ran | F22, F24, F25 |
+| V13 | sign-out and the signed-out screens, as in W22–W25 | W22: focus back on Sign out after Cancel. The logout carried Origin `http://127.0.0.1:7791`, `Sec-Fetch-Site: same-origin`, a same-origin Referer and the cookie → 204, cleared; 4401 at 48 ms; the cookie jar empty; 0 requests in 15 s. "Check again" → "Checking…" (`aria-disabled`), focus kept, one request (401). After signing in from another tab, "Check again" → back in without a reload, and the old draft gone. W23: 10 × 401, then 429 with the cookie cleared. "Try again in 59s", `aria-disabled`; the countdown is outside the alert, with 0 live-region changes; 0 requests in 55 s; then one check → 401 → the signed-out card. W24: (a) 4401 at 43 ms, the card at 3,075 ms; (b) the card at 53 ms; (c) "Couldn't sign out: Server unreachable", focus back on Sign out, no close. W25: "Checking…" for about 900 ms, then "Check again" while the check was still held; a second tap sent nothing | F16, F23, F24 |
+| V14 | `npm run typecheck` and `npm test` | Clean; server 17 files, 386/386; `web/` 7 files, 60/60 (§3.1) | all |
+
+Every run had 0 CSP violations. The only console messages were Chrome's own "Failed to load resource" lines for the expected 401, 429 and failed requests.
+
+**Docs.** `AGENTS.md` matches the code, including "Requires Node 22.12+ and tmux 3.0+" (the pane list uses tmux's regex `s///`, F27). After `5b5de33`, the second-Vite command became `CLAUDETROL_PORT=<port> npm run dev:web -- -- --port <p>`. That's right: `dev:web` runs a nested `npm run dev -w web`, which eats one `--`. P6, P7 and P8 in `docs/PROTOCOL.md` match the code.
+
+**Judgements.**
+1. **R2-web's change to F22's fix: agreed.** While a send is pending, the guard holds the pane's quick keys, mode control and Send for at most 2 s ([guards.ts:13](../web/src/controls/guards.ts#L13), [:36-45](../web/src/controls/guards.ts#L36-L45)), not until the ack. Holding until the ack would block ^C and Esc for up to 20 s, or 120 s during a history pull (F25), just when a slow link makes them matter. The hold is there for the layout shift, and the layout doesn't move before the ack, because the row keeps its space. So a tap after 2 s is deliberate. A late ack still starts the 450 ms settle (V12).
+2. **R2-web's note on the logout's Origin: agreed.** Under the Fetch standard, the page's `no-referrer` policy turns a POST's `Origin` into `null` only when the request's mode isn't `cors`. `fetch()` defaults to `cors`, and Chrome sent the real Origin (V13). So F24's sign-out item matters only if WebKit departs from the standard. `referrerPolicy: 'same-origin'` ([transport.ts:80](../web/src/data/transport.ts#L80)) is harmless insurance. Only a real iPhone can settle it (§7.1).
+3. **F18's trade-off: acceptable.** With `--tunnel`, the "Open on this Mac" link is printed only with `--local-link` ([links.ts:20-26](../server/src/links.ts#L20-L26)). So while the server retries Cloudflare's 429s, the Mac has no way in unless that flag was given. The terminal says so and names the flag ([links.ts:32-33](../server/src/links.ts#L32-L33)), and a restart with it fixes that. In exchange, most phone users never hold a loopback cookie, and no unused loopback code sits in redirected output.
+
+**Conclusion.** Every fix for F14–F24 holds, fully or as planned, and round 2's own changes are sound. F25, F26 and F27 (Low before its fix) are fixed. F28 (Info) is the one new open finding. Nothing blocks a test on a real phone; what's left is in §7.1.
+
 ## 4. Findings
 
 ### F1 — The WebSocket origin check accepts any loopback origin on any port (local WebSocket hijacking)
@@ -364,7 +409,7 @@ If a cross-port setup is ever needed, allow-list exact origins (for example with
 - D: the three foreign loopback Origins → 403 (they were 101). So do `http://localhost:7790` against Host `127.0.0.1:7790`, `null`, a missing Origin and `http://127.0.0.1:7790.evil.example`.
 - D\*: the upgrade got 403, and `CSWSH_42` never reached `%0`. The same-origin control → 101.
 - The dev proxy still works (W12). Through the proxy, its cookie is refused with another Origin (W13).
-- Residual: a program *listening* on another loopback port still receives the cookie, and can replay it outside a browser with any Origin it likes ([F18](#f18--a-server-on-another-loopback-port-can-harvest-and-replay-the-local-cookie)).
+- Residual: a program *listening* on another loopback port still receives the cookie, and can replay it outside a browser with any Origin it likes ([F18](#f18--a-server-on-another-loopback-port-can-harvest-and-replay-the-local-cookie)). Round 2 narrowed it: a session signed in on this Mac now lasts at most 12 hours, or 1 hour idle.
 
 ### F2 — The installed hook runs a script inside the writable repo
 
@@ -482,7 +527,7 @@ Also stop sending fields the server never reads, for example with `jq -c '{hook_
 - The hook only talks to a Unix socket in the 0700 config dir, `hook-<tmux server>.sock` (mode 0600), and passes the secret through `-K /dev/fd/3` ([claudetrol-hook.sh:42-50](../hooks/claudetrol-hook.sh#L42-L50)). Over TCP, `/api/hook` is 404, even with the secret (G-tcp).
 - L1: with the server stopped and a rogue listener on its port, six hook variants each exited 0, and the listener got nothing. It used to get the prompt and the secret.
 - K and K′: SIGINT and SIGTERM remove `runtime.json` and the socket. L2: with the server running, hook events still arrive.
-- Leftovers, in [F21](#f21--smaller-items-from-the-re-verification): the hook still forwards the whole body, though only to the user's own socket, and SIGHUP skips the cleanup.
+- Leftovers, in [F21](#f21--smaller-items-from-the-re-verification): the hook still forwards the whole body, though only to the user's own socket, and SIGHUP skips the cleanup. Round 2 fixed SIGHUP; trimming the body is deferred (§7.1).
 
 ### F4 — Unauthenticated requests can exhaust the CPU (rate-limiter prune, cookie hashing)
 
@@ -651,7 +696,7 @@ Any one of these, plus the tunnel URL, gives full access, and the token keeps wo
 - Only `/auth?code=` links are printed: 16 random bytes, single use, valid for 10 minutes, at most 4 outstanding. SIGUSR1 or Enter prints fresh ones ([index.ts:132-150](../server/src/index.ts#L132-L150)). The token appears in no output, and not in `runtime.json` (R22).
 - R16: a code works once. R32: ten parallel uses of one code → exactly one 303. R17: the oldest of five codes is refused. R18: bad codes count, and a valid code still works from a limited IP.
 - `/auth?token=` still works, as P3 intends.
-- Regression: the stdin reader added for Enter freezes a server running as a background job ([F19](#f19--a-server-started-as-a-background-job-stops-at-the-first-keystroke)).
+- Regression: the stdin reader added for Enter freezes a server running as a background job ([F19](#f19--a-server-started-as-a-background-job-stops-at-the-first-keystroke)). Fixed in round 2: the server never reads its terminal.
 
 ### F8 — tmux's parser eats a trailing `;` in input (latent argument injection)
 
@@ -803,7 +848,7 @@ Also refuse a `hooks[event]` that isn't an array, and have `isOurs` match the ex
 - backups are pruned to 5;
 - no temporary files are left behind.
 
-Two cosmetic leftovers are in [F21](#f21--smaller-items-from-the-re-verification): a read-only `settings.json` gives a stack trace after the backup and copy were made, and `--dry-run` creates the config dir.
+Two cosmetic leftovers are in [F21](#f21--smaller-items-from-the-re-verification): a read-only `settings.json` gives a stack trace after the backup and copy were made, and `--dry-run` creates the config dir. Round 2 fixed both.
 
 ### F12 — No Content-Security-Policy, and in this app an XSS means code execution
 
@@ -853,7 +898,7 @@ Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'
 - G-socket: a wrong secret with a 3 MiB body → 403 in 1 ms, so the body isn't read.
 - R6: each pane's queue is capped at 32 (40 queued history requests → 32 ok, 8 `busy`). J: a 1.5 MiB frame → 1009. R36: a client that stops reading is dropped once 16 MiB are buffered.
 - Unchanged, and acceptable: a non-loopback `--host` still only warns, and single-line input still passes through tmux's argv.
-- Side effect: a single history reply over 16 MiB trips the same drop for a client that is reading normally ([F20](#f20--one-history-reply-over-16-mib-drops-a-client-that-is-reading-normally)).
+- Side effect: a single history reply over 16 MiB trips the same drop for a client that is reading normally ([F20](#f20--one-history-reply-over-16-mib-drops-a-client-that-is-reading-normally)). Fixed in round 2: replies are trimmed to 8 MiB, and only the backlog counts.
 
 ### F14 — `?mock=1` works in the production build, so a crafted link shows fake panes and fake permission prompts
 
@@ -897,6 +942,10 @@ Vite replaces `import.meta.env.DEV` with `false` in production builds, so the br
 B-front's new mock parameters (`signedOut=1`, `limited=1`) would then exist only in dev as well.
 
 **Re-verification (2026-12-05): Open.** The one-line fix is requested on the board but not applied. [main.tsx:40](../web/src/main.tsx#L40) still has no `import.meta.env.DEV` check, and the production build still ships the mock chunk. B-front's `signedOut=1` and `limited=1` flags sit behind the same gate, so production has them too. They only change what the mock shows.
+
+**Re-verification (2026-12-05, round 2): Fixed.**
+- The mock loads only under `import.meta.env.DEV` ([main.tsx:42](../web/src/main.tsx#L42)). So `signedOut=1`, `limited=1` and `__ctMock` exist only on the dev server too.
+- V1: the build has no mock chunk, and none of the mock's code. V2: on the built app, `?mock=1` and both flags do nothing.
 
 ### F15 — OSC 8 links in terminal output become live links with spoofable text, and links with other schemes hide their text
 
@@ -943,6 +992,15 @@ Setting `au.url_allowlist = {}` is **not** enough, because it drops the text of 
 
 **Re-verification (2026-12-05): Open.** Not applied: [ansi.ts](../web/src/lib/ansi.ts) is unchanged since the review.
 
+**Re-verification (2026-12-05, round 2): Fixed**, with extra hardening.
+- `stripHyperlinks` ([ansi.ts:16-27](../web/src/lib/ansi.ts#L16-L27)) runs on every line before ansi_up does ([:110](../web/src/lib/ansi.ts#L110)):
+  - it makes up to 3 passes, because removing one wrapper can join the text around it into a new one;
+  - the terminator in its pattern is optional, so an unterminated wrapper is stripped too;
+  - if an `ESC ]8` is still left, every `ESC ]`, with any number of ESCs, becomes a plain `]`. The text stays, and no link can form.
+- `url_allowlist = Object.create(null)` ([:105](../web/src/lib/ansi.ts#L105)), so ansi_up can't emit an `<a>` at all. R2-web found that a plain `{}`, as first proposed in round 2, lets `constructor:` and `__proto__:` links through, because ansi_up looks schemes up as properties.
+- V3: crafted and fuzzed lines gave 0 anchors and kept their labels. V2: the built app showed 0 live links, and the focus view kept the text of every link.
+- One residual, which tmux can't trigger: ansi_up renders a screen's lines in order, and carries an unfinished escape at the end of one line into the next, where it could hide text, still without an `<a>`. `capture-pane` never outputs half an escape.
+
 ### F16 — Signed-out handling: a dead cookie is retried every 5 s, there's no sign-out, and 4401 and 429 aren't handled
 
 - **Severity:** Low
@@ -978,6 +1036,10 @@ Setting `au.url_allowlist = {}` is **not** enough, because it drops the text of 
   - **Reviewed independently in round 2** (§3.6, W22–W25): it matches P3, including the races. The remaining notes are in F23 and F24.
 - **Server: open.** `/api/session` still answers 401 without clearing a wrong `ct_auth` ([http.ts:244-251](../server/src/http.ts#L244-L251)). The client no longer polls, so the cost is one counted failure per page load or "Check again" tap.
 
+**Re-verification (2026-12-05, round 2): Fixed.**
+- **Server half.** `/api/session` clears the cookie on a 401 or 429, but only when the request carried a `ct_auth`, and with `Secure` over https ([http.ts:245-261](../server/src/http.ts#L245-L261), P8). A request without one gets no `Set-Cookie`. A refused WebSocket upgrade doesn't clear the cookie itself ([ws.ts:325-331](../server/src/ws.ts#L325-L331)); the client's follow-up check does. So a stale cookie counts once (V4, V5).
+- **Client half.** Reviewed in §3.6. Its fixes (F22–F24) were re-checked in V12 and V13.
+
 ### F17 — Smaller `web/` notes
 
 - **Severity:** Info
@@ -992,6 +1054,11 @@ Setting `au.url_allowlist = {}` is **not** enough, because it drops the text of 
   - So there's no impact today: the repo holds no secrets, and the token lives in the config dir. To close it anyway, set `server.cors: false` in `vite.config.ts`; the app never makes cross-origin requests.
 
 **Re-verification (2026-12-05): Open.** Not applied. `window.__ctStore` is still set unconditionally ([data/index.ts:28-30](../web/src/data/index.ts#L28-L30)). [vite.config.ts](../web/vite.config.ts) still hard-wires the target and lacks `server.cors: false`.
+
+**Re-verification (2026-12-05, round 2): Fixed.**
+- `window.__ctStore` is set only in dev builds ([data/index.ts:29-30](../web/src/data/index.ts#L29-L30)). V1 found no trace of it in the build.
+- [vite.config.ts:6-22](../web/vite.config.ts#L6-L22): the proxy target comes from `CLAUDETROL_PORT` (default 7777; a value that isn't a port throws), with `strictPort` and `cors: false`. It still doesn't set `changeOrigin`, so the server's WebSocket Origin check keeps working through the proxy.
+- Pane titles are capped at 256 code points (F26). The tmux target now also shows in the focus view's active tab ([FocusView.tsx:113](../web/src/views/FocusView.tsx#L113)) and in toasts ([ConnectionBanner.tsx:243](../web/src/controls/ConnectionBanner.tsx#L243)), as well as on cards.
 
 ### F18 — A server on another loopback port can harvest and replay the local cookie
 
@@ -1038,6 +1105,12 @@ A process running as the same user doesn't need any of this, because it can read
 
 A nonce fetched from `/api/session` doesn't help, because the harvester can fetch it with the cookie too.
 
+**Re-verification (2026-12-05, round 2): Partly fixed**, with the minimal fix.
+- Sessions signed in on a loopback Host end after 1 hour idle or 12 hours; others after 7 days idle or 30 days ([auth.ts:10-15](../server/src/auth.ts#L10-L15)). The loopback limits are never looser than the general ones ([:106-107](../server/src/auth.ts#L106-L107)), and the cookie's `Max-Age` equals the lifetime ([:219-231](../server/src/auth.ts#L219-L231)). V4: a loopback sign-in got `Max-Age=43200`.
+- With `--tunnel`, the "Open on this Mac" link is printed only with `--local-link` ([links.ts:20-26](../server/src/links.ts#L20-L26)). Without `--tunnel` it's always printed, with a note that every local port sees the cookie ([links.ts:39](../server/src/links.ts#L39)). `AGENTS.md` documents both.
+- The trade-off is acceptable: during long Cloudflare 429 retries, the Mac has no way in unless `--local-link` was given (§3.7, judgement 3).
+- Still open: within those 12 hours, R40's replay works as before. The complete fix is deferred (§7.1).
+
 ### F19 — A server started as a background job stops at the first keystroke
 
 - **Severity:** Low. Availability only; a regression from F7's fix.
@@ -1059,6 +1132,11 @@ A nonce fetched from `/api/session` doesn't help, because the harvester can fetc
 - If Enter must stay, make it opt-in with a flag.
 - Don't add a SIGTTIN handler instead. In the repro, a process that handled it kept running, but spun at 99.7 % CPU.
 
+**Re-verification (2026-12-05, round 2): Fixed.**
+- The server no longer reads stdin, and SIGUSR1 prints fresh links ([index.ts:136](../server/src/index.ts#L136)). The terminal, the `/auth` 401 page ([http.ts:299-303](../server/src/http.ts#L299-L303)) and the signed-out card ([ConnectionBanner.tsx:17](../web/src/controls/ConnectionBanner.tsx#L17)) all point at `kill -USR1`. The public page shows no pid.
+- The signal handlers are registered before the first `await` ([index.ts:131-139](../server/src/index.ts#L131-L139)), which also closes F21's inspector item.
+- V7: a background job kept serving after a keystroke. Tests: `core-signals.test.ts` runs the real server in a pty, and [core-links.test.ts:83](../server/test/core-links.test.ts#L83) checks that Enter is never offered.
+
 ### F20 — One history reply over 16 MiB drops a client that is reading normally
 
 - **Severity:** Low. Availability only; a side effect of F13's fix.
@@ -1077,6 +1155,15 @@ A nonce fetched from `/api/session` doesn't help, because the harvester can fetc
 - Cap a single history reply at about 8 MiB. Either drop the oldest lines until it fits, or ack an error such as `history too large`, so the client can ask for fewer lines.
 - Drop a client only when `bufferedAmount` alone is over the limit.
 - Measure with `Buffer.byteLength(json)`, since `json.length` counts UTF-16 units.
+
+**Re-verification (2026-12-05, round 2): Fixed**, with edge cases open.
+- A history reply is capped at 8 MiB of JSON ([ws.ts:37](../server/src/ws.ts#L37)). A bigger one keeps its newest lines, measured in UTF-8 bytes, and is still acked `ok` ([:212-229](../server/src/ws.ts#L212-L229)). Only a backlog over 16 MiB drops a client; the message going out doesn't count ([:240-250](../server/src/ws.ts#L240-L250)). P6 documents both.
+- Tests: [ws.test.ts:549](../server/test/ws.test.ts#L549) and [:675](../server/test/ws.test.ts#L675). V10: a 20 MB pane gave a reply of 8,386,263 bytes with the newest 1,606 lines, and no drop, also with the reader paused.
+- Open edge cases (§7.1):
+  1. When the newest lines are very long, or one `-J` line is huge, the reply holds few lines or none, with no sign that any were cut. With none, the app shows "No earlier history" (P7, [PaneTerminal.tsx:272](../web/src/views/PaneTerminal.tsx#L272)). Telling the two apart needs a `truncated` field in the protocol.
+  2. Near-cap replies sent back to back can push a slow client's backlog past 16 MiB, and the next message then drops it.
+  3. A single live or initial screen has no cap, up to the 64 MiB `maxBuffer`.
+  4. A history capture that's already running isn't stopped when its client leaves.
 
 ### F21 — Smaller items from the re-verification
 
@@ -1101,6 +1188,27 @@ A nonce fetched from `/api/session` doesn't help, because the harvester can fetc
 | Inspector during startup | [index.ts:146](../server/src/index.ts#L146) | Until its handler is registered, SIGUSR1 keeps Node's default meaning: start the inspector. Same user, startup only; R21 found no inspector afterwards. | Register the handler first |
 | Refused upgrades renew the session | [ws.ts:273](../server/src/ws.ts#L273) before [:281](../server/src/ws.ts#L281) | `sessionOf` renews the session before the Origin check, so a foreign page's refused (403) upgrades stop it from idling out. | Look the session up without renewing it until the Origin passes |
 | A missing Host passes the binding | [auth.ts:135](../server/src/auth.ts#L135) | Unreachable: the server answers 421 or 400 first (R15). | Treat a missing Host as a mismatch |
+
+**Re-verification (2026-12-05, round 2): Fixed, except four deferred items.**
+
+| Item | Round 2 | Evidence |
+|---|---|---|
+| SIGHUP skips cleanup | Fixed ([index.ts:135](../server/src/index.ts#L135)) | V8; `core-signals.test.ts` |
+| No absolute session lifetime | Fixed: 30 days, and 12 hours on a loopback Host (F18) | V4; [auth.test.ts:293](../server/test/auth.test.ts#L293) |
+| Unused codes in redirected output | Fixed for `--tunnel`: the loopback link needs `--local-link` ([links.ts:20-26](../server/src/links.ts#L20-L26)), and a code is issued only when its link is printed ([links.ts:16-17](../server/src/links.ts#L16-L17)) | `core-links.test.ts` |
+| Link previews use up codes | Deferred (§7.1) | — |
+| Read-only `settings.json` | Fixed: checked before anything is written, and reported in one line ([install-hooks.ts:172](../scripts/install-hooks.ts#L172), [:309-313](../scripts/install-hooks.ts#L309-L313)) | V9 |
+| `--dry-run` creates the config dir | Fixed ([install-hooks.ts:27](../scripts/install-hooks.ts#L27), [:302](../scripts/install-hooks.ts#L302)) | V9 |
+| Long config dir | Fixed: a one-line warning ([install-hooks.ts:326](../scripts/install-hooks.ts#L326)) | V9 |
+| The hook forwards the whole body | Deferred (§7.1) | — |
+| Cookies from other ports | Deferred (§7.1). With F16's clearing, a stale cookie now counts once. P8 notes that the clearing can also drop another local port's cookie | — |
+| Origin scheme not compared | Deferred (§7.1) | — |
+| `x-forwarded-proto` from any peer | Fixed: believed only from a loopback peer ([http.ts:77-86](../server/src/http.ts#L77-L86)) | V6; [http.test.ts:211](../server/test/http.test.ts#L211) |
+| An empty `/auth` counts | Fixed ([http.ts:293-298](../server/src/http.ts#L293-L298)) | V5; [http.test.ts:243](../server/test/http.test.ts#L243) |
+| Overflow bucket; four cookie values | Unchanged, by design | — |
+| Inspector during startup | Fixed: the handlers come before the first `await` ([index.ts:131-139](../server/src/index.ts#L131-L139)) | Code reading |
+| Refused upgrades renew the session | Fixed: the upgrade looks the session up without renewing it, checks the Origin, and only then renews it ([ws.ts:325-334](../server/src/ws.ts#L325-L334)) | [ws.test.ts:745](../server/test/ws.test.ts#L745) |
+| A missing Host passes the binding | Fixed: it never matches a session ([auth.ts:146-147](../server/src/auth.ts#L146-L147)). Still unreachable, because the server answers 421 or 400 first | V6 |
 
 ### F22 — After "Send N lines", the quick keys slide under the finger, so a double tap types `3` or Ctrl-C
 
@@ -1127,6 +1235,11 @@ A nonce fetched from `/api/session` doesn't help, because the harvester can fetc
 
 Taller confirm buttons (F23) also make an edge tap less likely.
 
+**Re-verification (2026-12-05, round 2): Fixed.**
+- After the tap, the confirm row stays where it was, inert and reading "Sending…" (`aria-busy`, `aria-disabled`), until the ack ([Composer.tsx:225-259](../web/src/controls/Composer.tsx#L225-L259)). So nothing above it moves in the meantime.
+- The pane's quick keys, mode control and Send also ignore taps while the send is pending, for at most 2 s, and for 450 ms after its ack, a failure, a timeout or Cancel ([guards.ts:8-45](../web/src/controls/guards.ts#L8-L45)). The 2 s cap is R2-web's change to the fix; §3.7 (judgement 1) agrees with it.
+- V12: at the centre and at the right edge of "Send 3 lines", double taps 150 to 800 ms apart each sent only the `input`. The confirm buttons are now 44 px tall.
+
 ### F23 — Accessibility of the signed-out screens and the confirms
 
 - **Severity:** Info. Not a security issue. It affects screen-reader, keyboard and switch users of the new UI.
@@ -1137,6 +1250,17 @@ Taller confirm buttons (F23) also make an edge tap less likely.
 | Focus falls to `body` | [Dashboard.tsx:136-162](../web/src/views/Dashboard.tsx#L136-L162), [ConnectionBanner.tsx:70-81](../web/src/controls/ConnectionBanner.tsx#L70-L81) | After Cancel in the sign-out confirm (the group unmounts), after signing out (the footer unmounts), after a failed sign-out, and after "Check again" (the button disables itself), focus lands on `body` (W22, W24c). A keyboard or screen-reader user starts again from the top. | Return focus to "Sign out" after Cancel or an error; move it to the card after signing out; use `aria-disabled` instead of `disabled` while checking, as Send does |
 | Small confirm buttons | [controls.css:313-314](../web/src/controls/controls.css#L313-L314) | `.ctl-confirm-btn` is 36 px tall (Cancel 71×36, "Send 3 lines" 105×36), under the app's 44 px `--tap`. The sign-out buttons are 44 px. | `min-height: var(--tap, 44px)` |
 | A live region created with its text | [Composer.tsx:197-201](../web/src/controls/Composer.tsx#L197-L201) | The lines note's `role="status"` container appears together with its text, which some screen readers don't announce. The confirm row is `role="alert"`, so it is announced. | Keep an empty `role="status"` container mounted, and change only its text |
+
+**Re-verification (2026-12-05, round 2): Fixed**, all four items.
+
+| Item | Round 2 | Evidence |
+|---|---|---|
+| The countdown is re-announced every second | Fixed: the cards' `role="alert"` holds only their fixed text, and the button with its countdown sits outside it ([ConnectionBanner.tsx:95-125](../web/src/controls/ConnectionBanner.tsx#L95-L125)). The reconnecting banner's seconds are `aria-hidden` ([:135](../web/src/controls/ConnectionBanner.tsx#L135)) | V13: 0 live-region changes during the wait |
+| Focus falls to `body` | Fixed: focus goes back to "Sign out" after Cancel, Escape or a failed sign-out ([Dashboard.tsx:122-124](../web/src/views/Dashboard.tsx#L122-L124)), and to the card when it appears and focus was lost ([ConnectionBanner.tsx:65](../web/src/controls/ConnectionBanner.tsx#L65)). Busy buttons use `aria-disabled` instead of `disabled` ([:84](../web/src/controls/ConnectionBanner.tsx#L84), [Dashboard.tsx:152-165](../web/src/views/Dashboard.tsx#L152-L165)) | V13: after Cancel, after a failed sign-out, and on "Check again" |
+| Small confirm buttons | Fixed: `min-height: var(--ctl-tap)` ([controls.css:318-319](../web/src/controls/controls.css#L318-L319)) | V12: Cancel 71×44, "Send 3 lines" 105×44 |
+| A live region created with its text | Fixed: the `role="status"` container is always mounted, and only its text changes ([Composer.tsx:220-224](../web/src/controls/Composer.tsx#L220-L224)) | V12 |
+
+No screen reader was run: these were checked in the DOM only.
 
 ### F24 — Smaller notes from the independent review
 
@@ -1152,17 +1276,120 @@ Taller confirm buttons (F23) also make an edge tap less likely.
 | Sign-out relies on the browser sending Origin | [transport.ts:75-80](../web/src/data/transport.ts#L75-L80) | The server refuses `POST /api/logout` without a matching Origin, and the page sets `Referrer-Policy: no-referrer`. Under the Fetch standard a same-origin POST still sends its Origin, and Chrome does (W22). Safari on iOS wasn't tested. If a phone shows "Couldn't sign out: Server answered HTTP 403", this is the likely cause. | Check on a real iPhone. If needed, pass `referrerPolicy: 'same-origin'` to the logout fetch, or have the server also accept `Sec-Fetch-Site: same-origin` |
 | A home-screen app can't sign itself back in | — | On iOS a web app added to the home screen has its own cookies, separate from Safari's. Scanning the QR code opens Safari, so it signs in Safari, not the home-screen app. The quick tunnel's host also changes on every restart, so a saved home-screen app points at a dead host. | Check on a real phone, then document it (for example, "use Safari, or re-add the app after a restart") |
 
+**Re-verification (2026-12-05, round 2): Fixed, except "Checking…" and two checks on a real iPhone.**
+
+| Item | Round 2 | Evidence |
+|---|---|---|
+| A held Ctrl+Enter passes the confirm | Fixed: auto-repeat is ignored ([guards.ts:71](../web/src/controls/guards.ts#L71)) | V12 (W21: 35 repeats, 0 sends); [guards.test.ts:157](../web/test/guards.test.ts#L157) |
+| A double tap on Send sends an extra Enter | Fixed: Send ignores taps while the pane's guard holds ([Composer.tsx:144](../web/src/controls/Composer.tsx#L144)) | V12 (W20: taps 150 and 300 ms apart sent once; at 700 ms the second tap counts as a deliberate press) |
+| The 1 Hz ticker keeps running | Fixed: the countdown re-renders once a second until it reaches 0, and not after ([util.ts:87-91](../web/src/controls/util.ts#L87-L91)) | [countdown.test.ts](../web/test/countdown.test.ts) |
+| "Checking…" isn't tied to the check | Open: still a fixed 800 ms. Showing the store's real `checking` state needs a change to `contracts.ts` | V13 (W25: about 900 ms) |
+| "Press Enter" on the signed-out card | Fixed with F19 ([ConnectionBanner.tsx:17](../web/src/controls/ConnectionBanner.tsx#L17)) | Code; P7 |
+| Sign-out relies on the browser sending Origin | Insurance added: `referrerPolicy: 'same-origin'` on the logout ([transport.ts:80](../web/src/data/transport.ts#L80)). The iPhone check is still open | V13; [transport.test.ts:11](../web/test/transport.test.ts#L11) |
+| A home-screen app can't sign itself back in | Open: check on a real phone | — |
+
+R2-web's note on the Fetch standard is right (§3.7, judgement 2): a same-origin `fetch()` POST keeps its Origin under `no-referrer`, as Chrome showed (V13). Only a real iPhone can show whether WebKit does the same.
+
+### F25 — Slow history pulls timed out against the app's own watchdog (round 2)
+
+- **Severity:** Info. Availability only. Found and fixed in round 2 by R2-web.
+- **Where:** [web/src/data/store.ts:30](../web/src/data/store.ts#L30) (`HISTORY_WAIT_MS`), [:159](../web/src/data/store.ts#L159), [:312](../web/src/data/store.ts#L312), [:335](../web/src/data/store.ts#L335) and [:512-521](../web/src/data/store.ts#L512-L521).
+
+**Problem (before round 2).** P6 lets a history reply reach 8 MiB, and the pongs and acks sent after it queue behind it. The client's limits were made for small messages: 45 s of silence before it reconnects, and 20 s for an ack. So a full reply made the app reconnect on links below about 1.5 Mbit/s, and time the pull out below about 3.3 Mbit/s.
+
+**Scenario.** On a weak mobile link, the user pulls down for history on a busy pane. Partway through the reply, the app gives up on its own connection and reconnects, and the pull fails with Retry.
+
+**Fix and review.** While a history request is unacked:
+- the silence watchdog allows 120 s instead of 45 s ([:312](../web/src/data/store.ts#L312));
+- the foreground ping probe is skipped, because its pong would wait behind the reply ([:335](../web/src/data/store.ts#L335));
+- an ack that falls due keeps waiting, until 120 s after its command was sent ([:512-521](../web/src/data/store.ts#L512-L521)).
+
+That carries a full reply down to about 0.56 Mbit/s (P7). There's no loop: history is requested only when the user pulls, never after a reconnect, and a reconnect settles every pending command as disconnected ([:289](../web/src/data/store.ts#L289)). Once the ack arrives, the normal limits apply again. Tests: [store.test.ts:33](../web/test/store.test.ts#L33), [:51](../web/test/store.test.ts#L51), [:66](../web/test/store.test.ts#L66), [:77](../web/test/store.test.ts#L77) and [:103](../web/test/store.test.ts#L103).
+
+**Residuals** (accepted):
+- During a pull, a dead socket can take up to 120 s to notice.
+- Acks for commands sent during a pull arrive only after the reply. The composer shows "Sending…" meanwhile, and the guard lets ^C through after 2 s (F22; [guards.test.ts:139](../web/test/guards.test.ts#L139)).
+- An ack that never comes takes up to 120 s to time out.
+- Older than round 2: after an ack timeout, the composer keeps the text, though the command may have run (V12 saw both lines run). Saying "may have run" there would help (§7.1).
+
+**Status:** Fixed, with the trade-offs above accepted.
+
+### F26 — Held screens, subscribe bursts, cancelled history and long titles (round 2)
+
+- **Severity:** Info. Found and fixed in round 2 by R2-server-ws (round 2b).
+- **Where:** [server/src/ws.ts:261-285](../server/src/ws.ts#L261-L285), [:370-382](../server/src/ws.ts#L370-L382), [:401-407](../server/src/ws.ts#L401-L407); [server/src/actions.ts:139](../server/src/actions.ts#L139); [server/src/tmux.ts:51-57](../server/src/tmux.ts#L51-L57).
+
+**Problem (before round 2).**
+- F13's fix skips `screen` pushes to a client with more than 4 MiB buffered. A skipped screen was never resent, so once the client caught up, a pane that had gone quiet stayed stale on the phone.
+- The screens a `subscribe` sends for added panes skipped that check, so subscribing to many big panes at once could push a client past the 16 MiB drop limit.
+- A history request that waited in its pane's queue still ran its capture, up to 5,000 lines, after its client had gone.
+- A program could set its pane title to any length, and the title goes out in `hello` and in every `panes` list.
+
+**Fix and review.**
+- `pushScreen` holds the pane back instead of skipping it, and `flushHeld` sends its latest screen once the backlog is under 4 MiB again ([ws.ts:261-285](../server/src/ws.ts#L261-L285)). Each client has at most one unref'd 200 ms timer ([:33](../server/src/ws.ts#L33)), cleared when the client goes ([:421-426](../server/src/ws.ts#L421-L426)). Deleting from the held set while iterating over it is safe in JavaScript.
+- A subscribe's screens go through `pushScreen` too ([:370-382](../server/src/ws.ts#L370-L382)).
+- A history task checks `wanted()` when it starts ([actions.ts:139](../server/src/actions.ts#L139)), and a reply isn't encoded for a socket that has closed ([ws.ts:401-407](../server/src/ws.ts#L401-L407)).
+- `capTitle` keeps the first 256 code points and never splits a surrogate pair ([tmux.ts:51-57](../server/src/tmux.ts#L51-L57)).
+- Tests: [ws.test.ts:423](../server/test/ws.test.ts#L423), [:586](../server/test/ws.test.ts#L586), [:610](../server/test/ws.test.ts#L610) and [:629](../server/test/ws.test.ts#L629); [tmux.integration.test.ts:226](../server/test/tmux.integration.test.ts#L226) and [:324](../server/test/tmux.integration.test.ts#L324). V11: a title of 300 emoji came out as 256 code points, with no lone surrogate.
+
+**Residuals.** A capture that's already running isn't stopped when its client leaves (§7.1). A client that stays between 4 and 16 MiB behind gets a recheck every 200 ms, which costs next to nothing.
+
+**Status:** Fixed.
+
+### F27 — A directory name could forge records in the pane list (round 2)
+
+- **Severity:** Low before the fix. Deception, like F14, and it needs the user to `cd` into a crafted directory. Found and fixed in round 2 by R2-server-ws (round 2c).
+- **Where:** `listPanes` and `parsePaneList` in [server/src/tmux.ts:63-99](../server/src/tmux.ts#L63-L99) and [:118-128](../server/src/tmux.ts#L118-L128). Before the fix: `FORMAT` and the parsing loop, lines 10-13 and 71-88 of `tmux.ts` at `1d522bb`.
+
+**Problem (before round 2).** `list-panes -a -F` printed 11 fields per pane, joined by `\x1f`: `pane_id`, `session_name`, `window_index`, `pane_index`, `pane_title`, `pane_current_path`, `pane_current_command`, `pane_pid`, `pane_width`, `pane_height` and `pane_active`. The server split the output on `\n`, then on `\x1f`, and skipped records with fewer than 11 fields. A directory name can hold any byte but NUL and `/`, and tmux passes the cwd through as it is. So:
+- a `\x1f` in a directory name shifts every later field. A forged command such as `claude` makes a shell pane show up as a Claude card;
+- a `\n` ends the record early. The real pane drops out of the list, and the rest of the name can be a complete fake record, with any id and fields. Nothing removed duplicate ids, and the poller kept one record per id, so a fake record that reused a real pane's id replaced that pane's card.
+
+**Scenario.** The user clones a repository that contains a crafted directory, and `cd`s into it in a shell pane. The phone now shows a Claude card for what is really a shell, or relabels another pane. Input still goes to the real pane id (F8 refuses ids that aren't `%N`), so the harm is in what the user types where: a Claude instruction typed into a shell runs as a command.
+
+**Fix and review.** Two layers:
+1. tmux cleans the text at the source. `session_name`, `pane_title`, `pane_current_command` and `pane_current_path` go through `#{s/[\x01-\x1f\x7f]/_/:…}`, which turns every ASCII control character into `_` ([tmux.ts:12-20](../server/src/tmux.ts#L12-L20)). This needs tmux 3.0+, which `AGENTS.md` now states. Multibyte UTF-8 never contains those bytes, so no character is cut in half.
+2. A strict parser frames each record with a nonce ([tmux.ts:63-99](../server/src/tmux.ts#L63-L99)). Each call uses 8 fresh random bytes ([:118-128](../server/src/tmux.ts#L118-L128)), and only `\x1f`, the nonce and `\n` end a record. The head nonce and the 7 fixed fields are validated: `%N` ids ([:28](../server/src/tmux.ts#L28)), numbers ([:21](../server/src/tmux.ts#L21)), and `active` 0 or 1. The text fields are blanked unless the record has exactly 12 fields. A pane listed more than once keeps its first record, which also removes the duplicates that grouped sessions produce.
+
+Tests: [tmux.integration.test.ts:265](../server/test/tmux.integration.test.ts#L265), [:289](../server/test/tmux.integration.test.ts#L289), [:311](../server/test/tmux.integration.test.ts#L311), [:354](../server/test/tmux.integration.test.ts#L354), [:360](../server/test/tmux.integration.test.ts#L360), [:366](../server/test/tmux.integration.test.ts#L366) and [:377](../server/test/tmux.integration.test.ts#L377). V11, on `ct-rev2`: directory names holding control characters, `\x1f`, and a newline followed by a forged record. Every control character became `_`, nothing was forged, and the grouped session's 14 rows became 7 panes.
+
+**Residuals.**
+- Nothing checks `tmux -V`, so a tmux older than 3.0 isn't refused, and there the source cleaning doesn't happen. The parser alone still stops forging: shifted text is blanked, and a `\n` can't end a record (§7.1).
+- The nonce shows in `ps` while `list-panes` runs. That gives a directory name nothing to work with: the name exists before the nonce does, and each call uses a new one.
+
+**Status:** Fixed.
+
+### F28 — Bidi controls can reorder pane titles, directories and terminal text
+
+- **Severity:** Info. Deception only; every character still reaches the phone.
+- **Where:**
+  - pane titles and directories on cards ([PaneCard.tsx:60](../web/src/views/PaneCard.tsx#L60), [:65](../web/src/views/PaneCard.tsx#L65)), in the focus view ([FocusView.tsx:111](../web/src/views/FocusView.tsx#L111), [:272](../web/src/views/FocusView.tsx#L272)) and in toasts ([ConnectionBanner.tsx:231-239](../web/src/controls/ConnectionBanner.tsx#L231-L239));
+  - terminal lines ([ansi.ts:110](../web/src/lib/ansi.ts#L110));
+  - the server replaces only ASCII control characters ([tmux.ts:19-20](../server/src/tmux.ts#L19-L20)), and nothing in `web/src` uses `<bdi>`, `dir` or `unicode-bidi`.
+
+**Problem.** Unicode's bidirectional controls (U+202A to U+202E, U+2066 to U+2069, U+200E, U+200F and U+061C) are invisible, but the browser applies them: they change the order in which the text around them is displayed. So the phone can show text in an order that differs from its bytes. This is the Trojan Source technique (CVE-2021-42574).
+
+**Scenario.** Described in words, because this document mustn't contain the characters: a directory named `photo`, then U+202E, then `gpj.sh`, is displayed as `photohs.jpg`. In the same way, a pane title, or terminal output that a program or Claude prints, can reorder a command, so that the phone shows something other than what runs.
+
+**Evidence.** V11: a directory name holding U+202E reached the pane list and the card unchanged. A scratch script found that `renderAnsiLines` keeps all 12 of these characters.
+
+**Minimal fix.** Strip them, or replace them with a visible marker, in `displayTitle` and `shortCwd` ([web/src/lib/panes.ts](../web/src/lib/panes.ts)) or in `parsePaneList` on the server, and in `renderAnsiLines`. `<bdi>` or `unicode-bidi: isolate` alone isn't enough: it keeps the text from affecting what's around it, but not the reordering inside it.
+
+**Status:** Open (§7.1). Owner: `web/`, and optionally the server.
+
 ## 5. Verified OK
 
-Written for the 2026-12-04 code. The bullets were updated for the fixes on 2026-12-05.
+Written for the 2026-12-04 code. The bullets were updated for round 1's fixes on 2026-12-05, and for round 2 (commit `5b5de33`) where it changed them; their links point at `5b5de33`. Links in bullets that round 2 didn't change still point at the round-1 code.
 
 **Auth**
 - **Token:** 256-bit and random. It's written at mode 0600 through a temporary file and a rename ([config.ts:24-34](../server/src/config.ts#L24-L34)), and an older file with looser modes is tightened ([:42](../server/src/config.ts#L42)). It is compared as SHA-256 then `timingSafeEqual`, which leaks neither the content nor the length ([auth.ts:31-35](../server/src/auth.ts#L31-L35), [:166-169](../server/src/auth.ts#L166-L169)). Empty and non-string candidates are refused. Since F7 it's never printed: links carry one-time codes instead (16 random bytes, valid for 10 minutes, single use).
-- **Cookie:** since F6, 32 random bytes per login. The server keeps only its SHA-256 digest, bound to the Host the login came through ([auth.ts:205-211](../server/src/auth.ts#L205-L211), [:135](../server/src/auth.ts#L135)). It's HttpOnly and SameSite=Lax, plus Secure over https. At most 4 well-formed values are looked up ([auth.ts:20](../server/src/auth.ts#L20), [:131](../server/src/auth.ts#L131)). Logout, a restart, `--rotate-token` or 7 idle days end the session.
+- **Cookie:** since F6, 32 random bytes per login. The server keeps only its SHA-256 digest, bound to the Host the login came through ([auth.ts:219-231](../server/src/auth.ts#L219-L231), [:147](../server/src/auth.ts#L147)). It's HttpOnly and SameSite=Lax, plus Secure over https. At most 4 well-formed values are looked up ([auth.ts:26](../server/src/auth.ts#L26), [:142](../server/src/auth.ts#L142)). Logout, a restart or `--rotate-token` ends the session.
+  - Since round 2, a session also ends after 1 hour idle or 12 hours if it was signed in through a loopback Host (this Mac), or after 7 idle days or 30 days otherwise ([auth.ts:10-15](../server/src/auth.ts#L10-L15)). The cookie's `Max-Age` matches that lifetime ([:228-229](../server/src/auth.ts#L228-L229); F18).
+  - Since round 2, a 401 or 429 from `/api/session` clears a wrong cookie ([http.ts:247-255](../server/src/http.ts#L247-L255); F16). Only a loopback peer, that is cloudflared, is believed when it says a request was https ([http.ts:77-86](../server/src/http.ts#L77-L86); F21).
 - **Client IP:** `cf-connecting-ip` can't be forged through Cloudflare, which overwrites it. That is per Cloudflare's documentation; cloudflared was not launched. Since F4 it's trusted only from a loopback peer, that is, from cloudflared ([auth.ts:228-234](../server/src/auth.ts#L228-L234)). `x-forwarded-for` is ignored for keying (A3).
 
 **WebSocket**
-- Every check runs before `handleUpgrade`, in this order: the Host allow-list (421), the session (401 or 429), then the Origin (403) ([ws.ts:270-282](../server/src/ws.ts#L270-L282)).
+- Every check runs before `handleUpgrade`, in this order: the Host allow-list (421), the session, looked up without renewing it (401 or 429), the Origin (403), and only then the renewal ([ws.ts:321-335](../server/src/ws.ts#L321-L335)). So since round 2, a refused upgrade can't keep a session alive (F21).
 - Since F1 the Origin must match the Host exactly, hostname and port ([ws.ts:65-81](../server/src/ws.ts#L65-L81)). A `null`, missing or `file://` Origin gets 403. The remaining gap is F18: a client outside a browser sets its own Origin.
 - `trycloudflare.com` is on the Public Suffix List, so two tunnels are cross-site to each other.
 
@@ -1177,12 +1404,17 @@ Written for the 2026-12-04 code. The bullets were updated for the fixes on 2026-
 - `--` comes before literal text, so a leading `-` is typed as text, and `-X cancel` also arrives as text.
 - Since F8 a trailing `;` is escaped ([tmux.ts:32-34](../server/src/tmux.ts#L32-L34)), key names can't start with `-` or end with `;` ([:37-39](../server/src/tmux.ts#L37-L39)), and pane ids must be `%N` ([:18](../server/src/tmux.ts#L18)).
 - Multi-line input goes through stdin into a randomly named buffer, which `paste-buffer -p -d` pastes and deletes ([tmux.ts:123-151](../server/src/tmux.ts#L123-L151)).
+- Since round 2, a pane's text fields can't forge records. tmux turns control characters in them into `_`, and a strict parser frames each record with a random nonce and checks the fixed fields ([tmux.ts:12-28](../server/src/tmux.ts#L12-L28), [:63-99](../server/src/tmux.ts#L63-L99); F27). A pane listed in several sessions shows once, and titles are cut to 256 code points ([:51-57](../server/src/tmux.ts#L51-L57); F26).
 
 **Resource limits**
 - `maxPayload` is 1 MiB (test J: the connection closed with 1009), and `perMessageDeflate` is off.
 - Per message: input ≤ 64 KiB, ≤ 256 panes per subscribe (each subscribe replaces the previous one), ≤ 64 keys, and history ≤ 5000 lines.
-- Screen pushes are skipped while a client has more than 4 MiB buffered ([ws.ts:31](../server/src/ws.ts#L31), [:242](../server/src/ws.ts#L242)), and idle clients are dropped after 60 s.
-- Since F13, each pane queues at most 32 tasks ([actions.ts:14](../server/src/actions.ts#L14)), and a client with more than 16 MiB buffered is dropped ([ws.ts:214-223](../server/src/ws.ts#L214-L223)). F20 is a side effect of that drop.
+- Screen pushes are held back while a client has more than 4 MiB buffered ([ws.ts:31](../server/src/ws.ts#L31), [:267](../server/src/ws.ts#L267)), and idle clients are dropped after 60 s.
+- Since F13, each pane queues at most 32 tasks ([actions.ts:14](../server/src/actions.ts#L14)), and a client with more than 16 MiB buffered is dropped ([ws.ts:240-250](../server/src/ws.ts#L240-L250)). F20 was a side effect of that drop until round 2.
+- Since round 2 (F20, F26):
+  - a history reply is at most 8 MiB and keeps the newest lines ([ws.ts:37](../server/src/ws.ts#L37), [:216-229](../server/src/ws.ts#L216-L229)). Only the backlog already buffered counts toward the drop, not the message being sent;
+  - a held-back screen goes out once the backlog drains, and the screens a subscribe sends for added panes are held back the same way ([ws.ts:261-285](../server/src/ws.ts#L261-L285), [:370-382](../server/src/ws.ts#L370-L382));
+  - a queued history capture is skipped if its socket has closed ([ws.ts:401-407](../server/src/ws.ts#L401-L407), [actions.ts:139](../server/src/actions.ts#L139)).
 
 **Secrets in logs, argv, Referer and `runtime.json`**
 - Requests are never logged, and no response or log echoes a request's token, code or cookie (R33).
@@ -1190,7 +1422,7 @@ Written for the 2026-12-04 code. The bullets were updated for the fixes on 2026-
 - The hook secret is never in argv: `curl -q -K /dev/fd/3 --unix-socket`, with the body on stdin and `--noproxy '*'` ([claudetrol-hook.sh:42-50](../hooks/claudetrol-hook.sh#L42-L50)).
 - cloudflared's argv carries only the local URL ([tunnel.ts:35](../server/src/tunnel.ts#L35)).
 - Responses set `no-referrer`, `nosniff`, `X-Frame-Options: DENY` and, since F12, the CSP. `/auth` and `/api` add `no-store` ([http.ts:209-232](../server/src/http.ts#L209-L232)).
-- `runtime.json` holds only `{port, pid, startedAt}`, at mode 0600. SIGINT and SIGTERM remove it ([index.ts:99-111](../server/src/index.ts#L99-L111)); SIGHUP doesn't (F21).
+- `runtime.json` holds only `{port, pid, startedAt}`, plus `tunnelUrl` with `--tunnel` ([config.ts:63](../server/src/config.ts#L63)), at mode 0600. SIGINT, SIGTERM and, since round 2, SIGHUP remove it ([index.ts:131-137](../server/src/index.ts#L131-L137); F21, V8).
 
 **Hook script**
 - Validates `TMUX_PANE` as `%<digits>`, the tmux socket name, that the hook socket exists, and the secret as hex, before using any of them ([claudetrol-hook.sh:12-39](../hooks/claudetrol-hook.sh#L12-L39)). It never evaluates the payload.
@@ -1205,14 +1437,17 @@ Written for the 2026-12-04 code. The bullets were updated for the fixes on 2026-
 - It only touches entries whose command is exactly one of its own ([:41](../scripts/install-hooks.ts#L41)).
 - Running it twice changes nothing, and it leaves other settings and hooks alone.
 - `shellQuote` is correct for POSIX sh ([:44-46](../scripts/install-hooks.ts#L44-L46)).
+- Since round 2, if a change is needed but it can't write `settings.json` or a directory involved, it writes nothing and exits with one line naming the path. `--dry-run` creates no directory ([install-hooks.ts:172-197](../scripts/install-hooks.ts#L172-L197), [:302-315](../scripts/install-hooks.ts#L302-L315), [:27](../scripts/install-hooks.ts#L27); F21, V9).
 
 **`web/` (2026-12-05)**
 - **Text sinks.** All of these are rendered as React text or attributes, which escape them:
   - pane title, cwd, command and target on cards and in the focus view;
-  - event messages in toasts ([ConnectionBanner.tsx:208](../web/src/controls/ConnectionBanner.tsx#L208));
+  - event messages in toasts ([ConnectionBanner.tsx:231-239](../web/src/controls/ConnectionBanner.tsx#L231-L239));
   - ack errors (`describeAckError` → `Failed: <error>`), mode-change errors and connection errors.
-- **HTML sinks.** There are only two, [TerminalView.tsx:16](../web/src/views/TerminalView.tsx#L16) and [:64](../web/src/views/TerminalView.tsx#L64), both fed by `renderAnsiLines` with `escape_html = true` ([ansi.ts:84](../web/src/lib/ansi.ts#L84)).
-  - Tags, attribute breakouts and OSC 8 URLs come out escaped (W5), and `javascript:` URLs are dropped.
+- **Control and bidi characters.** Since round 2, the server turns ASCII control characters in pane titles, directories, commands and session names into `_` (F27). Bidi controls still pass through, so a title, directory or terminal line can be displayed in a different order from its bytes (F28, open).
+- **HTML sinks.** There are only two, [TerminalView.tsx:16](../web/src/views/TerminalView.tsx#L16) and [:64](../web/src/views/TerminalView.tsx#L64), both fed by `renderAnsiLines` with `escape_html = true` ([ansi.ts:102](../web/src/lib/ansi.ts#L102)).
+  - Tags and attribute breakouts come out escaped (W5).
+  - Since round 2, OSC 8 wrappers are stripped first, keeping the link text, and ansi_up's URL allowlist is empty. So links show as plain text, and no `<a>` is ever emitted ([ansi.ts:16-27](../web/src/lib/ansi.ts#L16-L27), [:103-105](../web/src/lib/ansi.ts#L103-L105); F15, V3).
   - `ruleColorOf` copies only ansi_up's numeric `rgb()` colours into a React style.
 - **Links and routes.**
   - Card hrefs are `#/p/<encodeURIComponent(id)>`.
@@ -1221,14 +1456,16 @@ Written for the 2026-12-04 code. The bullets were updated for the fixes on 2026-
 - **Title and notifications.** `document.title` is only ever `(n) Claudetrol` ([useAttention.ts:71](../web/src/controls/useAttention.ts#L71)). The Notification API isn't used. Attention uses toasts, vibration and the app badge, which carries only a count.
 - **Storage.** No localStorage, sessionStorage, IndexedDB or `document.cookie`. Composer drafts live in memory only, and signing out, or being signed out, clears them ([Composer.tsx:20-27](../web/src/controls/Composer.tsx#L20-L27)).
 - **PWA.** No service worker, so no cached app shell and no cached API responses. The manifest and icons are same-origin, and `scope` and `start_url` are both `/`.
-- **CSP readiness.** No inline scripts, `eval`, `new Function`, external fonts or CDNs. There were zero violations under the review's policy and under the server's real header (W3, W4), and again after the B-front changes (W18).
-- **URL parameters.** The client reads only `mock`, plus `signedOut` and `limited` in mock mode ([mock/index.ts:57-59](../web/src/mock/index.ts#L57-L59)). It never reads `token` or `code`, so P3's switch to `?code=` needs no client change.
-- **Vite proxy.** There's no `changeOrigin` ([vite.config.ts:4-5](../web/vite.config.ts#L4-L5)), so Origin and Host match through the proxy (test M, W12), and F1's strict check holds in dev (W13).
-- **Sign-out and signed-out handling (round 2).** The P3 mapping, the race handling, logout, the clearing after sign-out and the confirm's guards are listed under "Verified OK" in §3.6.
+- **CSP readiness.** No inline scripts, `eval`, `new Function`, external fonts or CDNs. There were zero violations under the review's policy and under the server's real header (W3, W4), again after the B-front changes (W18), and in every round-2 run (§3.7).
+- **URL parameters.** Since round 2, a production build reads no query parameter, and the route comes from the hash. `mock`, and `signedOut` and `limited` in mock mode, work only on the dev server ([main.tsx:42](../web/src/main.tsx#L42), [mock/index.ts:58-60](../web/src/mock/index.ts#L58-L60); F14, V2). The client never reads `token` or `code`, so P3's switch to `?code=` needed no client change.
+- **Vite proxy.** There's no `changeOrigin` ([vite.config.ts:11-13](../web/vite.config.ts#L11-L13)), so Origin and Host match through the proxy (test M, W12), and F1's strict check holds in dev (W13). Since round 2, the proxy's target port comes from `CLAUDETROL_PORT`, `strictPort` is on, and Vite's CORS is off ([vite.config.ts:4-22](../web/vite.config.ts#L4-L22); F17).
+- **Sign-out and signed-out handling (round 2).** The P3 mapping, the race handling, logout, the clearing after sign-out and the confirm's guards are listed under "Verified OK" in §3.6. They were checked again after round 2's fixes (V12 and V13 in §3.7).
 
 ## 6. Tests and docs that change with the fixes
 
 **Re-verification (2026-12-05):** the F1–F9 changes below all landed, and the suite now has 340 tests (§3.1). Their line links point at the test files as of 2026-12-04. The rows from F14 on are for findings that are still open.
+
+**Round 2 (2026-12-05):** every row from F14 to F24 is done. Tests cover them in `web/test` (`ansi`, `countdown`, `guards`, `history`, `labels`, `store` and `transport`) and in `server/test` (`auth`, `core-links`, `core-signals`, `http`, `install-hooks`, `tmux.integration` and `ws`). F14 was checked by hand (V1), and F23 by counting live-region changes (V13); no screen reader was run. The rows from F25 on are new: F25 to F27 were done in round 2, and F28 is open.
 
 | Fix | File | Change |
 |---|---|---|
@@ -1247,38 +1484,60 @@ Written for the 2026-12-04 code. The bullets were updated for the fixes on 2026-
 | F22 | [web/test](../web/test), or by hand | After "Send N lines", the quick keys don't move, or don't act, until the ack. By hand: W19e and W19f send only the `input` |
 | F23 | by hand | A screen reader reads the rate-limited card once, not every second |
 | F24 | [web/test](../web/test) | A Cmd/Ctrl+Enter keydown with `repeat: true` sends nothing |
+| F25 | [web/test/store.test.ts](../web/test/store.test.ts) | A history reply on a slow link isn't cut off by the watchdog or an ack timeout, and the normal limits come back afterwards. **Done in round 2** |
+| F26 | [server/test/ws.test.ts](../server/test/ws.test.ts), [server/test/tmux.integration.test.ts](../server/test/tmux.integration.test.ts) | Held screens go out once the backlog drains, a subscribe's screens are held back too, history is skipped for a closed socket, and titles are capped. **Done in round 2** |
+| F27 | [server/test/tmux.integration.test.ts](../server/test/tmux.integration.test.ts) | Control characters and a forged record in a directory name or command; grouped sessions; the strict parser. **Done in round 2** |
+| F28 | [web/test](../web/test) (`ansi`, `labels`) | A title, directory or terminal line holding bidi controls renders without them, or with them visible |
 
 ## 7. Prioritized fix list
 
-### 7.1 Remaining (2026-12-05)
+### 7.1 Open after round 2 (2026-12-05)
 
-Server items are for Group A (A-harden or A-lead). `web/` items are for B-front. In round 2 they went to R2-server-core (F16's server half, F18, F19, F21), R2-server-ws (F20) and R2-web (F14, F15, F17, F22–F24).
+None of these blocks a test on a real phone. The owners follow round 2's split of the files: core is `server/src/{index,http,auth,config,hosts,links}.ts`, the hook and the installer; ws is `server/src/{ws,actions,tmux,poller,status}.ts`; web is `web/`.
 
-1. **F18** (server): give sessions issued on a loopback Host a short idle limit and an absolute lifetime, and print the "Open on this Mac" link only on request. Later, add the per-origin second secret for loopback sessions.
-2. **F19** (server): delete [index.ts:147-150](../server/src/index.ts#L147-L150), and change the texts that offer Enter at [index.ts:143](../server/src/index.ts#L143) and [http.ts:292](../server/src/http.ts#L292).
-3. **F14** (`web/`): gate the mock on `import.meta.env.DEV`.
-4. **F15** (`web/`): strip OSC 8 wrappers before ansi_up, keeping the link text.
-5. **F20** (server): cap a single history reply, and drop a client only when its own backlog is over the limit.
-6. **F16, server half:** clear a wrong `ct_auth` when `/api/session` answers 401.
-7. **F17** (`web/`): gate `window.__ctStore` on `import.meta.env.DEV`, and set `server.cors: false` in `vite.config.ts`.
-8. **F21:** handle SIGHUP like SIGINT first. The other items are optional.
-9. **F22** (`web/`, round 2): keep the confirm row's space, disabled, until the ack, or ignore quick-key taps while a send is pending and just after it.
-10. **F23 and F24** (`web/`, round 2): take the countdown out of the `role="alert"` card, and ignore auto-repeated Cmd/Ctrl+Enter. The other items are optional; check sign-out and the home-screen app on a real iPhone.
+1. **Two checks on a real iPhone** (the user, who then notes the outcome in `AGENTS.md`). First, sign-out under WebKit: does the logout carry its Origin? If the phone shows "Couldn't sign out: Server answered HTTP 403", it doesn't (F24; §3.7, judgement 2). Second, the home-screen app: its cookies are separate from Safari's, so it can't use a sign-in made in Safari, and the quick tunnel's host changes on every restart, so a saved app points at a dead host (F24).
+2. **F18, complete fix** (core and web): a second, per-origin secret for loopback sessions, as in F18's "Complete fix". Until then, a program on another local port that harvests the loopback cookie can replay it for up to 12 hours (1 hour idle).
+3. **F28** (web; optionally ws, in `parsePaneList`): strip bidi controls from titles, directories and terminal lines, or show them.
+4. **F20's edge cases** (ws):
+   1. When the newest lines are very long, or one `-J` line is huge, a history reply loses lines without saying so. Telling that apart from "No earlier history" needs a `truncated` field, which is a protocol change (ws and web).
+   2. Near-cap history replies sent back to back can still push a slow client past the drop limit.
+   3. A single live or initial screen has no cap, up to the 64 MiB `maxBuffer`.
+   4. A history capture that's already running isn't stopped when its client leaves (F26).
+5. **F21's deferred items** (core, apart from the Origin's scheme, which is ws): a `/auth` that link previews can't use up; trimming the hook body to the three fields the server reads; a cookie name per port, or not counting wrong-Host cookies; comparing the Origin's scheme.
+6. **"Checking…"** (web): show the store's real check state instead of a fixed 800 ms. This needs a change to `contracts.ts` (F24).
+7. **tmux before 3.0** (ws): nothing checks `tmux -V`, so an older tmux isn't refused, and there tmux doesn't clean the text fields. The strict parser still stops forged records (F27).
+8. **Optional** (web): after an ack timeout, say that the command may have run (F25).
+9. **A timing-sensitive test** (ws): in `server/test/poller.test.ts`, "polls by interest: live fast, preview slower, background for claude, never for idle shells" expects at least 8 polls in 300 ms. One run, made under load from the reviewer's live tests, saw 7. It passed when re-run. Neither the test nor `poller.ts` changed in round 2 (`git diff 1d522bb 5b5de33` is empty for both), so the flake is older. Use fake timers, or a looser bound.
 
-### 7.2 Original list (2026-12-04)
+### 7.2 Round 2's list (2026-12-05)
 
-Items 1–9 fall in Group A's directories, apart from the optional composer warning (F9) and a logout button (F6), which belong to Group B. Items 10–13 come from the `web/` review. The status after each item is as of the re-verification.
+Server items are for Group A (A-harden or A-lead). `web/` items are for B-front. In round 2 they went to R2-server-core (F16's server half, F18, F19, F21), R2-server-ws (F20) and R2-web (F14, F15, F17, F22–F24). The status after each item is as of round 2's re-verification.
+
+1. **F18** (server): give sessions issued on a loopback Host a short idle limit and an absolute lifetime, and print the "Open on this Mac" link only on request. Later, add the per-origin second secret for loopback sessions. **Minimal fix done.** The second secret is 7.1, item 2.
+2. **F19** (server): delete [index.ts:147-150](../server/src/index.ts#L147-L150), and change the texts that offer Enter at [index.ts:143](../server/src/index.ts#L143) and [http.ts:292](../server/src/http.ts#L292). **Done.**
+3. **F14** (`web/`): gate the mock on `import.meta.env.DEV`. **Done.**
+4. **F15** (`web/`): strip OSC 8 wrappers before ansi_up, keeping the link text. **Done**, and ansi_up's URL allowlist is empty as well.
+5. **F20** (server): cap a single history reply, and drop a client only when its own backlog is over the limit. **Done.** The edge cases are 7.1, item 4.
+6. **F16, server half:** clear a wrong `ct_auth` when `/api/session` answers 401. **Done**, for 429 as well.
+7. **F17** (`web/`): gate `window.__ctStore` on `import.meta.env.DEV`, and set `server.cors: false` in `vite.config.ts`. **Done.**
+8. **F21:** handle SIGHUP like SIGINT first. The other items are optional. **Done**, apart from four items (7.1, item 5).
+9. **F22** (`web/`, round 2): keep the confirm row's space, disabled, until the ack, or ignore quick-key taps while a send is pending and just after it. **Done**, both ways (§3.7, judgement 1).
+10. **F23 and F24** (`web/`, round 2): take the countdown out of the `role="alert"` card, and ignore auto-repeated Cmd/Ctrl+Enter. The other items are optional; check sign-out and the home-screen app on a real iPhone. **Done**, apart from "Checking…" (7.1, item 6) and the iPhone checks (7.1, item 1).
+
+### 7.3 Original list (2026-12-04)
+
+Items 1–9 fall in Group A's directories, apart from the optional composer warning (F9) and a logout button (F6), which belong to Group B. Items 10–13 come from the `web/` review. The status after each item is as of round 2's re-verification.
 
 1. **F1:** delete [ws.ts:69](../server/src/ws.ts#L69) and update the two tests. That one line closes local WebSocket hijacking, which leads to code execution. **Done.**
 2. **F2:** install the hook script as a 0500 copy in the 0700 config dir. **Done.**
-3. **F3:** delete `runtime.json` on shutdown. In the hook, add the `kill -0` check and drop the 7777 fallback. Later, move `/api/hook` to a Unix socket and stop forwarding the prompt. **Done**, by moving to the Unix socket. The hook still forwards the whole body (F21).
+3. **F3:** delete `runtime.json` on shutdown. In the hook, add the `kill -0` check and drop the 7777 fallback. Later, move `/api/hook` to a Unix socket and stop forwarding the prompt. **Done**, by moving to the Unix socket. The hook still forwards the whole body (F21; deferred, 7.1, item 5).
 4. **F5 + F4:** check credentials before the rate limit. Replace the limiter with a bounded, timer-pruned one that groups IPv6 by /64 and trusts `cf-connecting-ip` only from loopback peers. Cap the cookie values that get checked. **Done.**
 5. **F8:** escape a trailing `;` in `sendLiteral`, make the pane-id check a strict regex, and add a test that keeps `KEYS` safe. **Done.**
 6. **F9:** strip control characters from input, after proposing the change in PROTOCOL.md. **Done.**
 7. **F10 + F12:** add a Host allow-list (421) and a CSP header. **Done.**
 8. **F6 + F7:** random server-side sessions with expiry, logout and rotation; one-time login codes in the QR code. **Done.**
 9. **F11 + F13:** atomic installer writes, file and directory mode fixes, queue and buffer caps, and checking the hook secret before reading the body. **Done.**
-10. **F15** (`web/`): strip OSC 8 wrappers before ansi_up. That keeps link text visible and removes the live links. **Open** (7.1, item 4).
-11. **F14** (`web/`): gate the mock on `import.meta.env.DEV`. **Open** (7.1, item 3).
-12. **F16:** in the client (B-front task 4), stop retrying on 401, handle 4401 and 429, clear state when signed out, and add Sign out. On the server, clear a wrong `ct_auth` when answering 401. **Client half done; server half open** (7.1, item 6).
-13. **F17:** gate `window.__ctStore` on `import.meta.env.DEV`, and optionally take the proxy port from an environment variable. **Open** (7.1, item 7).
+10. **F15** (`web/`): strip OSC 8 wrappers before ansi_up. That keeps link text visible and removes the live links. **Done in round 2.**
+11. **F14** (`web/`): gate the mock on `import.meta.env.DEV`. **Done in round 2.**
+12. **F16:** in the client (B-front task 4), stop retrying on 401, handle 4401 and 429, clear state when signed out, and add Sign out. On the server, clear a wrong `ct_auth` when answering 401. **Done:** the client half in round 1, the server half in round 2.
+13. **F17:** gate `window.__ctStore` on `import.meta.env.DEV`, and optionally take the proxy port from an environment variable. **Done in round 2.**
