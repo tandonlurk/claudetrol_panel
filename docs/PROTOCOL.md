@@ -156,3 +156,16 @@ Each side appends here and tells the user, who relays it to the other side.
   - A request without `Host` never matches a session.
   - SIGHUP shuts the server down like SIGTERM, removing `runtime.json` and the hook socket.
   - `Auth.peekSession` looks a session up without renewing it. A refused WebSocket upgrade uses it, so it doesn't keep the session alive (R2-server-ws).
+
+### P9: pane positions and alerts (round 3). From R3-server, 2026-12-05. Status: implemented in `server/src/{tmux,status,poller,types}.ts`; the fields are in `shared/src/protocol.ts`
+- **`PaneInfo.left`, `top`, `windowActive`.** Always sent by this server (the types keep them optional for older servers). `left` and `top` are the pane's cell position in its window (`#{pane_left}`, `#{pane_top}`), and `windowActive` is `#{window_active}`: the window is its session's current window. With `cols` and `rows` they redraw the window's layout; tmux's 1-cell borders are the gaps. `windowActive` is about the session's current window, not about which session or client is in front. Positions are validated like the other numbers in the pane list, so a pane can't forge them.
+- **`ClaudeStatus.alert`.** A turn that ended badly, read from the screen: `{ kind: 'interrupted' | 'limit' | 'api_error', text }`. `text` is the message line with its marker (`⎿`, `●`, `⏺`) and ANSI removed, trimmed and cut to 200 characters. It is pane text: render it as text.
+  - **Only while not working.** The server leaves `alert` out when the merged state is `working`, including when hooks say a turn is active while the screen still shows the last turn's message. It is gone as soon as the next turn starts, and does not come back when that turn ends cleanly. It can accompany `idle` and `needs_input`.
+  - **What counts.** Only a screen line whose message *starts* with a known form, after an optional marker and leading whitespace:
+    - `interrupted`: `Interrupted · What should Claude do instead?`, `Interrupted by user`.
+    - `api_error`: `API Error: 529 {…}`, `API Error (Request timed out.)`, `API Error: Connection error.`
+    - `limit`: `Claude usage limit reached. Your limit will reset at 5pm (…).`, `Claude AI usage limit reached|1717171717`, `5-hour limit reached ∙ resets 5pm`, `Weekly limit reached ∙ resets Mon 9am`, `You've hit your limit · resets 5pm`, `Usage limit reached`.
+    A reply such as `● The rate limit middleware returns 429 when the usage limit is reached` is prose and gives no alert.
+  - **Where it looks.** With a prompt box: upward from just above it, over at most 8 non-empty lines, skipping the finished spinner (`✻ Brewed for 3m`), and stopping at the first echoed user message (`> ` or `❯ ` at column 0). So an interrupt above a newer user message doesn't count. Without a prompt box: the same patterns on the last 6 non-empty lines. The nearest match wins.
+  - **Limit dialogs.** A numbered dialog whose text above it says a limit was hit keeps `state: 'needs_input'` and gets `alert.kind = 'limit'`. An ordinary permission dialog has no alert.
+  - **Updates.** A new, changed or cleared alert triggers a `panes` message. It goes through the same two-capture confirmation as the state, so one half-drawn frame doesn't flash an alert.

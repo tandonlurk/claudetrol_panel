@@ -1,5 +1,7 @@
 // Pure pane helpers shared by the dashboard and the focus view.
-import { MAX_HISTORY_LINES, type ClaudeMode, type PaneId, type PaneInfo } from '@claudetrol/shared';
+import {
+  MAX_HISTORY_LINES, type ClaudeAlert, type ClaudeAlertKind, type ClaudeMode, type PaneId, type PaneInfo,
+} from '@claudetrol/shared';
 import type { PaneHistory } from '../contracts';
 import { isBlankLine, isSolidDashRule, stripAnsi } from './ansi';
 
@@ -32,16 +34,31 @@ export function displayTitle(pane: Pick<PaneInfo, 'title' | 'cwd' | 'command' | 
   return basename(pane.cwd) || pane.command || pane.target;
 }
 
-export type StatusTone = 'working' | 'needs' | 'idle' | 'unknown' | 'command';
+/** working = green, needs = yellow, error = red (P9 alert), the rest neutral. */
+export type StatusTone = 'working' | 'needs' | 'error' | 'idle' | 'unknown' | 'command';
 
 export interface PaneStatus {
   tone: StatusTone;
   label: string;
 }
 
-/** Claude panes: their state. Shells and others: the running command. */
+const ALERT_LABELS: Record<ClaudeAlertKind, string> = {
+  interrupted: 'interrupted',
+  limit: 'usage limit',
+  api_error: 'API error',
+};
+
+/** The pane's alert, unless Claude is working again (then it's stale). */
+export function paneAlert(pane: Pick<PaneInfo, 'claude'>): ClaudeAlert | undefined {
+  const c = pane.claude;
+  return c && c.state !== 'working' ? c.alert : undefined;
+}
+
+/** Claude panes: their state, with an alert winning over idle and needs input. Shells and others: the running command. */
 export function paneStatus(pane: Pick<PaneInfo, 'kind' | 'command' | 'claude'>): PaneStatus {
   if (pane.kind === 'claude') {
+    const alert = paneAlert(pane);
+    if (alert) return { tone: 'error', label: ALERT_LABELS[alert.kind] ?? 'error' };
     switch (pane.claude?.state) {
       case 'working': return { tone: 'working', label: 'working' };
       case 'needs_input': return { tone: 'needs', label: 'needs input' };
@@ -70,28 +87,38 @@ export function modeLabel(mode: ClaudeMode | undefined): string {
   return mode ? MODE_LABELS[mode] ?? '' : '';
 }
 
-/** needs_input panes first; otherwise server order (stable). */
+/** needs input (yellow) first, then errors (red), then the rest in server order (stable). */
 export function sortForDashboard<T extends Pick<PaneInfo, 'claude'>>(panes: readonly T[]): T[] {
   const needs: T[] = [];
+  const errors: T[] = [];
   const rest: T[] = [];
-  for (const p of panes) (needsInput(p) ? needs : rest).push(p);
-  return needs.length ? needs.concat(rest) : rest;
+  for (const p of panes) {
+    // Same precedence as paneStatus: an alert shows red even when Claude also waits for input.
+    if (paneAlert(p)) errors.push(p);
+    else if (needsInput(p)) needs.push(p);
+    else rest.push(p);
+  }
+  return needs.length || errors.length ? needs.concat(errors, rest) : rest;
 }
 
 export interface Summary {
   total: number;
   needs: number;
   working: number;
+  /** Panes with an alert (red). Counted here instead of in `needs`, as paneStatus shows them. */
+  errors: number;
 }
 
 export function summarize(panes: readonly Pick<PaneInfo, 'claude'>[]): Summary {
   let needs = 0;
   let working = 0;
+  let errors = 0;
   for (const p of panes) {
-    if (p.claude?.state === 'needs_input') needs++;
-    else if (p.claude?.state === 'working') working++;
+    if (p.claude?.state === 'working') working++;
+    else if (paneAlert(p)) errors++;
+    else if (p.claude?.state === 'needs_input') needs++;
   }
-  return { total: panes.length, needs, working };
+  return { total: panes.length, needs, working, errors };
 }
 
 /**

@@ -13,7 +13,7 @@
 //   tunnel.ts  (A2) startTunnel(port: number): Promise<{ url: string; stop(): void }>
 import type { EventEmitter } from 'node:events';
 import type {
-  ClaudeMode, ClaudeState, Cursor, Key, PaneEventKind, PaneId, PaneInfo, PaneKind, SettableMode,
+  ClaudeAlert, ClaudeMode, ClaudeState, Cursor, Key, PaneEventKind, PaneId, PaneInfo, PaneKind, SettableMode,
 } from '@claudetrol/shared';
 import type { HostPolicy } from './hosts';
 
@@ -37,6 +37,9 @@ export interface RawPane {
   cols: number;        // #{pane_width}
   rows: number;        // #{pane_height}
   active: boolean;     // #{pane_active}
+  left: number;        // #{pane_left}
+  top: number;         // #{pane_top}
+  windowActive: boolean; // #{window_active}
 }
 
 export interface CaptureOptions {
@@ -71,6 +74,8 @@ export interface ScreenStatus {
   mode: ClaudeMode;    // from status line: "⏸ plan mode on" | "accept edits on" | "auto mode on" | "bypass permissions on" | default
   /** True if the screen looks like Claude Code at all (status line / prompt box seen). */
   looksLikeClaude: boolean;
+  /** P9. A turn that ended badly (interrupt, usage limit, API error). Only when not working. */
+  alert?: ClaudeAlert;
 }
 
 // ---------- hooks (A3 parses, A1's store merges) ----------

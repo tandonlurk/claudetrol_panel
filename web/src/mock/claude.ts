@@ -1,6 +1,6 @@
 // A fake Claude Code session: transcript, spinner, prompt box, status line and permission dialogs,
 // rendered with the same ANSI codes and layout as Claude Code 2.x (see docs/PROTOCOL.md).
-import type { ClaudeMode, ClaudeState, Key, PaneInfo } from '@claudetrol/shared';
+import type { ClaudeAlert, ClaudeAlertKind, ClaudeMode, ClaudeState, Key, PaneInfo } from '@claudetrol/shared';
 import { C, bold, chunk, fg, fitRows, grey, pick, rand, strip, trimTrailingBlank, width, wrapWords } from './ansi';
 import {
   DONE_VERBS, PANEL_TASKS, SPINNER_VERBS, claudeHeader, diffLines, replySteps, updateResult,
@@ -50,6 +50,10 @@ interface Turn {
   ask: AskSpec;
 }
 
+const ALERT_TEXT: Record<Exclude<ClaudeAlertKind, 'interrupted'>, string> = {
+  limit: 'Claude usage limit reached. Your limit will reset at 6pm (America/New_York).',
+  api_error: 'API Error: 529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}',
+};
 const DEFAULT_ASK: AskSpec = PANEL_TASKS[0].ask!;
 const SPINNER = ['·', '✢', '✳', '✶', '✻', '✽', '✻', '✶', '✳', '✢'];
 const RULE = fg(C.rule, '─'.repeat(COLS));
@@ -110,6 +114,8 @@ export class ClaudeSim implements PaneSim {
   private taskIdx = 0;
   private lastEventAt = Date.now();
   private notifyAt: number | undefined;
+  /** Why the last turn ended badly (red). Cleared when the next turn starts. */
+  private alert: ClaudeAlert | undefined;
 
   constructor(cfg: ClaudeConfig, host: SimHost) {
     this.cfg = cfg;
@@ -150,8 +156,14 @@ export class ClaudeSim implements PaneSim {
       kind: 'claude',
       cols: COLS,
       rows: ROWS,
+      left: cfg.left,
+      top: cfg.top,
+      windowActive: true,
       active: cfg.active,
-      claude: { state, mode: this.mode, sessionId: cfg.sessionId, lastEventAt: this.lastEventAt },
+      claude: {
+        state, mode: this.mode, sessionId: cfg.sessionId, lastEventAt: this.lastEventAt,
+        ...(state !== 'working' && this.alert ? { alert: this.alert } : {}),
+      },
     };
   }
 
@@ -189,6 +201,7 @@ export class ClaudeSim implements PaneSim {
   }
 
   private beginTurn(now: number, steps: Step[], ask: AskSpec): void {
+    this.alert = undefined;
     this.turn = {
       startedAt: now, verb: pick(SPINNER_VERBS), tokens: 0, steps: [...steps], i: 0,
       stepStart: now, lastTick: now, shown: 0, ask,
@@ -296,6 +309,7 @@ export class ClaudeSim implements PaneSim {
     if (step?.k === 'say' && t.shown > 0) this.commit(sayBlock(words(step.text).slice(0, t.shown).join(' ')));
     if (step?.k === 'tool') this.commit([toolLine(step, C.grey)]);
     this.commit(results([fg(C.red, 'Interrupted by user')]), true);
+    this.alert = { kind: 'interrupted', text: 'Interrupted by user' };
     this.endTurnQuietly(now);
   }
 
@@ -394,6 +408,24 @@ export class ClaudeSim implements PaneSim {
       if (t.steps[t.i]?.k !== 'ask') t.steps.splice(t.i, 0, { k: 'ask' });
     }
     this.openDialog(now);
+  }
+
+  /** Commit the red result line for `kind` and end the turn, like a real Claude Code error. */
+  forceAlert(kind: ClaudeAlertKind): void {
+    const now = this.host.clock.now();
+    if (kind === 'interrupted') {
+      if (this.turn) this.interrupt(now);
+      else {
+        this.commit(results([fg(C.red, 'Interrupted by user')]), true);
+        this.alert = { kind, text: 'Interrupted by user' };
+        this.lastEventAt = Date.now();
+      }
+      return;
+    }
+    const text = ALERT_TEXT[kind];
+    this.commit([`${fg(C.red, '⏺')} ${fg(C.red, text)}`]);
+    this.endTurnQuietly(now);
+    this.alert = { kind, text };
   }
 
   forceState(state: 'working' | 'idle'): void {

@@ -1,0 +1,10 @@
+> keep going
+
+  ⎿  You've hit your limit · resets 5pm
+
+ What do you want to do?
+
+ ❯ 1. Stop and wait for limit to reset
+   2. Switch to extra usage
+
+ Enter to confirm · Esc to cancel

@@ -55,7 +55,8 @@ class FakeTmux implements TmuxClient {
 }
 
 function raw(id: string, index: number, command: string, title: string, cwd = '/Users/x/project'): RawPane {
-  return { id, session: '0', window: 1, index, title, cwd, command, pid: 100 + index, cols: 100, rows: 30, active: index === 1 };
+  return { id, session: '0', window: 1, index, title, cwd, command, pid: 100 + index, cols: 100, rows: 30, active: index === 1,
+    left: 0, top: index === 1 ? 0 : 15, windowActive: true };
 }
 
 // ---------- helpers ----------
@@ -122,11 +123,13 @@ describe('topology', () => {
       {
         id: '%0', target: '0:1.1', session: '0', window: 1, index: 1, title: '✳ Build the thing',
         cwd: '/Users/x/project', command: '2_1_336', kind: 'claude', cols: 100, rows: 30, active: true,
+        left: 0, top: 0, windowActive: true,
         claude: { state: 'idle', mode: 'auto' },
       },
       {
         id: '%2', target: '0:1.2', session: '0', window: 1, index: 2, title: 'zsh · project',
         cwd: '/Users/x/project', command: 'zsh', kind: 'shell', cols: 100, rows: 30, active: false,
+        left: 0, top: 15, windowActive: true,
       },
     ]);
     expect(h.store.hasPane('%0')).toBe(true);
@@ -327,6 +330,96 @@ describe('screen-derived status and events', () => {
     await waitFor(() => h.pane('%0')?.claude?.mode === 'plan');
     h.tmux.set('%0', idle('? for shortcuts'));
     await waitFor(() => h.pane('%0')?.claude?.mode === 'default');
+  });
+});
+
+describe('alerts (P9)', () => {
+  const interrupted = (): string[] =>
+    ['> go', '⏺ Bash(sleep 9)', '  ⎿  Interrupted · What should Claude do instead?', '', R, '❯ ', R, '  ? for shortcuts'];
+  const INTERRUPTED = { kind: 'interrupted', text: 'Interrupted · What should Claude do instead?' };
+
+  it('an alert shows in panes once confirmed, and clears when the pane starts working', async () => {
+    const h = await setup((t) => {
+      t.panes = [raw('%0', 1, '2_1_336', '✳ x')];
+      t.set('%0', idle());
+    });
+    h.store.setInterest('c1', ['%0'], []);
+    expect(h.pane('%0')?.claude?.alert).toBeUndefined();
+    h.tmux.set('%0', interrupted());
+    await waitFor(() => h.pane('%0')?.claude?.alert !== undefined);
+    expect(h.pane('%0')?.claude).toMatchObject({ state: 'idle', alert: INTERRUPTED });
+    h.tmux.set('%0', working());
+    await waitFor(() => h.pane('%0')?.claude?.state === 'working');
+    expect(h.pane('%0')?.claude).not.toHaveProperty('alert');
+    // Gone for good once the turn ends cleanly.
+    h.tmux.set('%0', idle());
+    await waitFor(() => h.pane('%0')?.claude?.state === 'idle');
+    expect(h.pane('%0')?.claude).not.toHaveProperty('alert');
+  });
+
+  it('a single glitched frame with an alert is not published (confirm-capture debounce)', async () => {
+    const h = await setup((t) => {
+      t.panes = [raw('%0', 1, '2_1_336', '✳ x')];
+      t.set('%0', idle());
+    });
+    const before = h.panes.length;
+    h.tmux.set('%0', interrupted(), idle());
+    h.store.setInterest('c1', ['%0'], []);
+    await sleep(150);
+    expect(h.panes.length).toBe(before);
+    expect(h.pane('%0')?.claude?.alert).toBeUndefined();
+  });
+
+  it('a new alert of another kind or text replaces the old one', async () => {
+    const h = await setup((t) => {
+      t.panes = [raw('%0', 1, '2_1_336', '✳ x')];
+      t.set('%0', interrupted());
+    });
+    h.store.setInterest('c1', ['%0'], []);
+    expect(h.pane('%0')?.claude?.alert).toEqual(INTERRUPTED);
+    const api = interrupted();
+    api[2] = '  ⎿  API Error: 529 overloaded';
+    h.tmux.set('%0', api);
+    await waitFor(() => h.pane('%0')?.claude?.alert?.kind === 'api_error');
+    expect(h.pane('%0')?.claude?.alert?.text).toBe('API Error: 529 overloaded');
+  });
+
+  it('a limit dialog stays needs_input and carries the limit alert', async () => {
+    const h = await setup((t) => {
+      t.panes = [raw('%0', 1, '2_1_336', '✳ x')];
+      t.set('%0', idle());
+    });
+    h.store.setInterest('c1', ['%0'], []);
+    h.tmux.set('%0', ["  ⎿  You've hit your limit · resets 5pm", '', ' What do you want to do?', ' ❯ 1. Stop and wait', '   2. Switch']);
+    await waitFor(() => h.pane('%0')?.claude?.state === 'needs_input');
+    expect(h.pane('%0')?.claude?.alert).toEqual({ kind: 'limit', text: "You've hit your limit · resets 5pm" });
+  });
+
+  it('a hook-reported active turn hides the alert the screen still shows', async () => {
+    const h = await setup((t) => {
+      t.panes = [raw('%0', 1, '2_1_336', '✳ x')];
+      t.set('%0', interrupted());
+    });
+    h.store.setInterest('c1', ['%0'], []);
+    expect(h.pane('%0')?.claude?.alert).toEqual(INTERRUPTED);
+    h.store.applyHook(hook('%0', 'UserPromptSubmit'));
+    expect(h.pane('%0')?.claude?.state).toBe('working');
+    expect(h.pane('%0')?.claude).not.toHaveProperty('alert');
+  });
+});
+
+describe('pane positions (P9)', () => {
+  it('left, top and windowActive pass through and update', async () => {
+    const h = await setup((t) => {
+      t.panes = [{ ...raw('%0', 1, '2_1_336', '✳ x'), left: 41, top: 12, windowActive: false }, raw('%2', 2, 'zsh', hostname())];
+      t.set('%0', idle());
+      t.set('%2', shell());
+    });
+    expect(h.pane('%0')).toMatchObject({ left: 41, top: 12, windowActive: false });
+    expect(h.pane('%2')).toMatchObject({ left: 0, top: 15, windowActive: true });
+    h.tmux.panes[0] = { ...h.tmux.panes[0], left: 0, windowActive: true };
+    await waitFor(() => h.pane('%0')?.left === 0);
+    expect(h.pane('%0')).toMatchObject({ left: 0, top: 12, windowActive: true });
   });
 });
 

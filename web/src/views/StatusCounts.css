@@ -1,0 +1,37 @@
+/* Header counts (Round 3). Colors come from the theme tokens. */
+.counts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 16px;
+  min-width: 0;
+  margin: 0;
+  font: 500 13px/1.2 var(--font-sans, system-ui, sans-serif);
+  color: var(--text-dim, #a3a3ad);
+}
+.count {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  white-space: nowrap;
+}
+/* A dot in the tone's color, so the meaning doesn't rest on the digit's color alone. */
+.count::before {
+  content: '';
+  align-self: center;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--tone, var(--idle));
+}
+.count b {
+  font-size: 20px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--tone, var(--text));
+}
+.count[data-tone='working'] { --tone: var(--working); }
+.count[data-tone='needs'] { --tone: var(--needs); }
+.count[data-tone='error'] { --tone: var(--err); }
+/* Zero is a quiet fact: the dot and number go grey so a lit count stands out. */
+.count[data-zero] { --tone: var(--text-faint); }

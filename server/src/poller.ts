@@ -49,7 +49,8 @@ interface HookRec {
 interface Interest { live: Set<PaneId>; preview: Set<PaneId> }
 
 const sameStatus = (a: ScreenStatus, b: ScreenStatus): boolean =>
-  a.state === b.state && a.mode === b.mode && a.looksLikeClaude === b.looksLikeClaude;
+  a.state === b.state && a.mode === b.mode && a.looksLikeClaude === b.looksLikeClaude
+  && a.alert?.kind === b.alert?.kind && a.alert?.text === b.alert?.text;
 
 function hostNames(): Set<string> {
   const h = hostname();
@@ -431,10 +432,16 @@ class PaneStoreImpl extends EventEmitter implements PaneStore {
       cols: r.cols,
       rows: r.rows,
       active: r.active,
+      left: r.left,
+      top: r.top,
+      windowActive: r.windowActive,
     };
     if (kind === 'claude') {
       const h = this.hooks.get(r.id);
-      info.claude = { state: this.mergedState(rec), mode: this.mergedMode(rec) };
+      const state = this.mergedState(rec);
+      info.claude = { state, mode: this.mergedMode(rec) };
+      // Hooks can say a turn is active while the screen still shows the last turn's alert.
+      if (state !== 'working' && rec.status?.alert) info.claude.alert = rec.status.alert;
       if (h?.active && h.sessionId) info.claude.sessionId = h.sessionId;
       if (h?.lastEventAt !== undefined) info.claude.lastEventAt = h.lastEventAt;
     }

@@ -16,8 +16,9 @@
   color: var(--text-dim, #9aa0a6);
   background: color-mix(in srgb, currentColor 14%, transparent);
 }
-.pill[data-tone='working'] { color: var(--working, #4c9bff); }
-.pill[data-tone='needs'] { color: var(--needs, #f0b232); }
+.pill[data-tone='working'] { color: var(--working, #34d36a); }
+.pill[data-tone='needs'] { color: var(--needs, #ffd426); }
+.pill[data-tone='error'] { color: var(--err, #ff5a5a); }
 .pill[data-tone='idle'] { color: var(--idle, #8b929a); }
 .pill[data-tone='unknown'] { color: var(--text-faint, #5f656c); background: transparent; }
 .pill[data-tone='command'] {
@@ -50,7 +51,7 @@
 }
 .mode-chip[data-mode='acceptEdits'] { color: #b694f5; border-color: color-mix(in srgb, #b694f5 40%, transparent); }
 .mode-chip[data-mode='plan'] { color: var(--plan, #5fb3b3); border-color: color-mix(in srgb, var(--plan, #5fb3b3) 40%, transparent); }
-.mode-chip[data-mode='auto'] { color: var(--ok, #4caf7a); border-color: color-mix(in srgb, var(--ok, #4caf7a) 40%, transparent); }
+.mode-chip[data-mode='auto'] { color: var(--auto, #6ea8ff); border-color: color-mix(in srgb, var(--auto, #6ea8ff) 40%, transparent); }
 .mode-chip[data-mode='bypassPermissions'] {
   color: var(--err, #ef5350);
   border-color: color-mix(in srgb, var(--err, #ef5350) 55%, transparent);
@@ -83,11 +84,12 @@
   border-radius: 50%;
   background: var(--text-faint, #5f656c);
 }
-.status-dot[data-tone='working'] { background: var(--working, #4c9bff); animation: badge-blink 1.1s ease-in-out infinite; }
+.status-dot[data-tone='working'] { background: var(--working, #34d36a); animation: badge-blink 1.1s ease-in-out infinite; }
 .status-dot[data-tone='needs'] {
-  background: var(--needs, #f0b232);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--needs, #f0b232) 25%, transparent);
+  background: var(--needs, #ffd426);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--needs, #ffd426) 25%, transparent);
 }
+.status-dot[data-tone='error'] { background: var(--err, #ff5a5a); }
 .status-dot[data-tone='idle'] { background: var(--idle, #8b929a); }
 .status-dot[data-tone='command'] {
   background: transparent;

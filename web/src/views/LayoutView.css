@@ -1,0 +1,305 @@
+/* Layout view: header + one square per pane, laid out like the tmux window. */
+
+.lv {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--bg);
+  /* The connection banner owns the top inset while it's in flow. */
+  --st: var(--safe-top, 0px);
+}
+.view-root[data-banner] .lv { --st: 0px; }
+
+.lv-frame {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  /* Screen insets as the frame sees them (its sides move when it is turned). */
+  --pt: var(--st);
+  --pr: var(--safe-right, 0px);
+  --pb: var(--safe-bottom, 0px);
+  --pl: var(--safe-left, 0px);
+  container-type: inline-size;
+}
+/* Turned 90° clockwise: frame top = screen right, right = bottom, bottom = left, left = top. */
+.lv-frame[data-rot] {
+  inset: auto;
+  left: 50%;
+  top: 50%;
+  --pt: var(--safe-right, 0px);
+  --pr: var(--safe-bottom, 0px);
+  --pb: var(--safe-left, 0px);
+  --pl: var(--st);
+}
+
+/* ---------- header ---------- */
+
+.lv-head {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px 14px;
+  padding: calc(var(--pt) + 8px) calc(var(--pr) + 12px) 6px calc(var(--pl) + 12px);
+}
+.lv-head .counts { flex-shrink: 0; }
+.lv-pills {
+  display: flex;
+  gap: 8px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.lv-actions {
+  display: flex;
+  gap: 8px;
+  margin-left: auto;
+}
+
+/* 34px to look at, 44px to hit. */
+.lv-btn {
+  position: relative;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-width: 56px;
+  height: 34px;
+  padding: 0 14px;
+  border: 1px solid var(--border);
+  border-radius: 17px;
+  background: var(--bg-elev);
+  color: var(--text-dim);
+  font: 600 13px/1 var(--font-sans);
+  white-space: nowrap;
+}
+.lv-btn::after {
+  content: '';
+  position: absolute;
+  inset: -5px -3px;
+}
+.lv-btn:active { background: var(--bg-elev-2); }
+.lv-btn[aria-pressed='true'] {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 16%, var(--bg-elev));
+  color: var(--text);
+}
+.lv-btn--primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #1a1008;
+}
+.lv-btn:disabled { opacity: 0.4; }
+.lv-pill { min-width: 0; font-variant-numeric: tabular-nums; }
+.lv-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--idle);
+}
+.lv-dot[data-tone='working'] { background: var(--working); }
+.lv-dot[data-tone='needs'] { background: var(--needs); }
+.lv-dot[data-tone='error'] { background: var(--err); }
+
+.lv-msg {
+  flex: 1;
+  display: grid;
+  place-items: center;
+  color: var(--text-dim);
+  font-size: 15px;
+}
+
+/* ---------- stage and squares ---------- */
+
+.lv-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  place-items: center;
+  padding: 6px calc(var(--pr) + 12px) calc(var(--pb) + 10px) calc(var(--pl) + 12px);
+  container-type: size;
+}
+/* Biggest box of the window's aspect that fits the stage. */
+.lv-board {
+  position: relative;
+  width: min(100cqw, 100cqh * var(--aspect));
+  height: min(100cqh, 100cqw / var(--aspect));
+  container-type: size;
+}
+
+.lv-sq {
+  --tone: var(--idle);
+  --fill: 7%;
+  --line: 45%;
+  --bw: 3px;
+  position: absolute;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  padding: 0;
+  border: var(--bw) solid color-mix(in srgb, var(--tone) var(--line), transparent);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--tone) var(--fill), var(--bg));
+  color: color-mix(in srgb, var(--tone) 30%, var(--text));
+  container-type: size;
+  -webkit-touch-callout: none;
+}
+.lv-sq[data-tone='working'] { --tone: var(--working); --fill: 20%; --line: 100%; }
+.lv-sq[data-tone='needs'] { --tone: var(--needs); --fill: 20%; --line: 100%; }
+.lv-sq[data-tone='error'] { --tone: var(--err); --fill: 20%; --line: 100%; }
+.lv-sq[data-border='dashed'] { border-style: dashed; }
+.lv-sq[data-border='dotted'] { border-style: dotted; }
+.lv-sq[data-border='double'] { border-style: double; --bw: 6px; }
+.lv-sq:active { filter: brightness(1.25); }
+.lv-sq:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+/* Needs input pulses: a tone wash fades in and out over the square. */
+.lv-sq[data-tone='needs']::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: var(--tone);
+  opacity: 0.04;
+  pointer-events: none;
+  animation: lv-pulse 1.8s ease-in-out infinite;
+}
+@keyframes lv-pulse {
+  50% { opacity: 0.22; }
+}
+
+.lv-sym {
+  font-size: 50cqmin;
+  line-height: 1;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.lv-sym[data-len='2'] { font-size: 36cqmin; }
+.lv-sym[data-len='3'] { font-size: 26cqmin; }
+
+.lv-idx {
+  position: absolute;
+  left: 6px;
+  top: 3px;
+  font: 500 10px/1.2 var(--font-mono);
+  color: var(--text-faint);
+  opacity: 0.8;
+  pointer-events: none;
+}
+
+/* Edit mode: every square carries a pencil; the one being edited is ringed. */
+.lv[data-edit] .lv-sq::before {
+  content: '✎';
+  position: absolute;
+  right: 6px;
+  top: 3px;
+  font-size: 12px;
+  line-height: 1.2;
+  color: var(--text-dim);
+  pointer-events: none;
+}
+.lv-sq[aria-pressed='true'] {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.lv-hint {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(var(--pb) + 2px);
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-faint);
+  pointer-events: none;
+}
+
+/* ---------- editor ---------- */
+
+.lv-editor {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px calc(var(--pr) + 12px) calc(var(--pb) + 8px) calc(var(--pl) + 12px);
+  border-top: 1px solid var(--border);
+  background: var(--bg-elev);
+}
+.lv-ed-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+}
+.lv-ed-target {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 140px;
+  min-width: 0;
+}
+.lv-ed-name {
+  font: 600 12px/1 var(--font-mono);
+  color: var(--text-dim);
+}
+.lv-ed-input {
+  flex: 1;
+  min-width: 0;
+  height: 44px;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg);
+  text-align: center;
+}
+.lv-ed-borders {
+  display: flex;
+  gap: 6px;
+}
+.lv-ed-border {
+  width: 44px;
+  height: 44px;
+  display: grid;
+  place-items: center;
+  border: 1px solid transparent;
+  border-radius: 10px;
+}
+.lv-ed-border[aria-pressed='true'] {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 16%, var(--bg));
+}
+.lv-ed-border span {
+  width: 28px;
+  height: 22px;
+  border: 3px solid var(--text-dim);
+  border-radius: 5px;
+}
+.lv-ed-border[data-border='dashed'] span { border-style: dashed; }
+.lv-ed-border[data-border='dotted'] span { border-style: dotted; }
+.lv-ed-border[data-border='double'] span { border-style: double; border-width: 5px; }
+.lv-ed-picks {
+  display: flex;
+  gap: 4px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.lv-ed-pick {
+  flex-shrink: 0;
+  width: 44px;
+  height: 44px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  font-size: 22px;
+  line-height: 1;
+}
+.lv-ed-pick:active { background: var(--bg-elev-2); }
+.lv-ed-pick[aria-pressed='true'] {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 16%, var(--bg));
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lv-sq[data-tone='needs']::after { animation: none; opacity: 0.12; }
+}

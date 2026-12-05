@@ -55,6 +55,9 @@ export interface PaneBase {
   index: number;
   cwd: string;
   active: boolean;
+  /** Position in window 0:1, in cells (P9). The mock lays its four COLS×ROWS panes out 2×2. */
+  left: number;
+  top: number;
 }
 
 export const COLS = 100;

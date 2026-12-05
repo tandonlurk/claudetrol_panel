@@ -17,12 +17,13 @@
 
   /* meaning */
   --accent: #d97757;   /* Claude orange */
-  --working: #5b9cf5;  /* blue */
-  --needs: #f0b232;    /* amber: needs input */
+  --working: #34d36a;  /* green: writing */
+  --needs: #ffd426;    /* yellow: needs input */
   --idle: #8b8b95;     /* grey */
   --ok: #4cc38a;
-  --err: #ef5f5f;
+  --err: #ff5a5a;      /* red: usage limit, API error, interrupted */
   --plan: #5fb3b3;     /* the terminal's 109 teal */
+  --auto: #6ea8ff;     /* auto mode chip: blue, so it can't pass for working (green) */
 
   /* type */
   --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, "JetBrains Mono", Consolas, monospace;

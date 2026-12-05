@@ -14,6 +14,7 @@
  *   __ctMock.logout()                  what the Sign out button calls (POST /api/logout)
  *   __ctMock.needsInput(paneId = '%0') open a permission dialog on a Claude pane now
  *   __ctMock.setState(paneId, 'working' | 'idle')
+ *   __ctMock.alert(paneId = '%1', kind = 'limit')  end the turn with a red result: 'interrupted' | 'limit' | 'api_error' (the card goes red until the next turn)
  *   __ctMock.speed(factor)             scenario speed (2 = twice as fast); protocol timing is unchanged
  *   __ctMock.pause() / resume()        freeze the scenario (input still works)
  *   __ctMock.restart()                 server restart: drops sockets and restarts every seq at 1
@@ -24,6 +25,7 @@
  *   ?mock=1&limited=1                  rate-limited (429): the "Too many attempts" card and its countdown
  * "Check again" / "Try again" stay refused until __ctMock.unauthorized(false) / rateLimited(false).
  */
+import type { ClaudeAlertKind } from '@claudetrol/shared';
 import { setTransport } from '../data';
 import type { LogoutResult } from '../data';
 import { MockServer } from './server';
@@ -37,6 +39,7 @@ export interface MockHandle {
   logout(): Promise<LogoutResult>;
   needsInput(paneId?: string): boolean;
   setState(paneId: string, state: 'working' | 'idle'): boolean;
+  alert(paneId?: string, kind?: ClaudeAlertKind): boolean;
   speed(factor: number): void;
   pause(): void;
   resume(): void;
@@ -72,6 +75,7 @@ export function installMock(): MockHandle {
     logout: () => server.logout(),
     needsInput: (paneId = '%0') => server.needsInput(paneId),
     setState: (paneId, state) => server.setState(paneId, state),
+    alert: (paneId = '%1', kind = 'limit') => server.alert(paneId, kind),
     speed: (factor) => server.speed(factor),
     pause: () => server.pause(),
     resume: () => server.resume(),

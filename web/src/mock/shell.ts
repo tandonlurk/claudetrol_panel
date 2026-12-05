@@ -53,6 +53,9 @@ export class ShellSim implements PaneSim {
       kind: 'shell',
       cols: COLS,
       rows: ROWS,
+      left: cfg.left,
+      top: cfg.top,
+      windowActive: true,
       active: cfg.active,
     };
   }

@@ -9,7 +9,7 @@
 //     ...agent list / hints...
 // A permission or select dialog replaces the prompt box (and the status line) with a numbered list
 // whose selected option carries a "❯" marker.
-import type { ClaudeMode, ClaudeState, PaneKind } from '@claudetrol/shared';
+import type { ClaudeAlert, ClaudeAlertKind, ClaudeMode, ClaudeState, PaneKind } from '@claudetrol/shared';
 import type { RawPane, ScreenStatus } from './types.js';
 
 // CSI, OSC, DCS/SOS/PM/APC, charset designators, and other two-byte escapes; plus 8-bit CSI.
@@ -87,13 +87,63 @@ function findPromptBox(lines: string[]): PromptBox | undefined {
   return undefined;
 }
 
+// ---------- alerts (P9) ----------
+
+const ALERT_LINES = 8;        // non-empty lines searched above the prompt box (or the dialog) for an alert
+const ALERT_TEXT_MAX = 200;
+// A line is only an alert if the message *starts* it (after an optional marker): Claude often talks about
+// limits and errors in its replies, and those lines start with prose.
+const ALERT_MARKER_RE = /^\s*(?:[⎿●⏺│]\s*)*/;
+const ALERT_PATTERNS: { kind: ClaudeAlertKind; re: RegExp }[] = [
+  // "Interrupted · What should Claude do instead?", older "Interrupted by user"
+  { kind: 'interrupted', re: /^Interrupted(?:\s*[·∙]|\s+by user\b|\s*$)/i },
+  // "API Error: 529 {...}", "API Error (Request timed out.)", "API Error: Connection error."
+  { kind: 'api_error', re: /^API Error(?:\s*[:(]|\s*$)/i },
+  // "Claude usage limit reached. ...", "Claude AI usage limit reached|1717171717", "5-hour limit reached ∙ resets 5pm",
+  // "Weekly limit reached ∙ ...", "You've hit your limit · resets 5pm", "Usage limit reached"
+  { kind: 'limit', re: /^(?:Claude (?:AI )?)?(?:[\w-]+ ){0,2}(?:usage )?limit reached\b/i },
+  { kind: 'limit', re: /^You['’]ve hit your (?:[\w-]+ )?limit\b/i },
+];
+// An echoed user message starts a turn: whatever is above it belongs to an earlier turn.
+const USER_MSG_RE = /^[>❯](\s|$)/;
+// "✻ Brewed for 3m 2s": the finished spinner sits between the reply and the prompt box.
+const DONE_SPINNER_RE = /^\s*[·✢✳✶✻✽*]\s+\S.*\sfor\s+\d/;
+
+/** The alert that `line` is, if its message starts with one of the known forms. */
+function matchAlert(line: string, only?: ClaudeAlertKind): ClaudeAlert | undefined {
+  const text = stripAnsi(line).replace(ALERT_MARKER_RE, '').trim();
+  for (const p of ALERT_PATTERNS) {
+    if ((!only || p.kind === only) && p.re.test(text)) return { kind: p.kind, text: Array.from(text).slice(0, ALERT_TEXT_MAX).join('') };
+  }
+  return undefined;
+}
+
+/**
+ * Scans `lines` upward from their end over at most ALERT_LINES non-empty lines (the finished spinner doesn't
+ * count) and stops at the echoed user message. Returns the nearest alert.
+ */
+function findAlert(lines: string[], only?: ClaudeAlertKind): ClaudeAlert | undefined {
+  let seen = 0;
+  for (let i = lines.length - 1; i >= 0 && seen < ALERT_LINES; i--) {
+    const l = lines[i];
+    if (!l.trim() || DONE_SPINNER_RE.test(l)) continue;
+    if (USER_MSG_RE.test(l)) return undefined;
+    seen++;
+    const a = matchAlert(l, only);
+    if (a) return a;
+  }
+  return undefined;
+}
+
+const withAlert = (s: ScreenStatus, alert: ClaudeAlert | undefined): ScreenStatus => (alert ? { ...s, alert } : s);
+
 // Option line of a numbered dialog, optionally inside a "│ ... │" box: "❯ 1. Yes", "  2. No (esc)".
 const OPTION_RE = /^(\s*(?:│\s*)?)(❯\s*)?(\d{1,2})[.)]\s+\S/;
 
 interface Option { line: number; n: number; col: number; selected: boolean }
 
-/** A numbered select (permission prompt, plan approval, AskUserQuestion) near the bottom. */
-function findDialog(lines: string[], from: number): boolean {
+/** A numbered select (permission prompt, plan approval, AskUserQuestion) near the bottom: the line of its option 1, or -1. */
+function findDialog(lines: string[], from: number): number {
   const opts: Option[] = [];
   for (let i = Math.max(from, lines.length - DIALOG_WINDOW); i < lines.length; i++) {
     const m = OPTION_RE.exec(lines[i]);
@@ -111,9 +161,9 @@ function findDialog(lines: string[], from: number): boolean {
       if (o.line - prev.line > 6) break;
       if (o.n === prev.n + 1 && Math.abs(o.col - run[0].col) <= 1) run.push(o);
     }
-    if (run.length >= 2 && run.some((o) => o.selected)) return true;
+    if (run.length >= 2 && run.some((o) => o.selected)) return run[0].line;
   }
-  return false;
+  return -1;
 }
 
 function lastNonEmpty(lines: string[], n: number): string[] {
@@ -131,21 +181,26 @@ export function parseStatus(plainLines: string[]): ScreenStatus {
   const tail = lastNonEmpty(lines, FALLBACK_LINES);
   // Dialogs replace the prompt box, so only a select *below* the last prompt box counts. This keeps
   // numbered lists in Claude's output (above an empty prompt box) from reading as a dialog.
-  if (findDialog(lines, box ? box.bottom + 1 : 0)) {
+  const dialog = findDialog(lines, box ? box.bottom + 1 : 0);
+  if (dialog >= 0) {
     // The status line is hidden while a dialog is open, so the mode usually can't be read.
-    return { state: 'needs_input', mode: modeFrom(tail) ?? 'unknown', looksLikeClaude: true };
+    // A limit dialog ("You've hit your limit · resets 5pm" over "1. Stop and wait for limit to reset") keeps
+    // needs_input and adds the alert; other dialogs have none.
+    const alert = findAlert(lines.slice(Math.max(0, dialog - DIALOG_WINDOW), dialog), 'limit');
+    return withAlert({ state: 'needs_input', mode: modeFrom(tail) ?? 'unknown', looksLikeClaude: true }, alert);
   }
 
   if (box) {
     const status = lines.slice(box.bottom + 1, box.bottom + 4);
     const above = lines.slice(Math.max(0, box.top - SPINNER_LOOKBACK), box.top);
     const working = status.some((l) => INTERRUPT_RE.test(l)) || above.some((l) => SPINNER_RE.test(l));
-    return { state: working ? 'working' : 'idle', mode: modeFrom(status) ?? 'default', looksLikeClaude: true };
+    const alert = working ? undefined : findAlert(lines.slice(Math.max(0, box.top - SPINNER_LOOKBACK * 2), box.top));
+    return withAlert({ state: working ? 'working' : 'idle', mode: modeFrom(status) ?? 'default', looksLikeClaude: true }, alert);
   }
 
   const hinted = tail.some((l) => CLAUDE_HINT_RE.test(l));
   const tailMode = modeFrom(tail);
   const state: ClaudeState = tail.some((l) => INTERRUPT_RE.test(l)) ? 'working' : 'idle';
   const mode: ClaudeMode = tailMode ?? (hinted ? 'default' : 'unknown');
-  return { state, mode, looksLikeClaude: hinted || tailMode !== undefined };
+  return withAlert({ state, mode, looksLikeClaude: hinted || tailMode !== undefined }, state === 'working' ? undefined : findAlert(tail));
 }

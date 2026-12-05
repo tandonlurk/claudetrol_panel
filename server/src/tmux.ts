@@ -8,7 +8,10 @@ const TIMEOUT_MS = 3000;
 const MAX_BUFFER = 64 * 1024 * 1024;
 const SEP = '\x1f';
 /** tmux prints these as `%N`, numbers and flags, so nothing in a pane can choose their bytes. */
-const FIXED = ['pane_id', 'window_index', 'pane_index', 'pane_pid', 'pane_width', 'pane_height', 'pane_active'];
+const FIXED = [
+  'pane_id', 'window_index', 'pane_index', 'pane_pid', 'pane_width', 'pane_height', 'pane_active',
+  'pane_left', 'pane_top', 'window_active',
+];
 /**
  * Free text. A directory name can hold any byte but NUL, and tmux 3.7 passes a cwd through as is (it blanks
  * a command name with control characters; older versions may not). So a SEP or `\n` in one could shift the
@@ -76,11 +79,12 @@ export function parsePaneList(out: string, nonce: string): RawPane[] {
   const ids = new Set<string>();
   for (const rec of out.split(`${SEP}${nonce}\n`)) {
     const f = rec.split(SEP);
-    const [head, id, window, index, pid, cols, rows, active] = f;
-    if (head !== nonce || f.length < 12 || !PANE_ID_RE.test(id) || ids.has(id)) continue;
-    if (![window, index, pid, cols, rows].every((n) => NUM_RE.test(n)) || !/^[01]$/.test(active)) continue;
+    const [head, id, window, index, pid, cols, rows, active, left, top, windowActive] = f;
+    if (head !== nonce || f.length < 15 || !PANE_ID_RE.test(id) || ids.has(id)) continue;
+    if (![window, index, pid, cols, rows, left, top].every((n) => NUM_RE.test(n))) continue;
+    if (!/^[01]$/.test(active) || !/^[01]$/.test(windowActive)) continue;
     ids.add(id);
-    const [session, title, command, cwd] = f.length === 12 ? f.slice(8) : ['', '', '', ''];
+    const [session, title, command, cwd] = f.length === 15 ? f.slice(11) : ['', '', '', ''];
     panes.push({
       id,
       session,
@@ -93,6 +97,9 @@ export function parsePaneList(out: string, nonce: string): RawPane[] {
       cols: Number(cols),
       rows: Number(rows),
       active: active === '1',
+      left: Number(left),
+      top: Number(top),
+      windowActive: windowActive === '1',
     });
   }
   return panes;

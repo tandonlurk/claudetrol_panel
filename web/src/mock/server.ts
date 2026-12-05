@@ -2,7 +2,7 @@
 // tell it from the real one. No DOM: timers and callbacks only (drive it from node with tsx).
 import {
   KEYS, MAX_HISTORY_LINES, MAX_INPUT_BYTES, PROTOCOL_VERSION, SETTABLE_MODES,
-  type AckMsg, type ClientMsg, type Key, type PaneEventKind, type PaneId, type PaneInfo,
+  type AckMsg, type ClaudeAlertKind, type ClientMsg, type Key, type PaneEventKind, type PaneId, type PaneInfo,
   type ServerMsg, type SessionInfo, type SettableMode,
 } from '@claudetrol/shared';
 import type { LogoutResult, SessionResult } from '../data/transport';
@@ -10,7 +10,7 @@ import { rand } from './ansi';
 import { ClaudeSim } from './claude';
 import { LEDGER_TASKS, PANEL_TASKS } from './content';
 import { ShellSim } from './shell';
-import { SimClock, type PaneSim } from './sim';
+import { COLS, ROWS, SimClock, type PaneSim } from './sim';
 
 export const MOCK_SERVER_VERSION = '0.1.0-mock';
 const TICK_MS = 100;
@@ -141,20 +141,21 @@ export class MockServer {
       },
     });
     const root = '/Users/dev/code/claudetrol_panel';
+    // Window 0:1 as 2×2, numbered like tmux's tiled split: .1 top-left, .2 bottom-left, .3 top-right, .4 bottom-right.
     const sims: PaneSim[] = [
       new ClaudeSim({
-        id: '%0', index: 1, cwd: root, active: true, sessionId: '7c1e0f52-5b9a-4d0e-9a51-2f3d8c4b6e10',
+        id: '%0', index: 1, left: 0, top: 0, cwd: root, active: true, sessionId: '7c1e0f52-5b9a-4d0e-9a51-2f3d8c4b6e10',
         topic: 'Claude control panel', mode: 'default', autoEnabled: false, tasks: PANEL_TASKS, asks: true,
         idleMs: [18_000, 24_000], wordsPerSec: 26, notifyChance: 0, start: { working: false, idleMs: 2500 },
       }, host('%0')),
-      new ShellSim({ id: '%2', index: 2, cwd: root, active: false, devServer: true }, host('%2')),
+      new ShellSim({ id: '%2', index: 2, left: 0, top: ROWS + 1, cwd: root, active: false, devServer: true }, host('%2')),
       new ClaudeSim({
-        id: '%1', index: 3, cwd: '/Users/dev/code/ledger-api', active: false, sessionId: '4f2c9a1e-08d3-4b7f-b2c6-9e5a1d7f3c28',
+        id: '%1', index: 3, left: COLS + 1, top: 0, cwd: '/Users/dev/code/ledger-api', active: false, sessionId: '4f2c9a1e-08d3-4b7f-b2c6-9e5a1d7f3c28',
         topic: 'Claude Code', mode: 'auto', autoEnabled: true, tasks: LEDGER_TASKS, asks: false,
         idleMs: [8_000, 15_000], wordsPerSec: 16, notifyChance: 0.35,
         start: { working: true, startedAgoMs: 34_000, atStep: 3 },
       }, host('%1')),
-      new ShellSim({ id: '%3', index: 4, cwd: root, active: false, devServer: false }, host('%3')),
+      new ShellSim({ id: '%3', index: 4, left: COLS + 1, top: ROWS + 1, cwd: root, active: false, devServer: false }, host('%3')),
     ];
     for (const sim of sims) {
       this.recs.set(sim.id, { sim, seq: 0, key: '', lines: [] });
@@ -460,6 +461,14 @@ export class MockServer {
     const sim = this.recs.get(pane)?.sim;
     if (!(sim instanceof ClaudeSim)) return false;
     sim.forceState(state);
+    this.refresh();
+    return true;
+  }
+
+  alert(pane: PaneId, kind: ClaudeAlertKind): boolean {
+    const sim = this.recs.get(pane)?.sim;
+    if (!(sim instanceof ClaudeSim)) return false;
+    sim.forceAlert(kind);
     this.refresh();
     return true;
   }

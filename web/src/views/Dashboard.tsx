@@ -4,7 +4,10 @@ import type { PaneId } from '@claudetrol/shared';
 import { commands, useConn, usePanes } from '../data';
 import { isFocusLost } from '../lib/focus';
 import { sortForDashboard, summarize } from '../lib/panes';
+import { useDashView } from './dashView';
+import { LayoutView } from './LayoutView';
 import { PaneCard, SkeletonCard, type ObserveFn } from './PaneCard';
+import { StatusCounts } from './StatusCounts';
 import './Dashboard.css';
 
 interface DashboardProps {
@@ -16,6 +19,16 @@ interface DashboardProps {
 let savedScrollTop = 0;
 
 export const Dashboard = memo(function Dashboard({ onVisibleChange }: DashboardProps) {
+  const [view, setView] = useDashView();
+  // The layout view shows no cards: nothing is on screen, so no previews stay subscribed.
+  useEffect(() => {
+    if (view === 'layout') onVisibleChange([]);
+  }, [view, onVisibleChange]);
+  if (view === 'layout') return <LayoutView onShowCards={() => setView('cards')} />;
+  return <CardsDashboard onVisibleChange={onVisibleChange} onShowLayout={() => setView('layout')} />;
+});
+
+function CardsDashboard({ onVisibleChange, onShowLayout }: DashboardProps & { onShowLayout: () => void }) {
   const panes = usePanes();
   const conn = useConn();
   const sorted = useMemo(() => sortForDashboard(panes), [panes]);
@@ -31,21 +44,11 @@ export const Dashboard = memo(function Dashboard({ onVisibleChange }: DashboardP
   // Signed out or rate-limited (P3): the connection banner's card says what to do; nothing else shows.
   const halted = conn.status === 'unauthorized' || conn.status === 'rate_limited';
   let summaryNode;
-  if (conn.status === 'unauthorized') summaryNode = <span>Signed out</span>;
-  else if (conn.status === 'rate_limited') summaryNode = <span>Too many attempts</span>;
-  else if (!hasHello) summaryNode = <span>Connecting…</span>;
-  else if (!summary.total) summaryNode = <span>No panes</span>;
-  else {
-    summaryNode = (
-      <>
-        {summary.needs > 0 && <span className="dash-sum-needs">{summary.needs} need{summary.needs === 1 ? 's' : ''} input</span>}
-        {summary.working > 0 && <span className="dash-sum-working">{summary.working} working</span>}
-        <span>
-          {summary.total} pane{summary.total === 1 ? '' : 's'}
-        </span>
-      </>
-    );
-  }
+  if (conn.status === 'unauthorized') summaryNode = <p className="dash-status">Signed out</p>;
+  else if (conn.status === 'rate_limited') summaryNode = <p className="dash-status">Too many attempts</p>;
+  else if (!hasHello) summaryNode = <p className="dash-status">Connecting…</p>;
+  else if (!summary.total) summaryNode = <p className="dash-status">No panes</p>;
+  else summaryNode = <StatusCounts summary={summary} />;
 
   let body;
   if (halted) {
@@ -78,15 +81,14 @@ export const Dashboard = memo(function Dashboard({ onVisibleChange }: DashboardP
   return (
     <div className="dash">
       <header className="dash-head">
-        <h1 className="dash-title">
-          <span className="dash-mark" aria-hidden>
-            ✳
-          </span>
-          Claudetrol
-        </h1>
-        <p className="dash-summary">
-          {summaryNode}
-        </p>
+        {summaryNode}
+        <button type="button" className="dash-view-btn" aria-label="Show pane layout" title="Layout view" onClick={onShowLayout}>
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden>
+            <rect x="3.5" y="3.5" width="7" height="17" rx="1.5" />
+            <rect x="13.5" y="3.5" width="7" height="7" rx="1.5" />
+            <rect x="13.5" y="13.5" width="7" height="7" rx="1.5" />
+          </svg>
+        </button>
       </header>
       <div
         className="dash-scroll"
@@ -100,7 +102,7 @@ export const Dashboard = memo(function Dashboard({ onVisibleChange }: DashboardP
       </div>
     </div>
   );
-});
+}
 
 /** Server version and Sign out (P3: POST /api/logout). Two steps, so a stray tap can't sign the phone out. */
 function DashFooter({ serverVersion }: { serverVersion: string | undefined }) {

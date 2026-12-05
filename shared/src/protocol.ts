@@ -23,9 +23,22 @@ export const KEYS = [
 ] as const;
 export type Key = (typeof KEYS)[number];
 
+/** How Claude's last turn ended badly, read from the screen (P9). */
+export type ClaudeAlertKind = 'interrupted' | 'limit' | 'api_error';
+export interface ClaudeAlert {
+  kind: ClaudeAlertKind;
+  /** The screen line that shows it: ANSI stripped, trimmed, at most 200 chars. Pane text: render as text. */
+  text: string;
+}
+
 export interface ClaudeStatus {
   state: ClaudeState;
   mode: ClaudeMode;
+  /**
+   * P9. Only while not working: the last turn ended with an interrupt, a usage limit or an API error.
+   * Gone once the next turn starts. Absent from servers before P9.
+   */
+  alert?: ClaudeAlert;
   /** From hooks, if installed. */
   sessionId?: string;
   /** ms epoch of the last hook event for this pane. */
@@ -47,6 +60,14 @@ export interface PaneInfo {
   kind: PaneKind;
   cols: number;
   rows: number;
+  /**
+   * P9. Position in its window, in cells (#{pane_left}, #{pane_top}). With cols and rows this redraws
+   * the window's layout; tmux's 1-cell borders are the gaps. Absent from servers before P9.
+   */
+  left?: number;
+  top?: number;
+  /** P9. The window is its session's current window (#{window_active}). */
+  windowActive?: boolean;
   /** Active pane of its window in tmux. */
   active: boolean;
   /** Present iff kind === 'claude'. */

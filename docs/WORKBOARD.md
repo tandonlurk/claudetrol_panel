@@ -41,6 +41,32 @@ The coordinator made two changes outside these rows: in the root `package.json`,
 - **R2-reviewer** re-verified everything at `5b5de33` (SECURITY-REVIEW.md §3.7): nothing must be fixed. The open items are in §7.1.
 - **Follow-up commit:** R2-reviewer's phase-2 write-up and this note.
 
+## Round 3 (2026-12-05, from 17:10): status colors and the layout view
+The user asked for:
+- **Header:** no logo, only counts: how many panes are working and how many need input (plus errors).
+- **Status colors on every pane:** green = working, yellow = needs input, red = error (interrupted, usage limit, API error).
+- **A minimal "layout" view:** the tmux window's real pane arrangement, landscape on the phone, each pane a colored square. You can set a custom symbol and border style per pane, and tapping a square opens that pane's terminal view.
+
+A coordinator (Claude, in the user's session) already made the shared pieces:
+- **Protocol:** P9 adds `ClaudeStatus.alert` and `PaneInfo.left` / `top` / `windowActive`, all optional (`shared/src/protocol.ts`).
+- **`web/src/lib/panes.ts`:** `paneAlert`, the `'error'` tone in `paneStatus`, and `summarize().errors`.
+- **The mock:** a 2×2 layout in window 0:1, matching the user's real tmux (.1 top-left, .2 bottom-left, .3 top-right, .4 bottom-right).
+- **Starting points:** `web/src/views/StatusCounts.{tsx,css}` and a `LayoutView` stub with props `{ onShowCards }`.
+
+The same rules apply: edit only your claimed files, and release them when done.
+
+| Agent | Work | Files claimed | tmux socket / port | Status |
+|---|---|---|---|---|
+| R3-server | P9 server side: pane positions in list-panes; alert detection in the status parser; alert in the merged status | `server/src/{tmux,types,status,poller}.ts`, `server/test/{status,poller,tmux.integration}.test.ts`, new `server/test/fixtures/*`, append P9 to `docs/PROTOCOL.md` | `ct-r3s` / 7801 | done, files released (2026-12-05): list-panes now has 15 fields (`pane_left`, `pane_top`, `window_active`); `parseStatus` sets `alert` (interrupted, limit, api_error; limit also on dialogs) only when not working; the poller compares and publishes alerts and drops them while the merged state is working. Server tests 423 pass; live-checked on `ct-r3s` / 7801. P9 section appended to `docs/PROTOCOL.md`. |
+| R3-colors | Theme tokens (green/yellow/red), header counts and a view toggle, colored card borders, pills and dots, alert scenario in the mock | `web/src/theme.css`, `web/src/views/{Dashboard,PaneCard,PaneBadges,StatusCounts}.{tsx,css}`, new `web/src/views/dashView.ts`, `web/src/lib/panes.ts`, `web/src/mock/{claude,server,index}.ts`, new `web/test/status-tone.test.ts` | Vite 5181 | **done** 2026-12-05 (files released). Tokens: working #34d36a, needs #ffd426, err #ff5a5a, new --auto #6ea8ff for the auto chip. Header = counts + 44px layout toggle; cards use `data-tone` borders; `sortForDashboard` needs, errors, rest; `useDashView` (`ct.dashView`); mock `alert()` / `__ctMock.alert(pane, kind)`; `web/test/status-tone.test.ts`. Typecheck clean, web tests pass. |
+| R3-layout | The layout view: geometry, rotation, squares, per-pane symbol and border editor, tap to open | `web/src/views/LayoutView.{tsx,css}`, new `web/src/lib/{layoutMap,decor}.ts`, new `web/test/{layoutMap,decor}.test.ts` | Vite 5182 | done: layout view with rotation, colored squares, per-pane symbol/border editor (localStorage `ct.paneDecor`, window in `ct.layoutWindow`); files released |
+
+**Coordinator check (Round 3 closed, 2026-12-05):** `npm run typecheck` clean, `npm test` passes (server 423, web 104).
+- **Mock (Chrome, at 390×780 and 844×390):** the layout view at both sizes, rotated in portrait. Yellow, red and green squares, custom symbols with dashed and dotted borders, tap → pane view → back, and the edit panel.
+- **Built app on a real server (`--socket ct-r3e`, port 7803, temporary config dir):** a 2×2 tmux like the user's (`%0` 0,0; `%2` 0,31; `%1` 107,0; `%3` 107,31) drew the same arrangement. A pane showing `interrupted-idle` and one showing `limit-dialog` both came out red ("interrupted", "usage limit"), and the header said "2 errors". Tapping a square opened its terminal view.
+- **How to sign in for this test:** sign in on `localhost:<port>`, not `127.0.0.1`. The user's own sessions use `127.0.0.1`, and cookies ignore ports. `*.localhost` hosts get a 421.
+- **Not yet tested on a real phone.**
+
 ## Released
 - From R2-reviewer: `docs/SECURITY-REVIEW.md` (2026-12-05).
 - From R2-web: `web/**` (2026-12-05).

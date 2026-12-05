@@ -1,0 +1,12 @@
+> how do we handle throttling?
+
+⏺ The rate limit middleware returns 429 when the usage limit is reached, and
+  the client retries. If the API Error: 529 shows up, it backs off. A weekly limit
+  reached message is surfaced as a toast.
+
+● The rate limit middleware returns 429 when the usage limit is reached
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────────────────────────
+  ? for shortcuts

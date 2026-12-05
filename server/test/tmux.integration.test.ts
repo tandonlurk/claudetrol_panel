@@ -84,9 +84,39 @@ describe.skipIf(!hasTmux())('tmux client (isolated server)', () => {
       expect(typeof p.title).toBe('string');
       expect(p.cwd).toMatch(/^\//);
       expect(typeof p.active).toBe('boolean');
+      expect(p.left).toBe(0);
+      expect(p.windowActive).toBe(true);
     }
+    expect(panes.map((p) => p.top)).toEqual([0, panes[0].rows + 1]); // stacked, one border row between
     expect(panes[0].rows + panes[1].rows).toBeGreaterThanOrEqual(28); // split of a 30-row window
     expect(panes.filter((p) => p.active)).toHaveLength(1);
+  });
+
+  it('reports left, top and windowActive like display-message, for a 2x2 split in a background window', async () => {
+    const tl = tmuxIso('new-window', '-d', '-P', '-F', '#{pane_id}', '-t', 't:', 'sleep 60').trim();
+    const created = [tl];
+    try {
+      created.push(tmuxIso('split-window', '-d', '-h', '-P', '-F', '#{pane_id}', '-t', tl, 'sleep 60').trim());
+      created.push(tmuxIso('split-window', '-d', '-v', '-P', '-F', '#{pane_id}', '-t', tl, 'sleep 60').trim());
+      created.push(tmuxIso('split-window', '-d', '-v', '-P', '-F', '#{pane_id}', '-t', created[1], 'sleep 60').trim());
+      const listed = await listUntil((l) => created.every((id) => l.some((p) => p.id === id)));
+      const lefts = new Set<number>();
+      const tops = new Set<number>();
+      for (const id of created) {
+        const p = listed.find((r) => r.id === id)!;
+        const [left, top, wa] = tmuxIso('display-message', '-p', '-t', id, '#{pane_left} #{pane_top} #{window_active}')
+          .trim().split(' ').map(Number);
+        expect({ left: p.left, top: p.top, windowActive: p.windowActive }).toEqual({ left, top, windowActive: wa === 1 });
+        lefts.add(p.left);
+        tops.add(p.top);
+      }
+      expect(lefts.size).toBe(2); // two columns
+      expect(tops.size).toBe(2); // two rows
+      expect(listed.find((p) => p.id === tl)!.windowActive).toBe(false);
+      expect(listed.find((p) => p.id === first)!.windowActive).toBe(true);
+    } finally {
+      for (const id of created) try { tmuxIso('kill-pane', '-t', id); } catch { /* already gone */ }
+    }
   });
 
   it('sendLiteral + sendKeys(Enter) runs a command', async () => {
@@ -265,9 +295,10 @@ describe.skipIf(!hasTmux())('tmux client (isolated server)', () => {
   it('a cwd with control characters can neither shift fields nor forge a pane', async () => {
     const dir = realpathSync(mkdtempSync(join(tmpdir(), 'ct-2c-')));
     // In the pre-2c format (id, session, window, index, title, cwd, command, pid, width, height, active), these
-    // read as a pane %99 that runs claude, and as a second record for `first`.
+    // read as a pane %99 that runs claude, and as a second record for `first`. Also tried in the current format.
     const forge = (id: string) => [id, 't', '0', '0', 'forged', 'fake', 'claude', '1', '80', '24', '1'].join('\x1f');
-    const names = ['x\x1fy', `x\n${forge('%99')}`, `x\n${forge(first)}`, 'x\ry\x01\x7f'];
+    const forgeNow = (id: string) => [id, '0', '0', '1', '80', '24', '1', '0', '0', '1', 't', 'forged', 'claude', 'fake'].join('\x1f');
+    const names = ['x\x1fy', `x\n${forge('%99')}`, `x\n${forge(first)}`, `x\n${forgeNow('%99')}`, `x\n${forgeNow(first)}`, 'x\ry\x01\x7f'];
     const opened: string[] = [];
     try {
       for (const n of names) {
@@ -333,19 +364,20 @@ describe('capTitle', () => {
 
 describe('parsePaneList', () => {
   const N = '0123456789abcdef';
-  const NUMS = ['0', '1', '123', '80', '24', '1']; // window, index, pid, width, height, active
+  const NUMS = ['0', '1', '123', '80', '24', '1', '5', '7', '1']; // window, index, pid, width, height, active, left, top, window active
   const TEXT = ['t', 'host', 'bash', '/home/x']; // session, title, command, cwd
   const rec = (id: string, text = TEXT, nums = NUMS, nonce = N) => `${[nonce, id, ...nums, ...text, nonce].join('\x1f')}\n`;
+  const withNum = (i: number, v: string) => NUMS.map((n, j) => (j === i ? v : n));
   const pane = (id: string, o: Partial<RawPane> = {}): RawPane => ({
     id, session: 't', window: 0, index: 1, title: 'host', cwd: '/home/x', command: 'bash', pid: 123, cols: 80, rows: 24,
-    active: true, ...o,
+    active: true, left: 5, top: 7, windowActive: true, ...o,
   });
 
   it('reads each record, numbers as numbers', () => {
-    const out = rec('%1') + rec('%2', ['s', '', 'claude', '/'], ['3', '0', '9', '100', '30', '0']);
+    const out = rec('%1') + rec('%2', ['s', '', 'claude', '/'], ['3', '0', '9', '100', '30', '0', '51', '0', '0']);
     expect(parsePaneList(out, N)).toEqual([
       pane('%1'),
-      pane('%2', { session: 's', window: 3, index: 0, title: '', cwd: '/', command: 'claude', pid: 9, cols: 100, rows: 30, active: false }),
+      pane('%2', { session: 's', window: 3, index: 0, title: '', cwd: '/', command: 'claude', pid: 9, cols: 100, rows: 30, active: false, left: 51, top: 0, windowActive: false }),
     ]);
     expect(parsePaneList('', N)).toEqual([]);
   });
@@ -365,13 +397,16 @@ describe('parsePaneList', () => {
 
   it('skips a record with a bad id or number, and anything that is not a whole record', () => {
     const bad = [
-      rec('%x'), rec('1'), rec(''), rec('%1', TEXT, ['0', '1', '12a', '80', '24', '1']),
-      rec('%1', TEXT, ['0', '1', '', '80', '24', '1']), rec('%1', TEXT, ['0', '1', '1', '80', '24', '2']), rec('%1', TEXT.slice(1)),
+      rec('%x'), rec('1'), rec(''), rec('%1', TEXT, withNum(2, '12a')),
+      rec('%1', TEXT, withNum(2, '')), rec('%1', TEXT, withNum(5, '2')), rec('%1', TEXT.slice(1)),
+      rec('%1', TEXT, withNum(6, 'x')), rec('%1', TEXT, withNum(7, '-1')), rec('%1', TEXT, withNum(7, '')),
+      rec('%1', TEXT, withNum(8, '2')), rec('%1', TEXT, withNum(8, '')),
     ];
     for (const b of bad) expect(parsePaneList(b + rec('%1'), N)).toEqual([pane('%1')]);
-    // Another nonce, and the pre-2c format.
+    // Another nonce, the pre-2c format, and the pre-P9 one (no left, top and window_active).
     expect(parsePaneList(rec('%1', TEXT, NUMS, 'other'), N)).toEqual([]);
     expect(parsePaneList(`${['%1', 't', '0', '1', 'host', '/x', 'bash', '123', '80', '24', '1'].join('\x1f')}\n`, N)).toEqual([]);
+    expect(parsePaneList(`${[N, '%1', '0', '1', '123', '80', '24', '1', ...TEXT, N].join('\x1f')}\n`, N)).toEqual([]);
   });
 
   it('lists an id once, as its first record', () => {

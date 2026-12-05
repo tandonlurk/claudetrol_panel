@@ -8,7 +8,7 @@ export function StatusPill({ pane }: { pane: BadgePane }) {
   const { tone, label } = paneStatus(pane);
   return (
     <span className="pill" data-tone={tone} title={tone === 'command' ? `running ${label}` : undefined}>
-      {(tone === 'working' || tone === 'needs') && <i className="pill-dot" aria-hidden />}
+      {(tone === 'working' || tone === 'needs' || tone === 'error') && <i className="pill-dot" aria-hidden />}
       {label}
     </span>
   );
@@ -34,7 +34,7 @@ export function KindBadge({ pane }: { pane: BadgePane }) {
   );
 }
 
-/** Small colored dot for tabs: working / needs / idle / unknown / command. */
+/** Small colored dot for tabs: working / needs / error / idle / unknown / command. */
 export function StatusDot({ pane }: { pane: BadgePane }) {
   return <i className="status-dot" data-tone={paneStatus(pane).tone} aria-hidden />;
 }

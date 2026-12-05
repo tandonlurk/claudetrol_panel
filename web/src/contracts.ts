@@ -9,8 +9,8 @@
 //
 // Theme tokens (B1 defines them on :root in src/theme.css; B2/B3 use them):
 //   --bg --bg-elev --bg-elev-2 --border --text --text-dim --text-faint
-//   --accent (Claude orange)  --working (blue)  --needs (amber, needs input)  --idle (grey)
-//   --ok (green)  --err (red)  --plan (teal)
+//   --accent (Claude orange)  --working (green)  --needs (yellow, needs input)  --idle (grey)
+//   --ok (green)  --err (red, also a P9 alert)  --plan (teal)  --auto (blue, the auto-mode chip)
 //   --font-mono --font-sans  --radius  --tap (min tap target, 44px)
 //   --safe-top --safe-right --safe-bottom --safe-left   (env(safe-area-inset-*))
 //   --app-height  (visual viewport height in px, kept up to date by B1; fallback 100dvh)

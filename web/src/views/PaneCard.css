@@ -1,7 +1,6 @@
 /* Dashboard pane card. */
 
 .card {
-  --needs-c: var(--needs, #f0b232);
   position: relative;
   display: flex;
   flex-direction: column;
@@ -28,19 +27,24 @@
   outline-offset: 2px;
 }
 
-/* needs_input: amber border and a pulsing glow (opacity-only animation, compositor friendly). */
-.card.is-needs {
-  border-color: color-mix(in srgb, var(--needs-c) 65%, transparent);
+/* Border by tone: green working, yellow needs input (pulsing glow), red error; the rest stay neutral. */
+.card[data-tone='working'] { --tone-c: var(--working, #34d36a); }
+.card[data-tone='needs'] { --tone-c: var(--needs, #ffd426); }
+.card[data-tone='error'] { --tone-c: var(--err, #ff5a5a); }
+.card[data-tone='working'],
+.card[data-tone='needs'],
+.card[data-tone='error'] {
+  border-color: color-mix(in srgb, var(--tone-c) 65%, transparent);
 }
-.card.is-needs::after {
+.card[data-tone='needs']::after {
   content: '';
   position: absolute;
   inset: -1px;
   border-radius: inherit;
   pointer-events: none;
   box-shadow:
-    0 0 0 1px var(--needs-c),
-    0 0 16px 1px color-mix(in srgb, var(--needs-c) 45%, transparent);
+    0 0 0 1px var(--tone-c),
+    0 0 16px 1px color-mix(in srgb, var(--tone-c) 45%, transparent);
   opacity: 0.15;
   animation: card-pulse 1.8s ease-in-out infinite;
 }
@@ -48,7 +52,7 @@
   50% { opacity: 1; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .card.is-needs::after { animation: none; opacity: 0.8; }
+  .card[data-tone='needs']::after { animation: none; opacity: 0.8; }
   .card { transition: none; }
 }
 

@@ -3,7 +3,7 @@ import type { MouseEvent } from 'react';
 import type { PaneId, PaneInfo } from '@claudetrol/shared';
 import { paneHref } from '../contracts';
 import { useScreen } from '../data';
-import { displayTitle, needsInput, paneStatus, previewIndices, shortCwd } from '../lib/panes';
+import { displayTitle, paneStatus, previewIndices, shortCwd } from '../lib/panes';
 import { KindBadge, ModeChip, StatusPill } from './PaneBadges';
 import { TerminalPreview } from './TerminalView';
 import { openPane } from './nav';
@@ -28,7 +28,8 @@ function sameCardPane(a: PaneInfo, b: PaneInfo): boolean {
       a.command === b.command &&
       a.kind === b.kind &&
       a.claude?.state === b.claude?.state &&
-      a.claude?.mode === b.claude?.mode)
+      a.claude?.mode === b.claude?.mode &&
+      a.claude?.alert?.kind === b.claude?.alert?.kind)
   );
 }
 
@@ -41,6 +42,7 @@ export const PaneCard = memo(
     }, [observe, pane.id]);
 
     const title = displayTitle(pane);
+    const status = paneStatus(pane);
     const cwd = shortCwd(pane.cwd);
     const onClick = (e: MouseEvent<HTMLAnchorElement>) => {
       if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
@@ -52,9 +54,10 @@ export const PaneCard = memo(
       <a
         ref={ref}
         href={paneHref(pane.id)}
-        className={needsInput(pane) ? 'card is-needs' : 'card'}
+        className="card"
+        data-tone={status.tone}
         onClick={onClick}
-        aria-label={`${title}, ${pane.kind}, ${paneStatus(pane).label}`}
+        aria-label={`${title}, ${pane.kind}, ${status.label}`}
       >
         <div className="card-head">
           <span className="card-title">{title}</span>
