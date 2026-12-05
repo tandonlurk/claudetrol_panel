@@ -22,6 +22,12 @@ const RATE_LIMIT_WAIT_MS = 60_000;
 /** P3: the server closes a socket with this code when its session has ended. */
 const CLOSE_SESSION_ENDED = 4401;
 const ACK_TIMEOUT_MS = 20_000;
+/**
+ * A history reply can be 8 MiB (P6), over a minute on a slow link, and pongs and acks queue behind
+ * it. While a history request is unacked, silence and ack timeouts wait up to this long instead and
+ * the foreground probe is skipped, so a slow pull isn't aborted by our own reconnect.
+ */
+const HISTORY_WAIT_MS = 120_000;
 const MAX_ACKS = 100;
 const BACKOFF_MS = [500, 1000, 2000, 4000, 8000, 10_000];
 /** conn.lastMessageAt is refreshed at most this often (the exact value drives the watchdog). */
@@ -149,6 +155,8 @@ export function createStore(): StoreImpl {
   // ---------- connection ----------
 
   const busy = (): boolean => checking || (sock !== null && !sockOpen);
+  /** A history request is sent and not yet acked (its reply arrives just before the ack). */
+  const historyPending = (): boolean => [...pending.keys()].some((id) => state.acks[id]?.type === 'history');
   /** Signed out or rate-limited (P3): nothing retries until the user asks. */
   const halted = (): boolean => state.conn.status === 'unauthorized' || state.conn.status === 'rate_limited';
 
@@ -301,7 +309,8 @@ export function createStore(): StoreImpl {
   function startLiveness(ws: SocketLike): void {
     pingTimer = setInterval(() => sendRaw({ t: 'ping' }), PING_MS);
     watchdogTimer = setInterval(() => {
-      if (sock === ws && Date.now() - lastMessageAt > SILENCE_MS) reconnectAfterDeadSocket('Connection timed out');
+      const limit = historyPending() ? HISTORY_WAIT_MS : SILENCE_MS;
+      if (sock === ws && Date.now() - lastMessageAt > limit) reconnectAfterDeadSocket('Connection timed out');
     }, WATCHDOG_MS);
   }
 
@@ -322,7 +331,8 @@ export function createStore(): StoreImpl {
         reconnectAfterDeadSocket('Connection lost');
         return;
       }
-      if (probeTimer !== undefined) return;
+      // The pong would queue behind the history reply; the watchdog still covers a dead socket.
+      if (probeTimer !== undefined || historyPending()) return;
       const ws = sock;
       const sentAt = Date.now();
       sendRaw({ t: 'ping' });
@@ -499,6 +509,17 @@ export function createStore(): StoreImpl {
     p.resolve(entry);
   }
 
+  /** Fails the command after `ms`, or keeps waiting (up to HISTORY_WAIT_MS) while a history reply is due. */
+  function ackTimer(id: string, sentAt: number, ms: number): Timer {
+    return setTimeout(() => {
+      const p = pending.get(id);
+      if (!p) return;
+      const left = sentAt + HISTORY_WAIT_MS - Date.now();
+      if (left > 0 && historyPending()) p.timer = ackTimer(id, sentAt, left);
+      else settle(id, false, 'timeout');
+    }, ms);
+  }
+
   function command(
     type: CommandType, pane: PaneId, build: (id: string) => ClientMsg,
     extra: Partial<AckEntry> = {}, preError?: string,
@@ -506,9 +527,9 @@ export function createStore(): StoreImpl {
     const id = `${idPrefix}-${(++idCounter).toString(36)}`;
     let resolve!: (e: AckEntry) => void;
     const ack = new Promise<AckEntry>((r) => { resolve = r; });
-    const timer = setTimeout(() => settle(id, false, 'timeout'), ACK_TIMEOUT_MS);
-    pending.set(id, { resolve, timer });
-    addAck({ id, type, pane, status: 'pending', sentAt: Date.now(), ...extra });
+    const sentAt = Date.now();
+    pending.set(id, { resolve, timer: ackTimer(id, sentAt, ACK_TIMEOUT_MS) });
+    addAck({ id, type, pane, status: 'pending', sentAt, ...extra });
     const error = preError ?? (!sockOpen ? 'not connected' : !sendRaw(build(id)) ? 'disconnected' : undefined);
     if (error) settle(id, false, error);
     return { id, ack };

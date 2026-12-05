@@ -4,6 +4,7 @@ import { MAX_INPUT_BYTES } from '@claudetrol/shared';
 import type { PaneId, PaneKind } from '@claudetrol/shared';
 import type { AckEntry } from '../contracts';
 import { commands, store } from '../data';
+import { composerKey, sendGuard } from './guards';
 import { describeAckError, formatBytes, keepFocus, useRerenderAt, utf8Length } from './util';
 
 const ERROR_MS = 5000;
@@ -14,7 +15,14 @@ const CONTROL_CHARS = /[\x00-\x08\x0b-\x1f\x7f-\x9f]/g;
 
 // Module level so drafts and in-flight sends survive pane switches and remounts.
 const drafts = new Map<PaneId, string>();
-interface Inflight { id: string; text: string; ack: Promise<AckEntry>; refocus: boolean }
+interface Inflight {
+  id: string;
+  text: string;
+  ack: Promise<AckEntry>;
+  refocus: boolean;
+  /** Set when the confirm row sent it: the row stays, inert, until the ack (F22). */
+  lines?: number;
+}
 const inflight = new Map<PaneId, Inflight>();
 
 // Signed out or rate-limited (P3): forget every draft, so nothing typed outlives the session.
@@ -132,7 +140,8 @@ export function Composer({ paneId, kind, enabled }: ComposerProps): JSX.Element 
 
   /** `confirmed`: the confirm row's "Send N lines" button. */
   const send = (confirmed = false) => {
-    if (!enabled || sending) return;
+    // F24: the second tap of a double tap. After the ack the text is gone, and it would send an Enter.
+    if (!enabled || sending || sendGuard.heldUntil(paneId) > Date.now()) return;
     if (tooLong) {
       setError({
         msg: `Too long to send: ${formatBytes(bytes)} (max ${formatBytes(MAX_INPUT_BYTES)})`,
@@ -152,8 +161,11 @@ export function Composer({ paneId, kind, enabled }: ComposerProps): JSX.Element 
     setArmed(undefined);
     const sentText = text;
     const s = blank ? commands.sendKeys(paneId, ['Enter']) : commands.sendInput(paneId, sentText, true);
+    // F22: the composer changes height at the ack, moving the controls above it under the finger.
+    sendGuard.hold(paneId, s.ack);
     const entry: Inflight = {
       id: s.id, text: sentText, ack: s.ack, refocus: document.activeElement === ref.current,
+      lines: isArmed ? info.lines : undefined,
     };
     inflight.set(paneId, entry);
     // Registered before the component's own handler, so the draft is settled first.
@@ -173,56 +185,75 @@ export function Composer({ paneId, kind, enabled }: ComposerProps): JSX.Element 
     if (armed) setArmed(undefined);
   };
 
-  const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    // Plain Enter inserts a newline; Cmd/Ctrl+Enter sends (hardware keyboards).
-    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing) {
-      e.preventDefault();
-      send();
-    } else if (e.key === 'Escape' && isArmed) {
-      e.preventDefault();
-      setArmed(undefined);
-    }
+  const cancel = () => {
+    if (sending) return;
+    // The row goes and the controls above drop: a second tap mustn't land on a quick key.
+    sendGuard.hold(paneId);
+    setArmed(undefined);
   };
 
-  const message = shownError
-    ?? (tooLong ? `${formatBytes(bytes)}: over the ${formatBytes(MAX_INPUT_BYTES)} limit` : undefined);
+  const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    // Plain Enter inserts a newline; Cmd/Ctrl+Enter sends (hardware keyboards).
+    const act = composerKey({
+      key: e.key, metaKey: e.metaKey, ctrlKey: e.ctrlKey, repeat: e.repeat, isComposing: e.nativeEvent.isComposing,
+    }, isArmed);
+    if (!act) return;
+    e.preventDefault();
+    if (act === 'send') send();
+    else if (act === 'disarm') setArmed(undefined);
+  };
+
+  const overNote = !shownError && tooLong
+    ? `${formatBytes(bytes)}: over the ${formatBytes(MAX_INPUT_BYTES)} limit` : undefined;
+  // F22: a confirmed send keeps its row, inert, until the ack, so nothing above it moves meanwhile.
+  const confirmLines = sending ? sending.lines : isArmed ? info.lines : undefined;
   const notes: string[] = [];
   if (info.controls > 0) notes.push(controlNote(info));
-  if (lineRisk && !isArmed) notes.push(`${info.lines} lines: ${runsWhat(kind)} may run each line as soon as it arrives.`);
+  if (lineRisk && confirmLines === undefined) {
+    notes.push(`${info.lines} lines: ${runsWhat(kind)} may run each line as soon as it arrives.`);
+  }
   const sendLabel = isArmed ? `Send ${info.lines} lines` : blank ? 'Send Enter' : 'Send';
 
   return (
     <div className="ctl-composer">
-      {message && <div className="ctl-composer-err" role={shownError ? 'alert' : 'status'}>{message}</div>}
-      {notes.length > 0 && (
-        <div className="ctl-composer-note" role="status">
-          {notes.map((n) => <span key={n}>{n}</span>)}
-        </div>
-      )}
-      {isArmed && (
-        <div className="ctl-composer-confirm" role="alert">
-          <span className="ctl-composer-confirm-text">
-            Send {info.lines} lines? {runsWhat(kind, true)} may run each one as soon as it arrives.
+      {shownError && <div className="ctl-composer-err" role="alert">{shownError}</div>}
+      {/* Always mounted: a live region that appears together with its text may go unannounced (F23). */}
+      <div className="ctl-composer-note" role="status">
+        {overNote && <span className="ctl-composer-note-err">{overNote}</span>}
+        {notes.map((n) => <span key={n}>{n}</span>)}
+      </div>
+      {confirmLines !== undefined && (
+        <div className="ctl-composer-confirm">
+          <span className="ctl-composer-confirm-text" role="alert">
+            Send {confirmLines} lines? {runsWhat(kind, true)} may run each one as soon as it arrives.
           </span>
           <span className="ctl-composer-confirm-btns">
             <button
               type="button"
               className="ctl-confirm-btn"
+              // Not `disabled` while sending: a tap on a disabled button would blur the textarea.
+              aria-disabled={sending ? true : undefined}
               onPointerDown={keepFocus}
               onMouseDown={keepFocus}
-              onClick={() => setArmed(undefined)}
+              onClick={cancel}
             >
               Cancel
             </button>
             <button
               type="button"
               className="ctl-confirm-btn ctl-confirm-btn--go"
+              aria-busy={sending ? true : undefined}
+              aria-disabled={sending ? true : undefined}
               disabled={!enabled}
               onPointerDown={keepFocus}
               onMouseDown={keepFocus}
               onClick={() => send(true)}
             >
-              Send {info.lines} lines
+              {/* Both labels take up the same space, so the button keeps its size. */}
+              <span className={`ctl-confirm-label${sending ? ' ctl-confirm-label--busy' : ''}`}>
+                <span>Send {confirmLines} lines</span>
+                <span>Sending…</span>
+              </span>
             </button>
           </span>
         </div>

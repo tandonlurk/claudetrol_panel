@@ -18,6 +18,11 @@ export function paneLabel(pane: PaneInfo | undefined, fallback: string): string 
   return cleanTitle(pane.title) || pane.target || pane.id;
 }
 
+/** The target to show beside paneLabel(): a program sets its pane's title, never its target (F17). */
+export function paneTarget(pane: PaneInfo | undefined, label: string): string | undefined {
+  return pane?.target && pane.target !== label ? pane.target : undefined;
+}
+
 /** UTF-8 byte length without allocating (lone surrogates count as U+FFFD, like TextEncoder). */
 export function utf8Length(s: string): number {
   let n = 0;
@@ -67,14 +72,22 @@ export function useRerenderAt(at: number | undefined): void {
   }, [at]);
 }
 
-/** Re-render every `ms` while `active` (countdowns). */
-export function useTicker(active: boolean, ms: number): void {
-  const [, bump] = useReducer((x: number) => x + 1, 0);
-  useEffect(() => {
-    if (!active) return;
-    const t = window.setInterval(bump, ms);
-    return () => window.clearInterval(t);
-  }, [active, ms]);
+/** Whole seconds left until `until` (ms epoch), rounded up; 0 once it has passed, or with no `until`. */
+export function secondsLeft(until: number | undefined, now: number): number {
+  return until === undefined ? 0 : Math.max(0, Math.ceil((until - now) / 1000));
+}
+
+/** When secondsLeft(until, ·) next changes (stable within a second); undefined once it has reached 0. */
+export function nextTick(until: number | undefined, now: number): number | undefined {
+  if (until === undefined || until <= now) return undefined;
+  return now + ((until - now) % 1000 || 1000);
+}
+
+/** secondsLeft(until), re-rendering once per second until it reaches 0 and not after (F24). */
+export function useCountdown(until: number | undefined): number {
+  const now = Date.now();
+  useRerenderAt(nextTick(until, now));
+  return secondsLeft(until, now);
 }
 
 /** Vibrate if the device can (iOS Safari can't); never throws. */

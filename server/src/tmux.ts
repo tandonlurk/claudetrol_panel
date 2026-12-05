@@ -7,11 +7,21 @@ import type { Capture, CaptureOptions, PaneId, RawPane, TmuxClient, TmuxClientOp
 const TIMEOUT_MS = 3000;
 const MAX_BUFFER = 64 * 1024 * 1024;
 const SEP = '\x1f';
-const FORMAT = [
-  'pane_id', 'session_name', 'window_index', 'pane_index', 'pane_title', 'pane_current_path',
-  'pane_current_command', 'pane_pid', 'pane_width', 'pane_height', 'pane_active',
-].map((f) => `#{${f}}`).join(SEP);
+/** tmux prints these as `%N`, numbers and flags, so nothing in a pane can choose their bytes. */
+const FIXED = ['pane_id', 'window_index', 'pane_index', 'pane_pid', 'pane_width', 'pane_height', 'pane_active'];
+/**
+ * Free text. A directory name can hold any byte but NUL, and tmux 3.7 passes a cwd through as is (it blanks
+ * a command name with control characters; older versions may not). So a SEP or `\n` in one could shift the
+ * fields or end the record and forge another, e.g. after cd'ing into a directory from a cloned repo.
+ * tmux 3.0+ (regex `s///`) swaps control characters for `_`. The bytes are literal because the colons in
+ * `[[:cntrl:]]` would end the modifier.
+ */
+const TEXT = ['session_name', 'pane_title', 'pane_current_command', 'pane_current_path']
+  .map((f) => `#{s/[\x01-\x1f\x7f]/_/:${f}}`);
+const NUM_RE = /^\d{1,10}$/;
 
+/** Any program in a pane can set the pane's title (OSC 2) to any length, and it goes out in every pane list. */
+const MAX_TITLE_CHARS = 256;
 /** tmux's ways of saying "there is no server on this socket". */
 const NO_SERVER_RE = /no server running|error connecting to|no such file or directory|connection refused|server exited/i;
 /** Only the `%N` pane-id form. Other target forms (`s:w.p`, names) are never accepted here. */
@@ -38,8 +48,54 @@ export function isSafeKeyName(key: unknown): key is string {
   return typeof key === 'string' && key !== '' && !key.startsWith('-') && !key.endsWith(';');
 }
 
+/** The first `max` code points of `s`, never half of a surrogate pair. */
+export function capTitle(s: string, max = MAX_TITLE_CHARS): string {
+  if (s.length <= max) return s;
+  let end = 0;
+  for (let n = 0; n < max && end < s.length; n++) end += s.codePointAt(end)! > 0xffff ? 2 : 1;
+  return s.slice(0, end);
+}
+
 function assertPaneId(pane: unknown): void {
   if (typeof pane !== 'string' || !PANE_ID_RE.test(pane)) throw new TmuxError('invalid pane id', '', []);
+}
+
+/** A list-panes format whose records start and end with `nonce`, which no pane can predict. */
+function paneFormat(nonce: string): string {
+  return [nonce, ...FIXED.map((f) => `#{${f}}`), ...TEXT, nonce].join(SEP);
+}
+
+/**
+ * Parses `list-panes -F paneFormat(nonce)` output. Only `SEP nonce \n` ends a record, so text that tmux
+ * didn't clean (before 3.0) can't split one or forge another. If it shifted the text fields, they're all
+ * blank, so a pane can't fake its kind. A pane in several sessions (grouped, or a linked window) is listed
+ * once.
+ */
+export function parsePaneList(out: string, nonce: string): RawPane[] {
+  const panes: RawPane[] = [];
+  const ids = new Set<string>();
+  for (const rec of out.split(`${SEP}${nonce}\n`)) {
+    const f = rec.split(SEP);
+    const [head, id, window, index, pid, cols, rows, active] = f;
+    if (head !== nonce || f.length < 12 || !PANE_ID_RE.test(id) || ids.has(id)) continue;
+    if (![window, index, pid, cols, rows].every((n) => NUM_RE.test(n)) || !/^[01]$/.test(active)) continue;
+    ids.add(id);
+    const [session, title, command, cwd] = f.length === 12 ? f.slice(8) : ['', '', '', ''];
+    panes.push({
+      id,
+      session,
+      window: Number(window),
+      index: Number(index),
+      title: capTitle(title),
+      cwd,
+      command,
+      pid: Number(pid),
+      cols: Number(cols),
+      rows: Number(rows),
+      active: active === '1',
+    });
+  }
+  return panes;
 }
 
 export function createTmuxClient(opts: TmuxClientOptions = {}): TmuxClient {
@@ -60,33 +116,15 @@ export function createTmuxClient(opts: TmuxClientOptions = {}): TmuxClient {
   }
 
   async function listPanes(): Promise<RawPane[]> {
+    const nonce = randomBytes(8).toString('hex');
     let out: string;
     try {
-      out = await run(['list-panes', '-a', '-F', FORMAT]);
+      out = await run(['list-panes', '-a', '-F', paneFormat(nonce)]);
     } catch (e) {
       if (e instanceof TmuxError && NO_SERVER_RE.test(e.message)) return [];
       throw e;
     }
-    const panes: RawPane[] = [];
-    for (const line of out.split('\n')) {
-      if (!line) continue;
-      const f = line.split(SEP);
-      if (f.length < 11) continue;
-      panes.push({
-        id: f[0],
-        session: f[1],
-        window: Number(f[2]),
-        index: Number(f[3]),
-        title: f[4],
-        cwd: f[5],
-        command: f[6],
-        pid: Number(f[7]),
-        cols: Number(f[8]),
-        rows: Number(f[9]),
-        active: f[10] === '1',
-      });
-    }
-    return panes;
+    return parsePaneList(out, nonce);
   }
 
   async function capture(pane: PaneId, o: CaptureOptions = {}): Promise<Capture> {

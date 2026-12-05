@@ -3,7 +3,8 @@ import type { JSX } from 'react';
 import type { EventMsg, PaneEventKind, PaneId } from '@claudetrol/shared';
 import { paneHref } from '../contracts';
 import { commands, store, useStore } from '../data';
-import { paneLabel, useRerenderAt, useTicker } from './util';
+import { isFocusLost } from '../lib/focus';
+import { paneLabel, paneTarget, useCountdown, useRerenderAt } from './util';
 
 const CONNECT_GRACE_MS = 600;
 const CONNECTED_FLASH_MS = 1500;
@@ -13,7 +14,7 @@ const MAX_TOASTS = 3;
 const CHECK_FEEDBACK_MS = 800;
 
 const UNAUTHORIZED_TEXT = 'Signed out. Scan the QR code in the Claudetrol terminal on your Mac.';
-const UNAUTHORIZED_SUB = 'Each code works once. Press Enter in that terminal for a fresh one.';
+const UNAUTHORIZED_SUB = 'Each code works once. Run the kill -USR1 command shown in that terminal for a fresh one.';
 const RATE_LIMITED_TEXT = 'Too many attempts. Try again in a minute.';
 
 /** Set on the first successful open, so only *re*connects show "Connected". */
@@ -53,10 +54,16 @@ export function ConnectionBanner(): JSX.Element | null {
     everOpened = true;
   }, [status]);
   useRerenderAt(connectedUntil || undefined);
-  useTicker(status === 'reconnecting' && retryAt !== undefined, 250);
-  useTicker(status === 'rate_limited', 1000);
+  const secs = useCountdown(status === 'reconnecting' ? retryAt : undefined);
+  const wait = useCountdown(status === 'rate_limited' ? retryAt : undefined);
   const [checkingUntil, setCheckingUntil] = useState(0);
   useRerenderAt(checkingUntil || undefined);
+  const halted = status === 'unauthorized' || status === 'rate_limited';
+  const cardRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    // Focus went with whatever had it (Sign out, most often): put it on the card, not the page (F23).
+    if (halted && isFocusLost()) cardRef.current?.focus();
+  }, [halted]);
 
   const now = Date.now();
   const errorLine = error ? <div className="ctl-banner-err">⚠ {error}</div> : null;
@@ -67,53 +74,67 @@ export function ConnectionBanner(): JSX.Element | null {
   );
   // P3: signed out or rate-limited, nothing retries by itself; this button is the one way to check again.
   const checking = now < checkingUntil;
-  const checkAgain = (label: string, waitSecs = 0) => (
-    <button
-      type="button"
-      className="ctl-banner-btn"
-      disabled={checking || waitSecs > 0}
-      onClick={() => {
-        setCheckingUntil(Date.now() + CHECK_FEEDBACK_MS);
-        commands.reconnectNow();
-      }}
-    >
-      {checking ? 'Checking…' : waitSecs > 0 ? `${label} in ${waitSecs}s` : label}
-    </button>
-  );
+  const checkAgain = (label: string, waitSecs = 0) => {
+    const off = checking || waitSecs > 0;
+    return (
+      <button
+        type="button"
+        className="ctl-banner-btn"
+        // Not `disabled`: that would drop keyboard focus each time it's pressed (F23).
+        aria-disabled={off || undefined}
+        onClick={() => {
+          if (off) return;
+          setCheckingUntil(Date.now() + CHECK_FEEDBACK_MS);
+          commands.reconnectNow();
+        }}
+      >
+        {checking ? 'Checking…' : waitSecs > 0 ? `${label} in ${waitSecs}s` : label}
+      </button>
+    );
+  };
+  // F23: the halted cards' live regions hold only their fixed text, so the button's countdown isn't re-read.
+  const haltedError = error ? <div className="ctl-banner-err" role="alert">⚠ {error}</div> : null;
 
   let banner: JSX.Element | null = null;
   if (status === 'unauthorized') {
     banner = (
-      <div className="ctl-banner ctl-banner--unauth" role="alert">
-        <div className="ctl-unauth-card">
+      <div className="ctl-banner ctl-banner--unauth">
+        <div className="ctl-unauth-card" ref={cardRef} tabIndex={-1}>
           <LockIcon />
-          <p className="ctl-unauth-text">{UNAUTHORIZED_TEXT}</p>
-          <p className="ctl-unauth-sub">{UNAUTHORIZED_SUB}</p>
+          <div className="ctl-unauth-msg" role="alert">
+            <p className="ctl-unauth-text">{UNAUTHORIZED_TEXT}</p>
+            <p className="ctl-unauth-sub">{UNAUTHORIZED_SUB}</p>
+          </div>
           {checkAgain('Check again')}
-          {errorLine}
+          {haltedError}
         </div>
       </div>
     );
   } else if (status === 'rate_limited') {
-    const wait = retryAt === undefined ? 0 : Math.max(0, Math.ceil((retryAt - now) / 1000));
     banner = (
-      <div className="ctl-banner ctl-banner--unauth" role="alert">
-        <div className="ctl-unauth-card">
+      <div className="ctl-banner ctl-banner--unauth">
+        <div className="ctl-unauth-card" ref={cardRef} tabIndex={-1}>
           <ClockIcon />
-          <p className="ctl-unauth-text">{RATE_LIMITED_TEXT}</p>
+          <div className="ctl-unauth-msg" role="alert">
+            <p className="ctl-unauth-text">{RATE_LIMITED_TEXT}</p>
+          </div>
           {checkAgain('Try again', wait)}
-          {errorLine}
+          {haltedError}
         </div>
       </div>
     );
   } else if (status === 'reconnecting' || (connecting && graceOver && !online)) {
-    const secs = retryAt === undefined ? 0 : Math.max(0, Math.ceil((retryAt - now) / 1000));
     banner = (
       <div className={`ctl-banner ${online ? 'ctl-banner--reconnecting' : 'ctl-banner--offline'}`} role="status">
         <span className="ctl-banner-dot" aria-hidden="true" />
         <span className="ctl-banner-text">
-          {!online ? 'Offline — waiting for network'
-            : secs > 0 ? `Reconnecting in ${secs}s…` : 'Reconnecting…'}
+          {!online ? 'Offline — waiting for network' : (
+            <>
+              Reconnecting
+              {/* F23: the ticking seconds stay out of this live region; the attempt number changes rarely. */}
+              <span aria-hidden="true">{secs > 0 ? ` in ${secs}s…` : '…'}</span>
+            </>
+          )}
           {online && status === 'reconnecting' && (
             <span className="ctl-banner-sub"> (attempt {Math.max(1, attempt)})</span>
           )}
@@ -158,6 +179,7 @@ interface Toast {
   pane: PaneId;
   kind: PaneEventKind;
   title: string;
+  target?: string;
   message?: string;
 }
 
@@ -165,7 +187,8 @@ let toastSeq = 0;
 
 function toToast(ev: EventMsg): Toast {
   const pane = store.getState().panes.find((p) => p.id === ev.pane);
-  return { key: ++toastSeq, pane: ev.pane, kind: ev.kind, title: paneLabel(pane, ev.pane), message: ev.message };
+  const title = paneLabel(pane, ev.pane);
+  return { key: ++toastSeq, pane: ev.pane, kind: ev.kind, title, target: paneTarget(pane, title), message: ev.message };
 }
 
 function Toasts(): JSX.Element {
@@ -217,6 +240,7 @@ function Toasts(): JSX.Element {
               </span>
             </span>
           )}
+          {t.target && <span className="ctl-toast-target">{t.target}</span>}
           <span className="ctl-toast-go" aria-hidden="true">›</span>
         </button>
       ))}

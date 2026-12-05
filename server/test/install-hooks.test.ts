@@ -232,7 +232,7 @@ describe('main', () => {
     expect(main(['--settings', settings, '--dry-run'], io())).toBe(0);
     expect(readFileSync(settings, 'utf8')).toBe('{"model":"opus"}');
     expect(backups()).toHaveLength(0);
-    expect(existsSync(join(dir, 'config', 'hook-secret'))).toBe(false);
+    expect(existsSync(join(dir, 'config'))).toBe(false); // not even an empty config dir (SECURITY-REVIEW F21)
     expect(out.join('\n')).toContain('"Notification"');
   });
 
@@ -338,6 +338,64 @@ describe('main', () => {
     writeFileSync(settings, JSON.stringify({ hooks: { ...addClaudetrolHooks({}, ourCommands()[0]).hooks, Stop: { odd: 1 } } }));
     expect(main(['--settings', settings, '--uninstall'], io())).toBe(0);
     expect(JSON.parse(readFileSync(settings, 'utf8'))).toEqual({ hooks: { Stop: { odd: 1 } } });
+  });
+
+  // Root may write anyway, so these only mean something for a normal user.
+  const asUser = it.skipIf(process.getuid?.() === 0);
+
+  asUser('refuses a read-only settings file up front: one line, nothing written (SECURITY-REVIEW F21)', () => {
+    const settings = join(dir, 'settings.json');
+    writeFileSync(settings, '{}');
+    chmodSync(settings, 0o444);
+    expect(main(['--settings', settings], io())).toBe(1);
+    expect(err).toEqual([`${settings} is not writable; nothing was changed.`]);
+    expect(readFileSync(settings, 'utf8')).toBe('{}');
+    expect(backups()).toHaveLength(0);
+    expect(existsSync(join(dir, 'config'))).toBe(false); // no secret, no script copy
+
+    // Uninstall: same refusal, and the script copy the hooks point at stays.
+    chmodSync(settings, 0o644);
+    expect(main(['--settings', settings], io())).toBe(0);
+    const installed = readFileSync(settings, 'utf8');
+    chmodSync(settings, 0o444);
+    err = [];
+    expect(main(['--settings', settings, '--uninstall'], io())).toBe(1);
+    expect(err).toEqual([`${settings} is not writable; nothing was changed.`]);
+    expect(readFileSync(settings, 'utf8')).toBe(installed);
+    expect(existsSync(installedHookPath())).toBe(true);
+
+    // Nothing to write: a re-install still works (it only refreshes the copy).
+    expect(main(['--settings', settings], io())).toBe(0);
+    expect(out.join('\n')).toMatch(/already installed/);
+  });
+
+  asUser('refuses when the directory the write or backup needs is read-only', () => {
+    const ro = join(dir, 'ro');
+    mkdirSync(ro);
+    writeFileSync(join(ro, 'settings.json'), '{}');
+    chmodSync(ro, 0o555);
+    try {
+      expect(main(['--settings', join(ro, 'settings.json')], io())).toBe(1);
+      expect(err).toEqual([`${ro} is not writable, so ${join(ro, 'settings.json')} can't be updated; nothing was changed.`]);
+      expect(readdirSync(ro)).toEqual(['settings.json']); // no backup, no temp file
+      err = [];
+      expect(main(['--settings', join(ro, 'new', 'settings.json')], io())).toBe(1); // a new file under it
+      expect(err).toEqual([`${ro} is not writable, so ${join(ro, 'new', 'settings.json')} can't be updated; nothing was changed.`]);
+      expect(existsSync(join(dir, 'config'))).toBe(false);
+    } finally {
+      chmodSync(ro, 0o755);
+    }
+  });
+
+  it('warns when the hook socket path would be too long for the server to listen on (SECURITY-REVIEW F21)', () => {
+    expect(main(['--settings', join(dir, 'settings.json')], io())).toBe(0);
+    expect(err).toEqual([]);
+    process.env.CLAUDETROL_CONFIG_DIR = join(dir, 'x'.repeat(120));
+    expect(main(['--settings', join(dir, 'settings.json')], io())).toBe(0); // a warning, not a refusal
+    expect(err).toHaveLength(1);
+    expect(err[0]).toMatch(/hook socket path .*hook-default\.sock is longer than 103 bytes/);
+    expect(err[0]).toMatch(/CLAUDETROL_CONFIG_DIR/);
+    expect(existsSync(installedHookPath())).toBe(true);
   });
 
   it('counts only the exact installed command and the pre-F2 repo command as ours', () => {

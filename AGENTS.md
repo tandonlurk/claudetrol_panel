@@ -2,6 +2,8 @@
 
 A phone control panel for Claude Code sessions (and shells) running in tmux panes. A local Node server mirrors each pane: it captures the screen with `capture-pane` and types into the pane with `send-keys` or a paste. It serves a mobile web app over a WebSocket, and you reach it from the phone through a Cloudflare quick tunnel protected by a token.
 
+Requires Node 22.12+ and tmux 3.0+ (the pane list uses tmux's regex `s///` format modifier); `--tunnel` also needs `cloudflared`.
+
 ## Layout and ownership
 Two groups build in parallel. **Edit only the directories your group owns.**
 
@@ -25,15 +27,22 @@ The internal server interfaces are in `server/src/types.ts`, and the on-disk con
 ## Commands
 ```bash
 npm run dev:server                 # tsx watch server/src/index.ts  (add `-- --socket ct-test` for isolated)
-npm run dev:web                    # vite on :5173, proxying /ws /auth /api -> :7777
+npm run dev:web                    # vite on :5173, proxying /ws /auth /api -> :7777 (CLAUDETROL_PORT=<port> for another server)
 npm run build                      # builds web/dist
-npm start                          # serves web/dist + /ws on 127.0.0.1:7777 and prints the auth URL
+npm start                          # serves web/dist + /ws on 127.0.0.1:7777 and prints a sign-in link
 npm run tunnel                     # = npm start -- --tunnel: also opens a cloudflared quick tunnel + prints a phone QR (retries on Cloudflare 429s)
 npm start -- --socket ct-test      # point at an isolated tmux server
-npm test                           # server vitest (unit + isolated-tmux integration)
+npm test                           # server + web vitest (server: unit + isolated-tmux integration)
+npm test -w web                    # web only: web/test/, node env, no DOM
 npm run typecheck
 npm run hooks:install              # opt-in: adds Claude hooks to ~/.claude/settings.json (backs it up first)
 ```
+For a second Vite alongside the first: `CLAUDETROL_PORT=<port> npm run dev:web -- --port <p>` (strictPort is on).
+
+Sign-in links are `/auth?code=…`: each works once, for 10 minutes. `kill -USR1 <pid>` (the pid is printed) prints fresh ones; the server never reads its terminal, so `npm start &` is fine. With `--tunnel` the phone link and QR come once the tunnel is up, and the "Open on this Mac" link only with `--local-link`; without `--tunnel` that link is always printed. Scripts and tests can use `/auth?token=…` with the token from `<config dir>/token`.
+
+Cookies ignore ports, so signing in on this Mac (any loopback Host, including `localhost:5173`) exposes the cookie to every local port. Those sessions end after 1 hour idle or 12 hours; others after 7 days idle or 30 days.
+
 Everything lives in `~/.config/claudetrol/`, mode 0700:
 
 | File | What |
@@ -52,10 +61,10 @@ Hooks reach the server only through that Unix socket, never over TCP. The hook s
 ```bash
 tmux -L ct-test new-session -d -s t -x 100 -y 30 'bash --norc'
 tmux -L ct-test split-window -t t 'bash --norc'
-npm start -- --socket ct-test      # note the printed http://127.0.0.1:7777/auth?token=… URL
-# frontend: open http://localhost:5173/auth?token=… (dev) or :7777 (built) at a 390x844 viewport
+npm start -- --socket ct-test      # note the printed http://127.0.0.1:7777/auth?code=… link
+# frontend: open that link on :7777 (built) or on localhost:5173 (dev), at a 390x844 viewport
 tmux -L ct-test kill-server        # clean up
 ```
-Frontend-only work: `npm run dev:web`, then open `http://localhost:5173/?mock=1`. The in-browser mock implements the full protocol, so no server is needed.
+Frontend-only work: `npm run dev:web`, then open `http://localhost:5173/?mock=1`. The in-browser mock implements the full protocol, so no server is needed. `?mock=1&signedOut=1` and `?mock=1&limited=1` open the signed-out and rate-limited screens, as do `__ctMock.unauthorized()` and `rateLimited()` in the console. The mock, these URLs and the `window.__ctMock` / `__ctStore` helpers exist only on the dev server: the production build drops them.
 
 Real-phone end-to-end test (the user does this): `npm run build && npm run tunnel`, then scan the QR code.

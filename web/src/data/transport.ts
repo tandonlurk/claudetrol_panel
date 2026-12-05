@@ -71,10 +71,13 @@ async function fetchLogout(): Promise<LogoutResult> {
   const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : undefined;
   const timer = setTimeout(() => ctrl?.abort(), SESSION_TIMEOUT_MS);
   try {
-    // fetch, not a <form>: the CSP has form-action 'none'. Same-origin, so the server's Origin check passes.
+    // fetch, not a <form>: the CSP has form-action 'none'. referrerPolicy 'same-origin' keeps the real Origin,
+    // which the server checks: under the page's no-referrer policy a non-cors POST goes out with `Origin: null`,
+    // and WebKit may do the same for this one (F24; not yet checked on an iPhone).
     const res = await fetch('/api/logout', {
       method: 'POST',
       credentials: 'same-origin',
+      referrerPolicy: 'same-origin',
       cache: 'no-store',
       signal: ctrl?.signal,
     });

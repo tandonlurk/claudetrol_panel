@@ -3,6 +3,7 @@ import type { JSX } from 'react';
 import type { Key, PaneId } from '@claudetrol/shared';
 import type { AckStatus } from '../contracts';
 import { commands } from '../data';
+import { sendGuard, useHeld } from './guards';
 import { buzz, describeAckError, keepFocus } from './util';
 
 interface QuickKey {
@@ -36,6 +37,7 @@ interface QuickKeysProps { paneId: PaneId; enabled: boolean; needsInput: boolean
 export function QuickKeys({ paneId, enabled, needsInput }: QuickKeysProps): JSX.Element {
   const [fb, setFb] = useState<Partial<Record<Key, Feedback>>>({});
   const seq = useRef(0);
+  const held = useHeld(paneId);
 
   const clear = (k: Key, tag: number) =>
     setFb((m) => {
@@ -46,7 +48,9 @@ export function QuickKeys({ paneId, enabled, needsInput }: QuickKeysProps): JSX.
     });
 
   const press = (k: Key) => {
-    if (!enabled) return;
+    // F22: the composer below just changed height, or will at its send's ack, so this tap may have
+    // been aimed at something that was here a moment ago. No quick key acts without a confirm.
+    if (!enabled || sendGuard.heldUntil(paneId) > Date.now()) return;
     buzz(8);
     const tag = ++seq.current;
     const sent = commands.sendKeys(paneId, [k]);
@@ -77,6 +81,7 @@ export function QuickKeys({ paneId, enabled, needsInput }: QuickKeysProps): JSX.
             aria-label={q.name}
             title={f?.status === 'failed' ? f.error : `Send ${q.name}`}
             aria-busy={f?.status === 'pending' ? true : undefined}
+            aria-disabled={held || undefined}
             disabled={!enabled}
             onPointerDown={keepFocus}
             onMouseDown={keepFocus}

@@ -82,9 +82,15 @@
   white-space: nowrap;
   text-overflow: ellipsis;
 }
+.tab-target {
+  flex-shrink: 0;
+  font: 400 11px/1 var(--font-mono, ui-monospace, monospace);
+  color: var(--text-faint, #5f656c);
+}
 .tab:active .tab-chip { background: var(--bg-elev-2, #1e2227); }
 .tab[data-shown='true'] .tab-chip { color: var(--text, #e6e6e6); }
 .tab[data-active='true'] .tab-chip {
+  max-width: 220px;
   color: var(--text, #e6e6e6);
   font-weight: 600;
   background: var(--bg-elev-2, #1e2227);

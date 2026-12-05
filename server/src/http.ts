@@ -6,12 +6,14 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import net, { type AddressInfo } from 'node:net';
 import path from 'node:path';
 import { PROTOCOL_VERSION, WS_PATH, type SessionInfo } from '@claudetrol/shared';
-import { safeEqual } from './auth';
+import { isLoopbackAddress, safeEqual } from './auth';
+import { MAX_SOCKET_PATH } from './config';
 import { createHostPolicy } from './hosts';
 import type { ServerDeps } from './types';
 import { attachWebSocket, originAllowed, type WebSocketOptions } from './ws';
 
 export { isLoopbackAddress } from './auth';
+export { MAX_SOCKET_PATH } from './config';
 
 export type ServerOptions = WebSocketOptions;
 
@@ -28,9 +30,6 @@ export interface ClaudetrolServer {
   listenHook(socketPath: string): Promise<void>;
   close(): Promise<void>;
 }
-
-/** Longest Unix socket path (sun_path is 104 bytes on macOS, 108 on Linux, including the NUL). */
-export const MAX_SOCKET_PATH = 103;
 
 /** true when something is accepting connections on the Unix socket at `p`. */
 function socketIsLive(p: string): Promise<boolean> {
@@ -75,8 +74,12 @@ function firstHeader(v: string | string[] | undefined): string | undefined {
   return Array.isArray(v) ? v[0] : v;
 }
 
-/** True when the original request was https (cloudflared sets x-forwarded-proto and cf-visitor). */
+/**
+ * True when the original request was https. cloudflared says so with x-forwarded-proto and cf-visitor; only
+ * a loopback peer (cloudflared) is believed, since anyone reaching a non-loopback --host could send them (F21).
+ */
 export function requestIsSecure(req: IncomingMessage): boolean {
+  if (!isLoopbackAddress(req.socket.remoteAddress)) return false;
   const proto = firstHeader(req.headers['x-forwarded-proto'])?.split(',')[0]?.trim().toLowerCase();
   if (proto === 'https') return true;
   return (firstHeader(req.headers['cf-visitor']) ?? '').toLowerCase().includes('https');
@@ -127,8 +130,8 @@ function send(res: ServerResponse, status: number, body: string, type: string, h
 }
 const sendText = (res: ServerResponse, status: number, body: string, headers?: Record<string, string>): void =>
   send(res, status, body.endsWith('\n') ? body : `${body}\n`, 'text/plain; charset=utf-8', headers);
-const sendJson = (res: ServerResponse, status: number, value: unknown): void =>
-  send(res, status, JSON.stringify(value), 'application/json; charset=utf-8');
+const sendJson = (res: ServerResponse, status: number, value: unknown, headers?: Record<string, string>): void =>
+  send(res, status, JSON.stringify(value), 'application/json; charset=utf-8', headers);
 const sendHtml = (res: ServerResponse, status: number, html: string): void =>
   send(res, status, html, 'text/html; charset=utf-8');
 
@@ -242,11 +245,14 @@ export function createServer(deps: ServerDeps, opts: ServerOptions = {}): Claude
     if (p === '/api/session') {
       if (method !== 'GET') return methodNotAllowed(res, 'GET');
       if (!auth.isAuthed(req.headers.cookie, req.headers.host)) {
-        // A wrong cookie is a failed attempt; no cookie at all is just "not signed in" (F5).
+        // A wrong cookie is a failed attempt; no cookie at all is just "not signed in" (F5). The wrong one is
+        // cleared, so the browser stops sending it and later checks don't count (F16).
         if (auth.hasCookie(req.headers.cookie)) {
+          const clear = { 'Set-Cookie': auth.clearCookie(requestIsSecure(req)) };
           const ip = auth.clientIp(req.headers, req.socket.remoteAddress);
-          if (auth.isRateLimited(ip)) return tooManyAttempts(res);
+          if (auth.isRateLimited(ip)) return tooManyAttempts(res, clear);
           auth.recordFailure(ip);
+          return sendJson(res, 401, { ok: false, error: 'unauthorized' }, clear);
         }
         return sendJson(res, 401, { ok: false, error: 'unauthorized' });
       }
@@ -267,8 +273,8 @@ export function createServer(deps: ServerDeps, opts: ServerOptions = {}): Claude
     return serveStatic(req, res, p);
   }
 
-  function tooManyAttempts(res: ServerResponse): void {
-    sendText(res, 429, 'Too many attempts. Try again in a minute.', { 'Retry-After': '60' });
+  function tooManyAttempts(res: ServerResponse, headers: Record<string, string> = {}): void {
+    sendText(res, 429, 'Too many attempts. Try again in a minute.', { 'Retry-After': '60', ...headers });
   }
 
   function handleAuth(req: IncomingMessage, res: ServerResponse, url: URL): void {
@@ -284,13 +290,17 @@ export function createServer(deps: ServerDeps, opts: ServerOptions = {}): Claude
       res.end();
       return;
     }
-    const ip = auth.clientIp(req.headers, req.socket.remoteAddress);
-    if (auth.isRateLimited(ip)) return tooManyAttempts(res);
-    auth.recordFailure(ip);
+    // A bare /auth guesses nothing, so only a wrong code or token counts (F21).
+    if (code || token) {
+      const ip = auth.clientIp(req.headers, req.socket.remoteAddress);
+      if (auth.isRateLimited(ip)) return tooManyAttempts(res);
+      auth.recordFailure(ip);
+    }
+    // Public page: no pid or other local detail (F19).
     sendHtml(res, 401, htmlPage('Not signed in',
       '<p>This sign-in link is invalid, already used, or expired. Each link works once, for 10 minutes.</p>'
-      + '<p>On your Mac, press <code>Enter</code> in the Claudetrol terminal for a fresh link and QR code, '
-      + 'then scan it again.</p>'));
+      + '<p>For a fresh link and QR code, run the <code>kill -USR1</code> command shown in the Claudetrol '
+      + 'terminal on your Mac, then scan it again.</p>'));
   }
 
   /**

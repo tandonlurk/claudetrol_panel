@@ -1,6 +1,6 @@
 import { hostname } from 'node:os';
 import { describe, expect, it } from 'vitest';
-import { createHostPolicy, hostOf } from '../src/hosts';
+import { createHostPolicy, hostOf, isLoopbackHost } from '../src/hosts';
 
 describe('hostOf', () => {
   it('extracts the lowercased hostname and drops the port', () => {
@@ -14,6 +14,22 @@ describe('hostOf', () => {
     for (const h of [undefined, '', ' ', 'localhost@evil.example', 'user:pw@localhost', 'localhost/x', 'local host',
       'localhost?x', 'localhost#x', 'localhost\\x', 'localhost:notaport', 'x'.repeat(301)]) {
       expect(hostOf(h), JSON.stringify(h)).toBeUndefined();
+    }
+  });
+});
+
+describe('isLoopbackHost (SECURITY-REVIEW F18)', () => {
+  it('is true for every spelling of this Mac\'s loopback, on any port', () => {
+    for (const h of ['localhost', 'LOCALHOST:5173', 'localhost.:7777', 'app.localhost', '127.0.0.1:7777', '127.8.9.10',
+      '127.1', '[::1]:7777', '[0:0:0:0:0:0:0:1]', '[::ffff:127.0.0.1]:7777']) {
+      expect(isLoopbackHost(h), h).toBe(true);
+    }
+  });
+
+  it('is false for other hosts, look-alikes and junk', () => {
+    for (const h of [undefined, '', 'abc.trycloudflare.com', '192.168.1.20:7777', '[fe80::1]', '[::ffff:10.0.0.1]',
+      'localhost.attacker.example', '127.0.0.1.nip.io', 'notlocalhost', 'localhost@evil.example', 'mac.local']) {
+      expect(isLoopbackHost(h), String(h)).toBe(false);
     }
   });
 });

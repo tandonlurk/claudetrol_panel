@@ -2,6 +2,7 @@ import type { JSX } from 'react';
 import { SETTABLE_MODES } from '@claudetrol/shared';
 import type { ClaudeMode, PaneInfo, SettableMode } from '@claudetrol/shared';
 import { commands, useLatestAck } from '../data';
+import { sendGuard } from './guards';
 import { buzz, keepFocus, useRerenderAt } from './util';
 
 const OK_FLASH_MS = 1500;
@@ -38,7 +39,8 @@ export function ModeControl({ pane, enabled }: ModeControlProps): JSX.Element {
     : [OK_FLASH_MS, FOLLOW_ACK_MS, FAILED_MS].map((d) => settledAt + d).find((t) => t > now));
 
   const choose = (m: SettableMode) => {
-    if (!enabled || pending || m === selected) return;
+    // F22: the composer below may have just moved this row under the finger (QuickKeys does the same).
+    if (!enabled || pending || m === selected || sendGuard.heldUntil(pane.id) > Date.now()) return;
     buzz(8);
     commands.setMode(pane.id, m);
   };

@@ -170,6 +170,9 @@ describe('createAuth', () => {
 });
 
 describe('sessions (SECURITY-REVIEW F6, PROTOCOL.md P3)', () => {
+  const MIN = 60_000;
+  const HOUR = 60 * MIN;
+  const DAY = 24 * HOUR;
   function clock(start = 1_000_000) {
     let t = start;
     return { now: () => t, advance: (ms: number) => { t += ms; } };
@@ -202,6 +205,15 @@ describe('sessions (SECURITY-REVIEW F6, PROTOCOL.md P3)', () => {
     expect(auth.isAuthed(pair, '127.0.0.1:7777')).toBe(false);
     expect(auth.isAuthed(pair, 'other.trycloudflare.com')).toBe(false);
     expect(auth.isAuthed(pair, 'abc.trycloudflare.com')).toBe(true); // still alive after the misses
+  });
+
+  it('a request without a Host does not match a Host-bound session (F21)', () => {
+    const auth = createAuth({ token: TOKEN });
+    const pair = cookiePair(auth.cookie(true, 'abc.trycloudflare.com'));
+    expect(auth.isAuthed(pair)).toBe(false);
+    expect(auth.isAuthed(pair, '')).toBe(false);
+    expect(auth.logout(pair)).toBeUndefined();
+    expect(auth.isAuthed(pair, 'abc.trycloudflare.com')).toBe(true);
   });
 
   it('logout ends exactly that session and notifies listeners', () => {
@@ -254,6 +266,97 @@ describe('sessions (SECURITY-REVIEW F6, PROTOCOL.md P3)', () => {
     const auth = createAuth({ token: TOKEN });
     expect(auth.clearCookie(false)).toBe('ct_auth=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0');
     expect(auth.clearCookie(true)).toBe('ct_auth=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Secure');
+  });
+
+  it('every session ends 30 days after sign-in, however often it is used; the cookie lasts as long (F21)', () => {
+    const c = clock();
+    const auth = createAuth({ token: TOKEN, now: c.now });
+    const ended: string[] = [];
+    auth.onSessionEnd((id) => ended.push(id));
+    const host = 'abc.trycloudflare.com';
+    const set = auth.cookie(true, host);
+    expect(set).toMatch(/; Max-Age=2592000; Secure$/);
+    const pair = cookiePair(set);
+    const id = auth.sessionOf(pair, host)!;
+    for (let day = 1; day < 30; day++) {
+      c.advance(DAY);
+      expect(auth.isAuthed(pair, host), `day ${day}`).toBe(true);
+    }
+    c.advance(DAY - 1);
+    expect(auth.touchSession(id)).toBe(true);
+    c.advance(1);
+    expect(auth.touchSession(id)).toBe(false);
+    expect(auth.isAuthed(pair, host)).toBe(false);
+    expect(ended).toEqual([id]);
+  });
+
+  it('a session signed in on a loopback Host idles out after 1 hour and ends after 12 (F18)', () => {
+    const c = clock();
+    const auth = createAuth({ token: TOKEN, now: c.now });
+    for (const host of ['127.0.0.1:7777', 'localhost:5173', '[::1]:7777']) {
+      const set = auth.cookie(false, host);
+      expect(set, host).toMatch(/; Max-Age=43200$/);
+      const pair = cookiePair(set);
+      c.advance(HOUR - 1);
+      expect(auth.isAuthed(pair, host), host).toBe(true);
+      c.advance(HOUR);
+      expect(auth.isAuthed(pair, host), host).toBe(false); // idle for an hour
+    }
+    const pair = cookiePair(auth.cookie(false, 'localhost:7777'));
+    for (let m = 50; m < 12 * 60; m += 50) {
+      c.advance(50 * MIN);
+      expect(auth.isAuthed(pair, 'localhost:7777'), `${m} min`).toBe(true);
+    }
+    c.advance(50 * MIN); // used every 50 minutes, but now 12.5 hours after sign-in
+    expect(auth.isAuthed(pair, 'localhost:7777')).toBe(false);
+    // The tunnel's sessions keep the long limits.
+    const phone = cookiePair(auth.cookie(true, 'abc.trycloudflare.com'));
+    c.advance(2 * DAY);
+    expect(auth.isAuthed(phone, 'abc.trycloudflare.com')).toBe(true);
+  });
+
+  it('the limits are configurable, and loopback ones never exceed the general ones', () => {
+    const c = clock();
+    const auth = createAuth({
+      token: TOKEN, now: c.now, sessionIdleMs: 50_000, sessionMaxAgeMs: 100_000, loopbackIdleMs: 10_000, loopbackMaxAgeMs: 200_000,
+    });
+    expect(auth.cookie(false, 'abc.trycloudflare.com')).toMatch(/; Max-Age=100$/);
+    expect(auth.cookie(false, 'localhost:7777')).toMatch(/; Max-Age=100$/); // capped at sessionMaxAgeMs
+    const local = cookiePair(auth.cookie(false, 'localhost:7777'));
+    const remote = cookiePair(auth.cookie(false, 'abc.trycloudflare.com'));
+    c.advance(10_000);
+    expect(auth.isAuthed(local, 'localhost:7777')).toBe(false);
+    expect(auth.isAuthed(remote, 'abc.trycloudflare.com')).toBe(true);
+    const short = createAuth({ token: TOKEN, now: c.now, sessionIdleMs: 1000 });
+    const pair = cookiePair(short.cookie(false, '127.0.0.1:7777'));
+    c.advance(1000);
+    expect(short.isAuthed(pair, '127.0.0.1:7777')).toBe(false); // not the 1-hour loopback default
+  });
+
+  it('peekSession finds a session without renewing it, and still applies both limits (F21)', () => {
+    const c = clock();
+    const auth = createAuth({ token: TOKEN, now: c.now, sessionIdleMs: 10 * MIN });
+    const host = 'abc.trycloudflare.com';
+    const pair = cookiePair(auth.cookie(true, host));
+    const id = auth.sessionOf(pair, host)!;
+    c.advance(6 * MIN);
+    expect(auth.peekSession(pair, host)).toBe(id);
+    expect(auth.peekSession(pair, 'other.example')).toBeUndefined();
+    c.advance(5 * MIN); // 11 minutes since the last real use
+    expect(auth.sessionOf(pair, host)).toBeUndefined();
+
+    const local = createAuth({ token: TOKEN, now: c.now, loopbackIdleMs: 10 * MIN, loopbackMaxAgeMs: 20 * MIN });
+    const ended: string[] = [];
+    local.onSessionEnd((x) => ended.push(x));
+    const lp = cookiePair(local.cookie(false, 'localhost:7777'));
+    const lid = local.sessionOf(lp, 'localhost:7777')!;
+    for (let i = 0; i < 3; i++) {
+      c.advance(6 * MIN);
+      expect(local.isAuthed(lp, 'localhost:7777')).toBe(true);
+    }
+    c.advance(2 * MIN); // 20 minutes after sign-in
+    expect(local.peekSession(lp, 'localhost:7777')).toBeUndefined();
+    expect(ended).toEqual([lid]); // the peek ended it
   });
 });
 

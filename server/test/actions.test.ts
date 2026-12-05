@@ -300,6 +300,26 @@ describe('history', () => {
       { ansi: true, history: 0 },
     ]);
   });
+
+  it('skips a queued capture that is no longer wanted when its turn comes (its client left), F13', async () => {
+    const { tmux, calls } = fakeTmux({ delayMs: 20 });
+    const { actions } = make(tmux);
+    let open = true;
+    const running = actions.history('%1', 100, () => open);
+    const queued = actions.history('%1', 200, () => open);
+    const other = actions.history('%1', 300, () => true);
+    await tick(5);
+    open = false; // the client leaves while the first capture runs
+    await expect(running).resolves.toEqual({ lines: ['x'] });
+    await expect(queued).rejects.toThrow('cancelled');
+    await expect(other).resolves.toEqual({ lines: ['x'] });
+    expect(calls.map((c) => (c.op === 'capture' ? c.opts?.history : null))).toEqual([100, 300]);
+    // A cancelled one frees its place in the queue.
+    for (let i = 0; i < MAX_QUEUE_DEPTH; i++) void actions.history('%1', 1, () => false).catch(() => {});
+    await expect(actions.history('%1', 1)).rejects.toThrow('busy');
+    await tick(20);
+    await expect(actions.history('%1', 1)).resolves.toEqual({ lines: ['x'] });
+  });
 });
 
 describe('setMode', () => {

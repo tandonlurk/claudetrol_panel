@@ -13,7 +13,7 @@ import {
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { configDir, loadOrCreateSecret } from '../server/src/config';
+import { configDirPath, hookSocketPath, loadOrCreateSecret, MAX_SOCKET_PATH } from '../server/src/config';
 
 export const HOOK_EVENTS = ['SessionStart', 'UserPromptSubmit', 'Notification', 'Stop', 'SessionEnd'] as const;
 const MARKER = 'claudetrol-hook.sh';
@@ -24,7 +24,7 @@ const BACKUP_STAMP = /^\d{8}T\d{9}Z$/; // backupStamp(): fixed width, so names s
 
 export const HOOK_SCRIPT_PATH = fileURLToPath(new URL('../hooks/claudetrol-hook.sh', import.meta.url));
 /** Where the installer copies the script (mode 0500); the settings.json hooks point here. */
-export const installedHookPath = (): string => join(configDir(), MARKER);
+export const installedHookPath = (): string => join(configDirPath(), MARKER); // no mkdir: --dry-run creates nothing
 
 /**
  * The exact settings.json `command` strings that count as Claudetrol's (SECURITY-REVIEW F11):
@@ -165,6 +165,38 @@ function readIfExists(path: string): string | null {
 }
 
 /**
+ * The first path writeSettingsFile (and the backup) would need to write but can't, or undefined. Checked
+ * before anything is written, so a read-only settings.json leaves no backup, secret or script copy behind.
+ * A read-only settings file is respected even though the rename only needs its directory.
+ */
+function unwritablePath(settingsPath: string, exists: boolean): string | undefined {
+  let paths: string[];
+  if (exists) {
+    let real: string;
+    try {
+      real = realpathSync(settingsPath);
+    } catch {
+      return undefined; // gone since we read it: writeSettingsFile reports that
+    }
+    // The file (access follows a symlink), the backup next to the path as named, the temp file + rename
+    // next to the file a symlink points at.
+    paths = [settingsPath, dirname(settingsPath), dirname(real)];
+  } else {
+    let dir = dirname(settingsPath); // created by writeSettingsFile, so its nearest existing ancestor counts
+    while (!existsSync(dir) && dirname(dir) !== dir) dir = dirname(dir);
+    paths = [dir];
+  }
+  return paths.find((p) => {
+    try {
+      accessSync(p, constants.W_OK);
+      return false;
+    } catch {
+      return true;
+    }
+  });
+}
+
+/**
  * Atomically replaces settingsPath with `json` (a temp file next to it, then a rename), unless the file no
  * longer holds `basedOn`, the text the edit was computed from (null: it didn't exist). In that case it
  * writes nothing and returns false, so another writer's change (Claude Code, a dotfile sync) isn't lost.
@@ -273,6 +305,15 @@ export function main(argv: string[] = process.argv.slice(2), io: MainIO = {}): n
     return 0;
   }
 
+  const changed = JSON.stringify(before) !== JSON.stringify(after);
+  const blocked = changed ? unwritablePath(settingsPath, text !== null) : undefined;
+  if (blocked) {
+    error(blocked === settingsPath
+      ? `${settingsPath} is not writable; nothing was changed.`
+      : `${blocked} is not writable, so ${settingsPath} can't be updated; nothing was changed.`);
+    return 1;
+  }
+
   const others = lookalikes(after, ours);
   if (others.length > 0) {
     log(`Left alone ${others.length} hook command(s) that mention ${MARKER} but aren't exactly what this installer writes:`);
@@ -280,6 +321,11 @@ export function main(argv: string[] = process.argv.slice(2), io: MainIO = {}): n
   }
 
   if (!uninstall) {
+    const sock = hookSocketPath('default', configDirPath());
+    if (Buffer.byteLength(sock) > MAX_SOCKET_PATH) {
+      error(`Warning: the hook socket path ${sock} is longer than ${MAX_SOCKET_PATH} bytes, so the server `
+        + 'can\'t receive hooks there (it says "Claude hooks: OFF"). Use a shorter CLAUDETROL_CONFIG_DIR.');
+    }
     loadOrCreateSecret('hook-secret');
     // Always refresh the copy, so re-running the installer is how script changes take effect.
     rmSync(installed, { force: true });
@@ -288,7 +334,7 @@ export function main(argv: string[] = process.argv.slice(2), io: MainIO = {}): n
   }
 
   const removed = countOurs(before, ours);
-  if (JSON.stringify(before) === JSON.stringify(after)) {
+  if (!changed) {
     if (uninstall) rmSync(installed, { force: true });
     log(uninstall
       ? `No Claudetrol hooks in ${settingsPath}; nothing to remove.`

@@ -2,6 +2,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import type { KeyboardEvent, RefObject } from 'react';
 import type { PaneId } from '@claudetrol/shared';
 import { commands, useConn, usePanes } from '../data';
+import { isFocusLost } from '../lib/focus';
 import { sortForDashboard, summarize } from '../lib/panes';
 import { PaneCard, SkeletonCard, type ObserveFn } from './PaneCard';
 import './Dashboard.css';
@@ -107,6 +108,8 @@ function DashFooter({ serverVersion }: { serverVersion: string | undefined }) {
   const [error, setError] = useState<string>();
   const live = useRef(true);
   const cancelRef = useRef<HTMLButtonElement>(null);
+  const signOutRef = useRef<HTMLButtonElement>(null);
+  const prevStep = useRef(step);
   useEffect(() => {
     live.current = true;
     return () => {
@@ -114,10 +117,15 @@ function DashFooter({ serverVersion }: { serverVersion: string | undefined }) {
     };
   }, []);
   useEffect(() => {
+    const prev = prevStep.current;
+    prevStep.current = step;
     if (step === 'confirm') cancelRef.current?.focus();
+    // Back from the confirm (Cancel, Escape, a failed sign-out): the focused button went with it (F23).
+    else if (step === 'idle' && prev !== 'idle' && isFocusLost()) signOutRef.current?.focus();
   }, [step]);
 
   const signOut = async () => {
+    if (step === 'pending') return;
     setStep('pending');
     setError(undefined);
     const res = await commands.signOut();
@@ -134,26 +142,27 @@ function DashFooter({ serverVersion }: { serverVersion: string | undefined }) {
   return (
     <footer className="dash-foot" onKeyDown={onKeyDown}>
       {step === 'idle' ? (
-        <button type="button" className="dash-foot-btn" onClick={() => setStep('confirm')}>
+        <button type="button" className="dash-foot-btn" ref={signOutRef} onClick={() => setStep('confirm')}>
           Sign out
         </button>
       ) : (
         <div className="dash-foot-confirm" role="group" aria-label="Sign out">
           <p className="dash-foot-q">Sign out of this phone? Getting back in takes a new QR code from your Mac.</p>
           <div className="dash-foot-row">
+            {/* aria-disabled, not disabled, while pending: a disabled button drops focus to the page. */}
             <button
               type="button"
               className="dash-foot-btn"
               ref={cancelRef}
-              disabled={step === 'pending'}
-              onClick={() => setStep('idle')}
+              aria-disabled={step === 'pending' || undefined}
+              onClick={() => { if (step !== 'pending') setStep('idle'); }}
             >
               Cancel
             </button>
             <button
               type="button"
               className="dash-foot-btn dash-foot-btn--danger"
-              disabled={step === 'pending'}
+              aria-disabled={step === 'pending' || undefined}
               onClick={() => void signOut()}
             >
               {step === 'pending' ? 'Signing out…' : 'Yes, sign out'}

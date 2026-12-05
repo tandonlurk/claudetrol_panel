@@ -109,6 +109,8 @@ const Tab = memo(
         <span className="tab-chip">
           <StatusDot pane={pane} />
           <span className="tab-title">{displayTitle(pane)}</span>
+          {/* Titles are the program's to set; the target says which pane this really is. */}
+          {active && <span className="tab-target">{pane.target}</span>}
         </span>
       </button>
     );
@@ -118,6 +120,7 @@ const Tab = memo(
     a.shown === b.shown &&
     (a.pane === b.pane ||
       (a.pane.title === b.pane.title &&
+        a.pane.target === b.pane.target &&
         a.pane.cwd === b.pane.cwd &&
         a.pane.kind === b.pane.kind &&
         a.pane.command === b.pane.command &&

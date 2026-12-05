@@ -132,9 +132,13 @@ export function createActions(opts: ActionsOptions): Actions {
       });
     },
 
-    history(pane, lines): Promise<Capture> {
+    history(pane, lines, wanted): Promise<Capture> {
       const n = Number.isFinite(lines) ? Math.min(Math.max(Math.floor(lines), 0), MAX_HISTORY_LINES) : 0;
-      return enqueue(pane, () => tmux.capture(pane, { ansi: true, history: n }));
+      return enqueue(pane, async () => {
+        // Its client may have left while this waited: up to 5000 lines of capture for nobody (F13).
+        if (wanted && !wanted()) throw new Error('cancelled');
+        return tmux.capture(pane, { ansi: true, history: n });
+      });
     },
   };
 }

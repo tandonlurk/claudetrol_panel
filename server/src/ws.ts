@@ -16,7 +16,7 @@ export interface WebSocketOptions {
   idleTimeoutMs?: number;
   /** How often to check for idle clients. Default 10s. */
   sweepIntervalMs?: number;
-  /** Drop a client whose unsent data would pass this (it stopped reading). Default 16 MiB. */
+  /** Drop a client that already has more than this unsent when the next message goes out (it stopped reading). Default 16 MiB. */
   maxBufferedBytes?: number;
 }
 
@@ -27,10 +27,14 @@ export interface WebSocketHandle {
   close(): void;
 }
 
-/** Skip `screen` pushes to a client whose send buffer is this backed up (snapshots supersede each other). */
+/** Hold back `screen` pushes to a client whose send buffer is this backed up (snapshots supersede each other). */
 const MAX_BUFFERED_BYTES = 4 * 1024 * 1024;
+/** How often a client with held-back screens is checked for room to send them (the live poll rate). */
+const HELD_RETRY_MS = 200;
 /** Past this, acks and history replies can't be skipped, so the client is dropped instead (F13). */
 const HARD_MAX_BUFFERED_BYTES = 16 * 1024 * 1024;
+/** Largest history reply, in bytes of JSON. Well under the drop limit, so one reply can't trip it (F20). */
+export const MAX_HISTORY_REPLY_BYTES = 8 * 1024 * 1024;
 /** Generous: a 64 KiB text can grow ~6x when JSON-escaped. */
 const MAX_PAYLOAD_BYTES = 1024 * 1024;
 const MAX_ID_LEN = 128;
@@ -172,11 +176,14 @@ export function parseClientMessage(raw: string): ParseResult {
 interface Client {
   id: string;
   ws: WebSocket;
-  /** Auth session this socket was opened with (auth.sessionOf). */
+  /** Auth session this socket was opened with. */
   sessionId: string;
   lastTouch: number;
   /** live ∪ preview of the client's latest subscribe. */
   panes: Set<string>;
+  /** Subscribed panes whose latest screen was held back by a backed-up send buffer. */
+  held: Set<string>;
+  heldTimer?: NodeJS.Timeout;
   lastSeen: number;
 }
 
@@ -202,6 +209,25 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+/**
+ * JSON of a history reply, at most `maxBytes` of UTF-8. A bigger one loses its oldest lines rather than
+ * failing: the client retries a failed history request with the same count, so an error would only repeat.
+ */
+export function historyReplyJson(pane: string, seq: number, lines: string[], maxBytes = MAX_HISTORY_REPLY_BYTES): string {
+  const reply = (l: string[]): string => JSON.stringify({ t: 'screen', pane, seq, lines: l, history: true } satisfies ServerMsg);
+  const full = reply(lines);
+  if (Buffer.byteLength(full) <= maxBytes) return full;
+  // Keep the newest lines that fit: each costs its JSON string, plus a comma after the first.
+  let size = Buffer.byteLength(reply([]));
+  let start = lines.length;
+  for (; start > 0; start--) {
+    const cost = Buffer.byteLength(JSON.stringify(lines[start - 1]!)) + (start < lines.length ? 1 : 0);
+    if (size + cost > maxBytes) break;
+    size += cost;
+  }
+  return reply(lines.slice(start));
+}
+
 export function attachWebSocket(server: Server, deps: ServerDeps, opts: WebSocketOptions = {}): WebSocketHandle {
   const { store, actions, auth, serverVersion } = deps;
   const idleTimeoutMs = opts.idleTimeoutMs ?? 60_000;
@@ -213,8 +239,9 @@ export function attachWebSocket(server: Server, deps: ServerDeps, opts: WebSocke
 
   function sendRaw(c: Client, json: string): void {
     if (c.ws.readyState !== WebSocket.OPEN) return;
-    if (c.ws.bufferedAmount + json.length > hardMaxBuffered) {
-      // A client that stopped reading would otherwise make us buffer replies without bound.
+    // A client that stopped reading would otherwise make us buffer replies without bound. Only the backlog
+    // counts, not this message, so one big reply to a client that keeps reading doesn't trip it (F20).
+    if (c.ws.bufferedAmount > hardMaxBuffered) {
       console.warn('[claudetrol] dropping a WebSocket client that stopped reading (send buffer full)');
       c.ws.terminate();
       return;
@@ -231,6 +258,32 @@ export function attachWebSocket(server: Server, deps: ServerDeps, opts: WebSocke
     return { t: 'screen', pane: s.pane, seq: s.seq, lines: s.lines, ...(s.cursor ? { cursor: s.cursor } : {}) };
   }
 
+  /**
+   * A client this far behind gets no more screens for now: they'd only pile up, and each one supersedes the
+   * last. The pane is held instead, and its latest screen goes out once the backlog drains, even if the pane
+   * never changes again. Returns the encoded screen, so a fan-out encodes it once.
+   */
+  function pushScreen(c: Client, s: ScreenSnapshot, json?: string): string | undefined {
+    if (c.ws.bufferedAmount > MAX_BUFFERED_BYTES) {
+      c.held.add(s.pane);
+      c.heldTimer ??= setTimeout(() => flushHeld(c), HELD_RETRY_MS).unref();
+      return json;
+    }
+    c.held.delete(s.pane);
+    json ??= JSON.stringify(screenMsg(s));
+    sendRaw(c, json);
+    return json;
+  }
+  function flushHeld(c: Client): void {
+    c.heldTimer = undefined;
+    if (!clients.has(c)) return;
+    for (const p of c.held) {
+      const s = c.panes.has(p) ? store.getScreen(p) : undefined;
+      if (s) pushScreen(c, s);
+      else c.held.delete(p); // unsubscribed, or the pane is gone
+    }
+  }
+
   // ----- store fan-out -----
   const onPanes = (panes: PaneInfo[]): void => {
     const json = JSON.stringify({ t: 'panes', panes } satisfies ServerMsg);
@@ -239,9 +292,7 @@ export function attachWebSocket(server: Server, deps: ServerDeps, opts: WebSocke
   const onScreen = (s: ScreenSnapshot): void => {
     let json: string | undefined;
     for (const c of clients) {
-      if (!c.panes.has(s.pane) || c.ws.bufferedAmount > MAX_BUFFERED_BYTES) continue;
-      json ??= JSON.stringify(screenMsg(s));
-      sendRaw(c, json);
+      if (c.panes.has(s.pane)) json = pushScreen(c, s, json);
     }
   };
   const onEvent = (e: PaneEvent): void => {
@@ -269,8 +320,9 @@ export function attachWebSocket(server: Server, deps: ServerDeps, opts: WebSocke
     }
     if (!hosts.allows(req.headers.host)) return rejectUpgrade(socket, 421); // DNS rebinding (F10)
     // Credentials first: a valid cookie is never rate-limited, only wrong cookies are (F5). No cookie at
-    // all is "not signed in", not an attempt, so it isn't counted.
-    const sessionId = auth.sessionOf(req.headers.cookie, req.headers.host);
+    // all is "not signed in", not an attempt, so it isn't counted. Only an accepted upgrade counts as use
+    // of the session, so refused ones can't keep it alive (F21).
+    const sessionId = auth.peekSession(req.headers.cookie, req.headers.host);
     if (sessionId === undefined) {
       if (!auth.hasCookie(req.headers.cookie)) return rejectUpgrade(socket, 401);
       const ip = auth.clientIp(req.headers, req.socket.remoteAddress);
@@ -279,19 +331,19 @@ export function attachWebSocket(server: Server, deps: ServerDeps, opts: WebSocke
       return rejectUpgrade(socket, 401);
     }
     if (!originAllowed(req.headers.origin, req.headers.host)) return rejectUpgrade(socket, 403);
+    if (!auth.touchSession(sessionId)) return rejectUpgrade(socket, 401);
     wss.handleUpgrade(req, socket, head, (ws) => onConnection(ws, sessionId));
   };
   server.on('upgrade', onUpgrade);
 
   // ----- per connection -----
   function onConnection(ws: WebSocket, sessionId: string): void {
-    const c: Client = { id: randomUUID(), ws, sessionId, lastTouch: Date.now(), panes: new Set(), lastSeen: Date.now() };
+    const c: Client = {
+      id: randomUUID(), ws, sessionId, lastTouch: Date.now(), panes: new Set(), held: new Set(), lastSeen: Date.now(),
+    };
     clients.add(c);
     ws.on('error', () => { /* 'close' follows; nothing to do */ });
-    ws.on('close', () => {
-      clients.delete(c);
-      store.removeClient(c.id);
-    });
+    ws.on('close', () => forget(c));
     ws.on('message', (data: RawData, isBinary: boolean) => {
       if (!clients.has(c)) return; // signed out: the socket is closing, ignore anything still in flight
       c.lastSeen = Date.now();
@@ -319,10 +371,12 @@ export function attachWebSocket(server: Server, deps: ServerDeps, opts: WebSocke
       const next = new Set([...msg.live, ...msg.preview]);
       const added = [...next].filter((p) => !c.panes.has(p));
       c.panes = next;
+      for (const p of c.held) if (!next.has(p)) c.held.delete(p);
       store.setInterest(c.id, msg.live, msg.preview);
+      // Held back like any other push, so a burst of big screens can't bury a client that is reading (F13).
       for (const p of added) {
         const s = store.getScreen(p);
-        if (s) send(c, screenMsg(s));
+        if (s) pushScreen(c, s);
       }
       return;
     }
@@ -345,8 +399,10 @@ export function attachWebSocket(server: Server, deps: ServerDeps, opts: WebSocke
           }));
           break;
         case 'history':
-          work = actions.history(pane, msg.lines).then((cap) => {
-            send(c, { t: 'screen', pane, seq: store.getScreen(pane)?.seq ?? 0, lines: cap.lines, history: true });
+          // If the socket has closed by its turn, the capture is skipped; the 'cancelled' ack goes nowhere.
+          work = actions.history(pane, msg.lines, () => c.ws.readyState === WebSocket.OPEN).then((cap) => {
+            // Encoding a big reply is costly: skip it for a client that's already gone.
+            if (c.ws.readyState === WebSocket.OPEN) sendRaw(c, historyReplyJson(pane, store.getScreen(pane)?.seq ?? 0, cap.lines));
             return { ok: true };
           });
           break;
@@ -361,9 +417,15 @@ export function attachWebSocket(server: Server, deps: ServerDeps, opts: WebSocke
   }
 
   // ----- sessions (P3): logout or idle expiry closes that session's sockets -----
-  function closeSignedOut(c: Client): void {
+  /** Stops tracking a client that closed or signed out, and anything held back for it. */
+  function forget(c: Client): void {
     clients.delete(c);
     store.removeClient(c.id);
+    c.held.clear();
+    clearTimeout(c.heldTimer);
+  }
+  function closeSignedOut(c: Client): void {
+    forget(c);
     c.ws.close(CLOSE_SIGNED_OUT, 'signed out');
   }
   const offSessionEnd = auth.onSessionEnd((id) => {
@@ -389,11 +451,10 @@ export function attachWebSocket(server: Server, deps: ServerDeps, opts: WebSocke
       store.off('panes', onPanes);
       store.off('screen', onScreen);
       store.off('event', onEvent);
-      for (const c of clients) {
+      for (const c of [...clients]) {
         c.ws.terminate();
-        store.removeClient(c.id);
+        forget(c);
       }
-      clients.clear();
       wss.close();
     },
   };

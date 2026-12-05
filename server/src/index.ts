@@ -12,6 +12,7 @@ import {
 import { parseHookRequest } from './hooks';
 import { createHostPolicy } from './hosts';
 import { createServer } from './http';
+import { loginLines, showsLocalLink } from './links';
 import { createPaneStore } from './poller';
 import { parseStatus } from './status';
 import { createTmuxClient } from './tmux';
@@ -23,8 +24,11 @@ const USAGE = `Usage: npm start -- [options]
   --host <addr>     Address to bind (default 127.0.0.1; anything else exposes terminal control to the network)
   --socket <name>   Use an isolated tmux server (tmux -L <name>) instead of your default one
   --tunnel          Start a cloudflared quick tunnel and print a QR code for your phone
+  --local-link      With --tunnel, also print a sign-in link for this Mac (always printed without --tunnel)
   --rotate-token    Generate a new access token (signs out every device)
   -h, --help        Show this help
+
+kill -USR1 <pid> prints fresh sign-in links.
 `;
 
 const LOOPBACK = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
@@ -43,6 +47,7 @@ function parseCli() {
         host: { type: 'string', default: '127.0.0.1' },
         socket: { type: 'string' },
         tunnel: { type: 'boolean', default: false },
+        'local-link': { type: 'boolean', default: false },
         'rotate-token': { type: 'boolean', default: false },
         help: { type: 'boolean', short: 'h', default: false },
       },
@@ -56,7 +61,10 @@ function parseCli() {
     const port = values.port === undefined ? DEFAULT_PORT : Number(values.port);
     if (!Number.isInteger(port) || port < 0 || port > 65535) fail(`invalid --port: ${values.port}`);
     if (values.socket !== undefined && !/^[\w.-]+$/.test(values.socket)) fail(`invalid --socket: ${values.socket}`);
-    return { port, host: values.host, socket: values.socket, tunnel: values.tunnel, rotateToken: values['rotate-token'] };
+    return {
+      port, host: values.host, socket: values.socket, tunnel: values.tunnel, localLink: values['local-link'],
+      rotateToken: values['rotate-token'],
+    };
   } catch (err) {
     fail(err instanceof Error ? err.message : String(err));
   }
@@ -95,6 +103,7 @@ async function main(): Promise<void> {
   const server = createServer({ store, actions, auth, hookSecret, parseHookRequest, staticDir, serverVersion, hosts });
 
   let tunnel: Tunnel | undefined;
+  let localBase: string | undefined; // set once listening
   let shuttingDown = false;
   const shutdown = async (code: number): Promise<void> => {
     if (shuttingDown) return;
@@ -106,8 +115,25 @@ async function main(): Promise<void> {
     await server.close().catch(() => {});
     process.exit(code);
   };
+  // Sign-in links carry one-time codes, never the long-lived token (F7). SIGUSR1 prints fresh ones without
+  // a restart. The server never reads its terminal: a background job that does is stopped (F19).
+  const printLogin = (): void => {
+    const lines = loginLines({
+      localBase, tunnel: cli.tunnel, localLink: cli.localLink, tunnelUrl: tunnel?.url, pid: process.pid,
+      issueCode: () => auth.issueCode().code,
+    });
+    for (const line of lines) {
+      if ('qr' in line) qrcode.generate(line.qr, { small: true }, (q) => console.log(q));
+      else if (line.warn) console.warn(line.text);
+      else console.log(line.text);
+    }
+  };
+  // Before the first await: until it has a handler, SIGUSR1 starts Node's inspector, and SIGHUP (the
+  // terminal closing) would skip the cleanup (F21).
   process.on('SIGINT', () => void shutdown(0));
   process.on('SIGTERM', () => void shutdown(0));
+  process.on('SIGHUP', () => void shutdown(0));
+  process.on('SIGUSR1', printLogin);
   process.on('exit', () => removeRuntimeInfo(process.pid));
 
   await store.start();
@@ -129,25 +155,8 @@ async function main(): Promise<void> {
   console.log(`Panes: ${panes}`);
   console.log(hooksNote);
 
-  // Sign-in links carry one-time codes, never the long-lived token (F7). Each works once for 10 minutes;
-  // Enter in this terminal (or SIGUSR1) prints fresh ones without restarting.
-  const localBase = `http://${urlHost(cli.host)}:${port}`;
-  const printLogin = (): void => {
-    console.log(`Open on this Mac: ${localBase}/auth?code=${auth.issueCode().code}`);
-    if (tunnel) {
-      const link = `${tunnel.url}/auth?code=${auth.issueCode().code}`;
-      qrcode.generate(link, { small: true }, (q) => console.log(q));
-      console.log(`Phone link: ${link}`);
-      console.warn('Anyone with this link or QR code in the next 10 minutes controls your terminals. Don\'t share it.');
-    }
-    console.log(`Each sign-in link works once and expires in 10 minutes. Press Enter here (or kill -USR1 ${process.pid}) for fresh ones.\n`);
-  };
-  printLogin();
-  process.on('SIGUSR1', printLogin);
-  if (process.stdin.isTTY) {
-    process.stdin.setEncoding('utf8');
-    process.stdin.on('data', (d: string) => { if (d.includes('\n') || d.includes('\r')) printLogin(); });
-  }
+  localBase = `http://${urlHost(cli.host)}:${port}`;
+  if (showsLocalLink(cli)) printLogin(); // with --tunnel alone, the first link is the phone's, once it's up
 
   if (cli.tunnel) {
     // Cloudflare rate-limits quick-tunnel creation per IP (HTTP 429 "Tunnelstore request failed"),
@@ -170,7 +179,7 @@ async function main(): Promise<void> {
         console.error(rateLimited
           ? `claudetrol: Cloudflare is rate-limiting new quick tunnels from this IP (429). Retrying in ${wait}s...`
           : `claudetrol: tunnel failed (${msg.split('\n').pop()}). Retrying in ${wait}s...`);
-        console.error(`  The local server is still up at http://${urlHost(cli.host)}:${port}`);
+        console.error(`  The local server is still up at ${localBase}`);
         await new Promise((r) => setTimeout(r, wait * 1000));
         if (shuttingDown) return;
       }

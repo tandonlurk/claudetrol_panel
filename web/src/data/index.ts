@@ -25,7 +25,8 @@ export function setTransport(t: Partial<Transport>): void {
   impl.setTransport(t);
 }
 
-if (typeof window !== 'undefined') {
+// Console handle, dev builds only (F17).
+if (import.meta.env.DEV && typeof window !== 'undefined') {
   (window as unknown as { __ctStore?: Store }).__ctStore = impl;
 }
 

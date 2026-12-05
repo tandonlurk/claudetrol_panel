@@ -1,18 +1,20 @@
 # Claudetrol security review
 
-- **Date:** 2026-12-04 (server review, F1–F13); 2026-12-05 (`web/` review, F14–F17; re-verification of F1–F17 against the fixes, and new findings F18–F21)
+- **Date:** 2026-12-04 (server review, F1–F13); 2026-12-05 (`web/` review, F14–F17; re-verification of F1–F17 against the fixes, and new findings F18–F21; in round 2, an independent review of B-front's round-1 `web/` changes, F22–F24)
 - **Scope:**
   - Server review: `server/src/*.ts`, `hooks/claudetrol-hook.sh`, `scripts/install-hooks.ts`. Also read for context: `AGENTS.md`, `docs/PROTOCOL.md`, `shared/src/protocol.ts`, `server/src/types.ts`, `web/vite.config.ts`, `web/src/lib/ansi.ts`, `web/src/views/TerminalView.tsx`, `web/index.html`.
   - `web/` review: everything under `web/src`, plus `web/index.html`, `web/public/manifest.webmanifest`, `web/vite.config.ts` and the production build in `web/dist`.
 - **Code state:** the server review used the working tree at 18:30 on 2026-12-04 (newest source change 18:14). The `web/` review used the tree at 06:30 on 2026-12-05, before any B-front change. Other groups were still editing, so line numbers may drift.
   - The re-verification (2026-12-05) used server files last changed at 06:28 (`hooks/claudetrol-hook.sh` 06:13, `scripts/install-hooks.ts` 06:25), and the `web/` tree with B-front's changes as of 07:10.
+  - The round-2 independent review (§3.6) used commit `1d522bb`. Its links point at the working tree, where the cited lines hadn't moved.
   - The "Where" lines in each original finding point at the code as it was reviewed. The re-verification notes point at the fixed code.
-- **Independence.** No agent was running B-front, so the reviewer took that role too, after the `web/` review. Any `web/` change made after 06:30 on 2026-12-05 was written by the reviewer, and someone else should review it. That includes F16's client half and the multi-line confirm for F9.
+- **Independence.** No agent was running B-front, so the reviewer took that role too, after the `web/` review. Any `web/` change made after 06:30 on 2026-12-05 was written by the reviewer, and someone else should review it. That includes F16's client half and the multi-line confirm for F9. In round 2, a separate reviewer agent did that review (§3.6, F22–F24).
 - **Method:** a read-only code review, the existing test suite, and live tests against an isolated tmux server (`tmux -L ct-sec`) with a temporary `CLAUDETROL_CONFIG_DIR`. During the review:
   - no existing file was modified;
   - cloudflared was never launched;
   - the default tmux server, `~/.claude` and `~/.config/claudetrol` were never touched.
   - The re-verification used `tmux -L ct-rev`, port 7790, and temporary `CLAUDETROL_CONFIG_DIR`, `HOME` and `CLAUDETROL_SETTINGS_PATH` directories (§3.5).
+  - The round-2 review used `tmux -L ct-rev2`, port 7791, and a temporary `CLAUDETROL_CONFIG_DIR` (§3.6).
 - **Threat model.**
   - **Primary:** a remote attacker who knows the `*.trycloudflare.com` URL but not the token.
   - **Secondary (local):**
@@ -33,8 +35,11 @@
 >   - a server started as a background job stops at the first keystroke in its terminal;
 >   - a history reply over 16 MiB drops a client that is reading normally.
 > - **F14, F15 and F17 (`web/`).** Fixes are requested but not applied yet.
-> - **F16.** The client half is done. The server still doesn't clear a wrong cookie on 401.
+> - **F16.** The client half is done, and was reviewed independently in round 2 (§3.6). The server still doesn't clear a wrong cookie on 401.
 > - **F21.** Small Info items from the re-verification.
+> - **F22–F24 (new, round 2).** The independent review of F16's client half and F9's multi-line confirm (§3.6) found them correct against P3–P5: no stuck state, no leaked retry, no double send by the confirm, and nothing left behind after sign-out. It found:
+>   - **F22 (Low):** after "Send N lines", the quick keys slide under the finger, so a double tap can type `3` or Ctrl-C into the pane;
+>   - **F23 and F24 (Info):** accessibility, and smaller notes such as a held Ctrl+Enter passing the confirm.
 
 **Original bottom line (2026-12-04, before the fixes).** I found no way past authentication for the remote attacker:
 - The token is 256-bit and compared in constant time. The cookie was an HMAC of the token; since F6's fix it's a random per-login session.
@@ -83,6 +88,9 @@ Status is as of the re-verification on 2026-12-05. The "Where" column gives the 
 | F19 | Low | Open | Regression from F7's fix: a server started as a background job stops at the first keystroke in its terminal | [index.ts:147-150](../server/src/index.ts#L147-L150) |
 | F20 | Low | Open | Regression from F13's fix: one history reply over 16 MiB drops a client that is reading normally | [ws.ts:214-223](../server/src/ws.ts#L214-L223), [:347-351](../server/src/ws.ts#L347-L351) |
 | F21 | Info | Open | Smaller items from the re-verification: SIGHUP cleanup, installer edge cases, link previews using up codes, no absolute session lifetime, and others | see [F21](#f21--smaller-items-from-the-re-verification) |
+| F22 | Low | Open | After "Send N lines", the quick keys slide under the finger, so a double tap types `3` or Ctrl-C into the pane | [Composer.tsx:152](../web/src/controls/Composer.tsx#L152), [:202-229](../web/src/controls/Composer.tsx#L202-L229) |
+| F23 | Info | Open | Accessibility: the rate-limit countdown is re-announced every second, focus falls to `body`, and the confirm buttons are 36 px tall | [ConnectionBanner.tsx:80](../web/src/controls/ConnectionBanner.tsx#L80), [:100-107](../web/src/controls/ConnectionBanner.tsx#L100-L107), [Dashboard.tsx:136-162](../web/src/views/Dashboard.tsx#L136-L162) |
+| F24 | Info | Open (one item fixed) | Smaller notes from the independent review: a held Ctrl+Enter passes the confirm, a double tap sends an extra Enter, sign-out on iOS, and others | see [F24](#f24--smaller-notes-from-the-independent-review) |
 
 ## 2. Focus areas at a glance
 
@@ -100,8 +108,9 @@ Status is as of the re-verification on 2026-12-05. The "Where" column gives the 
 | `web/`: server- and terminal-derived strings in the DOM (title, cwd, command, event messages, ack errors, `document.title`, ANSI output with OSC 8 links) | Open | Unchanged; F15's fix isn't applied. | Only terminal output becomes HTML, through ansi_up with escaping; everything else is React text. No XSS. OSC 8 links are live, and can hide text. Pane titles are program-controlled. | F15, F17 |
 | `web/`: `dangerouslySetInnerHTML` | Open | Unchanged (F15). | Two sinks, both fed by `renderAnsiLines` with `escape_html = true`. | F15 |
 | `web/`: `?mock=1` and crafted links | Open | Unchanged (F14). The new `signedOut=1` and `limited=1` mock flags are reachable in production too. | The mock ships in the production build and runs from a link. Hash routes only select known panes. | F14 |
-| `web/`: localStorage, sessionStorage, PWA and service-worker caching | Fixed | Still no web storage or service worker. Signing out, or being signed out, now clears panes, scrollback, drafts and toasts. | No web storage, no IndexedDB, no service worker. Drafts live in memory, but stay there after the session ends. | F16 |
+| `web/`: localStorage, sessionStorage, PWA and service-worker caching | Fixed | Still no web storage or service worker. Signing out, or being signed out, now clears panes, scrollback, drafts and toasts; round 2 confirmed it live (W22). | No web storage, no IndexedDB, no service worker. Drafts live in memory, but stay there after the session ends. | F16 |
 | `web/`: Vite proxy config | Open | The dev proxy still works under F1's check (W12, W13). The dev server's CORS is unchanged (F17). | Keeps `Host` (no `changeOrigin`), so F1's strict check holds in dev. The target is hard-wired; the dev server's CORS lets other localhost ports read the app's source. | F17 |
+| `web/`: sign-out, signed-out handling and the multi-line confirm (round 2) | Open | Correct against P3–P5, with no stuck state, leaked retry or double send (§3.6). A double tap after "Send N lines" can land on a quick key (F22). Accessibility and smaller notes in F23 and F24. | Not reviewed then: written on 2026-12-05. | F22, F23, F24 |
 
 ## 3. Method and evidence
 
@@ -258,6 +267,39 @@ The status of each finding is in §1. Each finding in §4 ends with a re-verific
 | Local cookie harvest | R40 | 5/5 steps succeeded → F18 |
 
 The raw logs and scripts stay in the reviewer's scratch folder outside the repo, with secrets redacted.
+
+### 3.6 Independent review of B-front's round-1 changes (2026-12-05, round 2)
+
+Round 1's reviewer wrote F16's client half and F9's multi-line confirm while acting as B-front (see Independence). In round 2 a separate reviewer agent reviewed that diff: 13 files under `web/src`, namely `contracts.ts`, `controls/Composer.tsx`, `controls/ConnectionBanner.tsx`, `controls/controls.css`, `data/index.ts`, `data/store.ts`, `data/transport.ts`, `mock/index.ts`, `mock/server.ts`, `mock/socket.ts`, `views/Dashboard.css`, `views/Dashboard.tsx` and `views/FocusView.tsx`. It was checked against P3, P4 and P5, against F9, F16 and W15–W17, and against the real server.
+
+**Setup.**
+- The code at commit `1d522bb`, run from a copy outside the repo. Its build has the same asset hashes as `web/dist`.
+- `tmux -L ct-rev2` with two `bash --norc` panes (bash 3.2.57), and the server on `127.0.0.1:7791` with `--socket ct-rev2` and a temporary `CLAUDETROL_CONFIG_DIR`.
+- Headless Chrome at 390×844 with touch emulation and a temporary profile, driven over the DevTools protocol. To stand in for a tunnel, some runs delayed incoming WebSocket frames by 300 ms inside the page.
+
+| ID | Test | Result |
+|---|---|---|
+| W19 | the multi-line confirm: three lines for the bash pane, Send, then "Send 3 lines"; double taps 120, 250 and 400 ms apart | Arming adds a 95 px confirm row and lifts the quick keys from y=679 to y=600. "Send 3 lines" is 105×36 and Cancel 71×36. The tap removes the row at once, and the keys drop back: the quick key `3` is under the button's centre from 55 to 182 ms. On localhost the ack wins the race, so each double tap sent one `input` → F22 |
+| W19e | W19 with incoming frames delayed 300 ms; a double tap 150 ms apart on the centre of "Send 3 lines" | `input`, then `keys ["3"]`. The `3` stayed at the prompt and ran with the next command: `bash: 3sleep: command not found` → F22 |
+| W19f | the same on the button's right edge, with the lines `sleep 3; echo G1`, `echo G2` and `echo G3` | `input`, then `keys ["C-c"]` 198 ms after the first tap. The pane printed `^C` and `G1`; `echo G2` and `echo G3` never ran → F22 |
+| W20 | a double tap on Send with one line of text | No delay: `input`, then an extra `keys ["Enter"]`. With the 300 ms delay the second tap is ignored while the send is pending. Older than B-front's changes → F24 |
+| W21 | Ctrl+Enter held for 1.2 s (35 keydowns, auto-repeat) on two lines | The first keydown armed the confirm, and a repeat 400 ms later confirmed it. Once the text had cleared, each repeat after an ack sent an Enter: one `input`, then 19 `keys ["Enter"]` → F24 |
+| W22 | sign out: "Sign out", "Yes, sign out", "Check again"; then sign in from a second tab and tap "Check again" | `POST /api/logout` carried the page's Origin and the cookie → 204 with `ct_auth=; Max-Age=0`, and the socket closed with 4401. Panes, screens and scrollback emptied; the signed-out card is `role="alert"`; the cookie jar is empty; 0 requests in the next 15 s. "Check again" → one `GET /api/session` with no cookie → 401. After signing in again, without a reload: open, 2 panes, and the old draft is gone. Focus fell to `body` after Cancel, after signing out and after "Check again" → F23 |
+| W23 | ten wrong cookies with `curl`, then "Check again" with a junk cookie | 10 × 401, then 429. The app shows the rate-limited card with a 59 s wait, and makes 0 requests during it. Afterwards one tap → one check → 401 → the signed-out card. The countdown changed the text inside the `role="alert"` card once a second (70 changes; the alert is assertive and atomic) → F23 |
+| W24 | sign-out races: the 204 held for 3 s; the response reset after the server acted; the request failing before it reached the server | (a) The 4401 arrived at 19 ms; no "Reconnecting" flash, and the signed-out card at 3087 ms. (b) The signed-out card at 54 ms. The follow-up check carried no cookie, because Chrome had already applied the 204's `Set-Cookie` → 401. (c) "Couldn't sign out: Server unreachable"; the session stayed open, with no close |
+| W25 | "Check again" while `/api/session` was held for 5 s | "Checking…" for about 800 ms, then "Check again" while the check was still running. A second tap showed "Checking…" again but sent nothing: 1 request in total → F24 |
+
+Every run had 0 CSP violations. The only console messages were Chrome's own "Failed to load resource" lines for the expected 401, 429 and failed requests.
+
+**Verified OK.**
+- **P3.** A 401 shows the signed-out screen, and a 429 a 60 s wait, which matches the server's 10 failures per 60 s. Nothing checks by itself, not even on focus or visibility changes ([store.ts:319](../web/src/data/store.ts#L319)). "Try again" stays blocked until the wait ends ([store.ts:311](../web/src/data/store.ts#L311)). A network error while signed out is shown once, with no loop ([store.ts:169-172](../web/src/data/store.ts#L169-L172)).
+- **Races.** A generation counter, the `checking` flag and `halt()` ([store.ts:203-208](../web/src/data/store.ts#L203-L208)) discard session checks that resolve late. A sign-out during a reconnect, a 4401 before the 204 ([store.ts:253](../web/src/data/store.ts#L253)), and a failed logout that the server acted on ([store.ts:581](../web/src/data/store.ts#L581)) all end on the right screen (W24). While a sign-out is pending, commands fail with "not connected" rather than vanishing.
+- **Logout.** `fetchLogout` treats 204, 401 and any other 2xx as signed out, and gives up after 10 s ([transport.ts:70-90](../web/src/data/transport.ts#L70-L90)). Two steps, so one stray tap can't sign the phone out.
+- **Nothing left behind.** Signing out, or being signed out, clears the panes, screens and scrollback ([store.ts:214-218](../web/src/data/store.ts#L214-L218)), drafts and in-flight sends ([Composer.tsx:20-27](../web/src/controls/Composer.tsx#L20-L27)), toasts, the title count and the badge (W22).
+- **Confirm.** It can't arm while a send is pending. Any edit, Cancel or Escape disarms it. A 400 ms guard keeps a double tap on Send from confirming. A failed send keeps the text, and a P4 `busy` ack is shown as an error, not retried. The confirm never sent the input twice (W19).
+- **Mock flags.** `signedOut=1` and `limited=1` are read only in mock mode ([mock/index.ts:59-60](../web/src/mock/index.ts#L59-L60)). Whether the mock can load at all is F14.
+
+**Conclusion.** F16's client half and F9's confirm match P3, P4 and P5. Nothing gets stuck, no retry or timer leaks, the confirm never sends twice, and nothing from the old session survives sign-out. The problems found are F22 (Low), and F23 and F24 (Info). None of them blocks a test on a real phone.
 
 ## 4. Findings
 
@@ -681,7 +723,7 @@ This changes the documented contract ([docs/PROTOCOL.md:54](PROTOCOL.md#L54) say
 - H2: `MARK\x0f\x1b[201~\x03\x04END` now arrives as `MARK[201~END`. C0 except tab and newline, DEL and C1 are dropped, and CR and CRLF become newlines ([actions.ts:18-28](../server/src/actions.ts#L18-L28)).
 - H3: Ctrl-O with `submit:false` no longer runs the line.
 - H7 remains, and P1 accepts it: bash 3.2 without bracketed paste still runs each line of a multi-line paste.
-- The composer now warns inline before multi-line text goes to any pane that isn't Claude, and needs a second Send ([Composer.tsx:134-151](../web/src/controls/Composer.tsx#L134-L151)). It also says how many control characters the server will drop (W16, W17). The reviewer wrote that client code (see Independence).
+- The composer now warns inline before multi-line text goes to any pane that isn't Claude, and needs a second Send ([Composer.tsx:134-151](../web/src/controls/Composer.tsx#L134-L151)). It also says how many control characters the server will drop (W16, W17). The reviewer wrote that client code (see Independence). Round 2 reviewed it independently (§3.6): the confirm never sends the input twice, but see F22 and F24.
 
 ### F10 — No Host allow-list, so DNS rebinding reaches the unauthenticated endpoints
 
@@ -933,6 +975,7 @@ Setting `au.url_allowlist = {}` is **not** enough, because it drops the text of 
   - Both screens clear the panes, screens and scrollback ([store.ts:214-230](../web/src/data/store.ts#L214-L230)), the drafts ([Composer.tsx:20-27](../web/src/controls/Composer.tsx#L20-L27)) and the toasts ([ConnectionBanner.tsx:171-177](../web/src/controls/ConnectionBanner.tsx#L171-L177)).
   - Sign out is a two-step button at the foot of the dashboard ([Dashboard.tsx:104-168](../web/src/views/Dashboard.tsx#L104-L168)), and it calls `POST /api/logout`. A guard keeps the expected 4401 from triggering a check ([store.ts:253](../web/src/data/store.ts#L253)).
   - Checked with a fake transport, with the mock (`?mock=1&signedOut=1`, `&limited=1`), and live through the dev proxy and on the built app (W15–W17).
+  - **Reviewed independently in round 2** (§3.6, W22–W25): it matches P3, including the races. The remaining notes are in F23 and F24.
 - **Server: open.** `/api/session` still answers 401 without clearing a wrong `ct_auth` ([http.ts:244-251](../server/src/http.ts#L244-L251)). The client no longer polls, so the cost is one counted failure per page load or "Check again" tap.
 
 ### F17 — Smaller `web/` notes
@@ -1059,6 +1102,56 @@ A nonce fetched from `/api/session` doesn't help, because the harvester can fetc
 | Refused upgrades renew the session | [ws.ts:273](../server/src/ws.ts#L273) before [:281](../server/src/ws.ts#L281) | `sessionOf` renews the session before the Origin check, so a foreign page's refused (403) upgrades stop it from idling out. | Look the session up without renewing it until the Origin passes |
 | A missing Host passes the binding | [auth.ts:135](../server/src/auth.ts#L135) | Unreachable: the server answers 421 or 400 first (R15). | Treat a missing Host as a mismatch |
 
+### F22 — After "Send N lines", the quick keys slide under the finger, so a double tap types `3` or Ctrl-C
+
+- **Severity:** Low. A safety problem in the signed-in UI, not an auth bypass: it types into the pane whose command the user has just confirmed.
+- **Where:**
+  - [web/src/controls/Composer.tsx:152](../web/src/controls/Composer.tsx#L152): `send()` clears `armed` the moment the send starts. That removes the 95 px confirm row ([:202-229](../web/src/controls/Composer.tsx#L202-L229)) in the same render.
+  - The text, and the lines note that took the row's place, stay until the ack ([:117-131](../web/src/controls/Composer.tsx#L117-L131), [:191](../web/src/controls/Composer.tsx#L191)).
+  - The quick keys sit above the composer, so they move whenever the composer changes height.
+
+**Problem.** When the confirm row goes, the quick-key row drops 79 px. From the tap until the ack, a quick key sits exactly where the user just tapped: `3` under the centre of "Send 3 lines", and `^C` under its right edge (W19). Quick keys act on the first tap, with no confirm and no pending check. When the ack arrives the textarea shrinks, and the keys move again, by 63 px.
+
+**Scenario.** Over the tunnel an ack takes a few hundred milliseconds. The user writes three lines for a shell pane, taps Send, then "Send 3 lines", and taps twice, out of habit or because a tap bounced. The second tap lands on a quick key:
+- `3` is typed at the prompt and joins the next command: `bash: 3sleep: command not found` (W19e). At a `[y/N]` or menu prompt it would be taken as an answer.
+- `^C` interrupts the command the user has just confirmed. In W19f bash was running `sleep 3; echo G1`. The Ctrl-C cut the sleep short, and the two lines typed ahead, `echo G2` and `echo G3`, never ran.
+
+**Evidence.** W19, W19e and W19f (§3.6):
+- On localhost the ack wins the race: double taps 120, 250 and 400 ms apart each sent one `input`.
+- With incoming frames delayed by 300 ms, a double tap 150 ms apart sent `input` and `keys ["3"]` on the button's centre, and `input` and `keys ["C-c"]` (198 ms after the first tap) on its right edge.
+
+**Minimal fix.** Keep the layout still until the ack, with any one of:
+- keep the confirm row's space until the ack: show it disabled, reading "Sending…", and remove it when the text clears;
+- put the confirm in place of the composer row, anchored at the bottom, so nothing above it moves;
+- ignore quick-key taps while a send to that pane is pending, and for about 500 ms after its ack.
+
+Taller confirm buttons (F23) also make an edge tap less likely.
+
+### F23 — Accessibility of the signed-out screens and the confirms
+
+- **Severity:** Info. Not a security issue. It affects screen-reader, keyboard and switch users of the new UI.
+
+| Item | Where | What | Fix |
+|---|---|---|---|
+| The countdown is re-announced every second | [ConnectionBanner.tsx:80](../web/src/controls/ConnectionBanner.tsx#L80), [:100-107](../web/src/controls/ConnectionBanner.tsx#L100-L107), ticker at [:57](../web/src/controls/ConnectionBanner.tsx#L57) | The "Try again in Ns" button is inside the rate-limited card's `role="alert"`, which is assertive and atomic. Each tick changes its text, so a screen reader reads the whole card again, every second, for a minute (W23: 70 changes inside the alert). | Keep the countdown out of the live region: put `role="alert"` on the static text only, or give the button a fixed `aria-label` and mark the countdown `aria-hidden` |
+| Focus falls to `body` | [Dashboard.tsx:136-162](../web/src/views/Dashboard.tsx#L136-L162), [ConnectionBanner.tsx:70-81](../web/src/controls/ConnectionBanner.tsx#L70-L81) | After Cancel in the sign-out confirm (the group unmounts), after signing out (the footer unmounts), after a failed sign-out, and after "Check again" (the button disables itself), focus lands on `body` (W22, W24c). A keyboard or screen-reader user starts again from the top. | Return focus to "Sign out" after Cancel or an error; move it to the card after signing out; use `aria-disabled` instead of `disabled` while checking, as Send does |
+| Small confirm buttons | [controls.css:313-314](../web/src/controls/controls.css#L313-L314) | `.ctl-confirm-btn` is 36 px tall (Cancel 71×36, "Send 3 lines" 105×36), under the app's 44 px `--tap`. The sign-out buttons are 44 px. | `min-height: var(--tap, 44px)` |
+| A live region created with its text | [Composer.tsx:197-201](../web/src/controls/Composer.tsx#L197-L201) | The lines note's `role="status"` container appears together with its text, which some screen readers don't announce. The confirm row is `role="alert"`, so it is announced. | Keep an empty `role="status"` container mounted, and change only its text |
+
+### F24 — Smaller notes from the independent review
+
+- **Severity:** Info.
+
+| Item | Where | What | Optional fix |
+|---|---|---|---|
+| A held Ctrl+Enter passes the confirm | [Composer.tsx:176-180](../web/src/controls/Composer.tsx#L176-L180) | On a hardware keyboard, holding Cmd/Ctrl+Enter auto-repeats. The first keydown arms the confirm, a repeat 400 ms later confirms it, and once the text has cleared, every repeat after an ack sends an Enter (W21: one `input` and 19 `keys ["Enter"]`). The confirm that should take a second, deliberate press is passed without one. | Ignore keydowns with `e.repeat`. Cheap; worth doing with F22 |
+| A double tap on Send sends an extra Enter | [Composer.tsx:154](../web/src/controls/Composer.tsx#L154), [:192](../web/src/controls/Composer.tsx#L192) | When the ack arrives between the two taps (on localhost or a fast link), the text has already cleared, so the second tap is "Send Enter" (W20). At a `[Y/n]` prompt that accepts the default. Older than B-front's changes. | Ignore a Send within about 400 ms of the last ack |
+| The 1 Hz ticker keeps running | [ConnectionBanner.tsx:57](../web/src/controls/ConnectionBanner.tsx#L57) | It runs as long as the status is `rate_limited`, also after the wait has ended. It only re-renders; nothing is sent. | `useRerenderAt(retryAt)` |
+| "Checking…" isn't tied to the check | [ConnectionBanner.tsx:13](../web/src/controls/ConnectionBanner.tsx#L13), [:69-81](../web/src/controls/ConnectionBanner.tsx#L69-L81) | It shows for a fixed 800 ms. When a check takes longer, the button reads "Check again" while the check is still running, and a tap shows "Checking…" again but does nothing (W25). No extra request is sent. | Expose the store's `checking` state and show that |
+| "Press Enter" on the signed-out card | [ConnectionBanner.tsx:16](../web/src/controls/ConnectionBanner.tsx#L16) | The card told the user to press Enter in the terminal for a fresh code, which F19's fix removes. | **Changed in round 2**, together with F19 |
+| Sign-out relies on the browser sending Origin | [transport.ts:75-80](../web/src/data/transport.ts#L75-L80) | The server refuses `POST /api/logout` without a matching Origin, and the page sets `Referrer-Policy: no-referrer`. Under the Fetch standard a same-origin POST still sends its Origin, and Chrome does (W22). Safari on iOS wasn't tested. If a phone shows "Couldn't sign out: Server answered HTTP 403", this is the likely cause. | Check on a real iPhone. If needed, pass `referrerPolicy: 'same-origin'` to the logout fetch, or have the server also accept `Sec-Fetch-Site: same-origin` |
+| A home-screen app can't sign itself back in | — | On iOS a web app added to the home screen has its own cookies, separate from Safari's. Scanning the QR code opens Safari, so it signs in Safari, not the home-screen app. The quick tunnel's host also changes on every restart, so a saved home-screen app points at a dead host. | Check on a real phone, then document it (for example, "use Safari, or re-add the app after a restart") |
+
 ## 5. Verified OK
 
 Written for the 2026-12-04 code. The bullets were updated for the fixes on 2026-12-05.
@@ -1131,6 +1224,7 @@ Written for the 2026-12-04 code. The bullets were updated for the fixes on 2026-
 - **CSP readiness.** No inline scripts, `eval`, `new Function`, external fonts or CDNs. There were zero violations under the review's policy and under the server's real header (W3, W4), and again after the B-front changes (W18).
 - **URL parameters.** The client reads only `mock`, plus `signedOut` and `limited` in mock mode ([mock/index.ts:57-59](../web/src/mock/index.ts#L57-L59)). It never reads `token` or `code`, so P3's switch to `?code=` needs no client change.
 - **Vite proxy.** There's no `changeOrigin` ([vite.config.ts:4-5](../web/vite.config.ts#L4-L5)), so Origin and Host match through the proxy (test M, W12), and F1's strict check holds in dev (W13).
+- **Sign-out and signed-out handling (round 2).** The P3 mapping, the race handling, logout, the clearing after sign-out and the confirm's guards are listed under "Verified OK" in §3.6.
 
 ## 6. Tests and docs that change with the fixes
 
@@ -1150,12 +1244,15 @@ Written for the 2026-12-04 code. The bullets were updated for the fixes on 2026-
 | F18 | [server/test/auth.test.ts](../server/test/auth.test.ts) | A session issued on a loopback Host ends after the short idle limit, and every session ends at the absolute lifetime |
 | F19 | [server/test/e2e.test.ts](../server/test/e2e.test.ts), or by hand | The server never reads stdin. By hand: start it with `&` in an interactive shell, press a key, and `/healthz` still answers |
 | F20 | [server/test/ws.test.ts](../server/test/ws.test.ts) | A history reply over the cap is trimmed or answered with an error ack, and the client stays connected |
+| F22 | [web/test](../web/test), or by hand | After "Send N lines", the quick keys don't move, or don't act, until the ack. By hand: W19e and W19f send only the `input` |
+| F23 | by hand | A screen reader reads the rate-limited card once, not every second |
+| F24 | [web/test](../web/test) | A Cmd/Ctrl+Enter keydown with `repeat: true` sends nothing |
 
 ## 7. Prioritized fix list
 
 ### 7.1 Remaining (2026-12-05)
 
-Server items are for Group A (A-harden or A-lead). `web/` items are for B-front.
+Server items are for Group A (A-harden or A-lead). `web/` items are for B-front. In round 2 they went to R2-server-core (F16's server half, F18, F19, F21), R2-server-ws (F20) and R2-web (F14, F15, F17, F22–F24).
 
 1. **F18** (server): give sessions issued on a loopback Host a short idle limit and an absolute lifetime, and print the "Open on this Mac" link only on request. Later, add the per-origin second secret for loopback sessions.
 2. **F19** (server): delete [index.ts:147-150](../server/src/index.ts#L147-L150), and change the texts that offer Enter at [index.ts:143](../server/src/index.ts#L143) and [http.ts:292](../server/src/http.ts#L292).
@@ -1165,6 +1262,8 @@ Server items are for Group A (A-harden or A-lead). `web/` items are for B-front.
 6. **F16, server half:** clear a wrong `ct_auth` when `/api/session` answers 401.
 7. **F17** (`web/`): gate `window.__ctStore` on `import.meta.env.DEV`, and set `server.cors: false` in `vite.config.ts`.
 8. **F21:** handle SIGHUP like SIGINT first. The other items are optional.
+9. **F22** (`web/`, round 2): keep the confirm row's space, disabled, until the ack, or ignore quick-key taps while a send is pending and just after it.
+10. **F23 and F24** (`web/`, round 2): take the countdown out of the `role="alert"` card, and ignore auto-repeated Cmd/Ctrl+Enter. The other items are optional; check sign-out and the home-screen app on a real iPhone.
 
 ### 7.2 Original list (2026-12-04)
 

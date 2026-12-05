@@ -34,6 +34,17 @@ export function hostOf(hostHeader: string | undefined): string | undefined {
   return h.startsWith('[') && h.endsWith(']') ? h.slice(1, -1) : h;
 }
 
+/**
+ * True when a Host header names this Mac's loopback: localhost, 127.x.x.x or ::1, on any port. Browsers send
+ * a cookie set on such a Host to every local port, whoever listens there (SECURITY-REVIEW F18).
+ */
+export function isLoopbackHost(hostHeader: string | undefined): boolean {
+  const h = hostOf(hostHeader)?.replace(/\.$/, ''); // URL parsing already turned 127.1, [0::1] etc. into 127.0.0.1, ::1
+  if (!h) return false;
+  return h === 'localhost' || h.endsWith('.localhost') || h === '::1'
+    || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h) || /^::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(h);
+}
+
 function normalize(name: string): string {
   const n = name.trim().toLowerCase();
   return n.startsWith('[') && n.endsWith(']') ? n.slice(1, -1) : n;

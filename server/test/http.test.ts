@@ -8,7 +8,8 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 import { createAuth } from '../src/auth';
 import { createHostPolicy } from '../src/hosts';
 import {
-  contentSecurityPolicy, contentType, createServer, isLoopbackAddress, MAX_SOCKET_PATH, type ClaudetrolServer,
+  contentSecurityPolicy, contentType, createServer, isLoopbackAddress, MAX_SOCKET_PATH, requestIsSecure,
+  type ClaudetrolServer,
 } from '../src/http';
 import type {
   Actions, HookEvent, HookParseResult, HookRequest, PaneStore, ScreenSnapshot, ServerDeps,
@@ -181,9 +182,21 @@ describe('/auth', () => {
     expect(res.status).toBe(303);
     expect(res.headers.get('location')).toBe('/');
     const cookie = res.headers.get('set-cookie')!;
-    expect(cookie).toMatch(/^ct_auth=[0-9a-f]{64}; Path=\/; HttpOnly; SameSite=Lax; Max-Age=2592000$/);
+    // 127.0.0.1 is a loopback Host: the cookie lasts as long as a loopback session can, 12 hours (F18).
+    expect(cookie).toMatch(/^ct_auth=[0-9a-f]{64}; Path=\/; HttpOnly; SameSite=Lax; Max-Age=43200$/);
     expect(cookie).not.toContain('Secure');
     expect(cookie).not.toContain(TOKEN);
+  });
+
+  it('a cookie issued on the tunnel host lasts the full 30-day session lifetime (F18)', async () => {
+    await srv.close();
+    const hosts = createHostPolicy({ bindHost: '127.0.0.1' });
+    hosts.addHost('abc-def.trycloudflare.com');
+    srv = createServer(makeDeps({ hosts }));
+    port = await srv.listen(0, '127.0.0.1');
+    const res = await raw(`/auth?token=${TOKEN}`, { headers: { host: 'abc-def.trycloudflare.com', 'x-forwarded-proto': 'https' } });
+    expect(res.status).toBe(303);
+    expect(res.headers['set-cookie']?.[0]).toMatch(/; Max-Age=2592000; Secure$/);
   });
 
   it('Secure cookie when the request came over https', async () => {
@@ -193,6 +206,19 @@ describe('/auth', () => {
     expect(b.headers.get('set-cookie')).toMatch(/; Secure$/);
     const c = await fetch(`${base}/auth?token=${TOKEN}`, { redirect: 'manual', headers: { 'x-forwarded-proto': 'http' } });
     expect(c.headers.get('set-cookie')).not.toContain('Secure');
+  });
+
+  it('believes x-forwarded-proto and cf-visitor only from a loopback peer, that is cloudflared (F21)', () => {
+    const req = (remoteAddress: string | undefined, headers: http.IncomingHttpHeaders) =>
+      ({ headers, socket: { remoteAddress } }) as unknown as http.IncomingMessage;
+    const https = { 'x-forwarded-proto': 'https' };
+    expect(requestIsSecure(req('127.0.0.1', https))).toBe(true);
+    expect(requestIsSecure(req('::ffff:127.0.0.1', https))).toBe(true);
+    expect(requestIsSecure(req('::1', { 'cf-visitor': '{"scheme":"https"}' }))).toBe(true);
+    expect(requestIsSecure(req('127.0.0.1', {}))).toBe(false);
+    expect(requestIsSecure(req('192.168.1.20', https))).toBe(false);
+    expect(requestIsSecure(req('192.168.1.20', { 'cf-visitor': '{"scheme":"https"}' }))).toBe(false);
+    expect(requestIsSecure(req(undefined, https))).toBe(false);
   });
 
   it('invalid token → 401 HTML', async () => {
@@ -214,6 +240,15 @@ describe('/auth', () => {
     expect((await fetch(`${base}/auth?token=bad`)).status).toBe(429);
   });
 
+  it('a bare /auth, or one with empty values, gets 401 but isn\'t counted as a failure (F21)', async () => {
+    for (let i = 0; i < 15; i++) {
+      for (const p of ['/auth', '/auth?code=', '/auth?token=', '/auth?other=1']) {
+        expect((await fetch(`${base}${p}`)).status, p).toBe(401);
+      }
+    }
+    expect((await fetch(`${base}/auth?token=bad`)).status).toBe(401);
+  });
+
   it('rate limit is keyed by cf-connecting-ip when present', async () => {
     for (let i = 0; i < 10; i++) {
       await fetch(`${base}/auth?token=bad`, { headers: { 'cf-connecting-ip': '203.0.113.1' } });
@@ -231,9 +266,21 @@ describe('/api/session', () => {
     expect(await res.json()).toEqual({ ok: true, serverVersion: '9.9.9', protocol: 1 });
   });
 
-  it('401 without or with a bad cookie', async () => {
-    expect((await fetch(`${base}/api/session`)).status).toBe(401);
-    expect((await fetch(`${base}/api/session`, { headers: { cookie: 'ct_auth=deadbeef' } })).status).toBe(401);
+  it('401 without or with a bad cookie; a bad cookie is cleared, as logout does (F16)', async () => {
+    const none = await fetch(`${base}/api/session`);
+    expect(none.status).toBe(401);
+    expect(none.headers.get('set-cookie')).toBeNull();
+    const bad = await fetch(`${base}/api/session`, { headers: { cookie: 'ct_auth=deadbeef' } });
+    expect(bad.status).toBe(401);
+    expect(await bad.json()).toEqual({ ok: false, error: 'unauthorized' });
+    expect(bad.headers.get('set-cookie')).toBe('ct_auth=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0');
+    // Over the tunnel the cookie was Secure, and so is the clear.
+    const secure = await fetch(`${base}/api/session`, { headers: { cookie: 'ct_auth=deadbeef', 'x-forwarded-proto': 'https' } });
+    expect(secure.headers.get('set-cookie')).toBe('ct_auth=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Secure');
+    // A session's cookie sent to another Host is wrong there too.
+    const other = await raw('/api/session', { headers: { cookie: await login(), host: `localhost:${port}` } });
+    expect(other.status).toBe(401);
+    expect(other.headers['set-cookie']).toEqual(['ct_auth=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0']);
   });
 
   it('wrong cookies count as failures; no cookie does not; a valid cookie is never limited (F5)', async () => {
@@ -242,9 +289,13 @@ describe('/api/session', () => {
     for (let i = 0; i < 10; i++) {
       expect((await fetch(`${base}/api/session`, { headers: { cookie: `ct_auth=bad${i}` } })).status).toBe(401);
     }
-    expect((await fetch(`${base}/api/session`, { headers: { cookie: 'ct_auth=bad' } })).status).toBe(429);
+    const limited = await fetch(`${base}/api/session`, { headers: { cookie: 'ct_auth=bad' } });
+    expect(limited.status).toBe(429);
+    expect(limited.headers.get('set-cookie')).toBe('ct_auth=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0'); // F16
     expect((await fetch(`${base}/api/session`)).status).toBe(401);
-    expect((await fetch(`${base}/api/session`, { headers: { cookie } })).status).toBe(200);
+    const ok = await fetch(`${base}/api/session`, { headers: { cookie } });
+    expect(ok.status).toBe(200);
+    expect(ok.headers.get('set-cookie')).toBeNull();
   });
 });
 
@@ -537,7 +588,9 @@ describe('login codes, sessions and logout (SECURITY-REVIEW F6/F7, PROTOCOL.md P
     expect((await raw('/api/session', { headers: { cookie } })).status).toBe(200);
     const again = await raw(`/auth?code=${code}`);
     expect(again.status).toBe(401);
-    expect(again.body).toContain('press <code>Enter</code> in the Claudetrol terminal');
+    // Fresh links come from SIGUSR1; the server no longer reads its terminal (F19). The page is public: no pid.
+    expect(again.body).toContain('run the <code>kill -USR1</code> command shown in the Claudetrol terminal');
+    expect(again.body).not.toMatch(/Enter|kill -USR1 \d/);
   });
 
   it('?token= still works, and every login gets a different session', async () => {

@@ -1,5 +1,6 @@
 // Pure pane helpers shared by the dashboard and the focus view.
-import type { ClaudeMode, PaneId, PaneInfo } from '@claudetrol/shared';
+import { MAX_HISTORY_LINES, type ClaudeMode, type PaneId, type PaneInfo } from '@claudetrol/shared';
+import type { PaneHistory } from '../contracts';
 import { isBlankLine, isSolidDashRule, stripAnsi } from './ansi';
 
 // Claude sets the title to "✳ <topic>" and animates a spinner glyph in front of it while working.
@@ -170,6 +171,27 @@ export function trimHistoryOverlap(
   if (cut < 0) cut = Math.max(0, history.length - Math.max(0, rows));
   while (cut > 0 && isBlankLine(history[cut - 1])) cut--;
   return history.slice(0, cut);
+}
+
+/** Lines the first history pull asks for. Later pulls ask for MAX_HISTORY_LINES. */
+export const FIRST_HISTORY_LINES = 2000;
+
+/**
+ * Lines the next history pull asks for. A failed request is retried as it was. After any reply,
+ * short or not, the next pull asks for the most: the user refreshes, nothing retries on its own.
+ */
+export function nextHistoryLines(h: PaneHistory | undefined): number {
+  if (h?.status === 'failed') return h.requestedLines || FIRST_HISTORY_LINES;
+  return h && h.lines.length > 0 ? MAX_HISTORY_LINES : FIRST_HISTORY_LINES;
+}
+
+/**
+ * The last reply filled its request, so a bigger one may find more scrollback. A short reply means
+ * the pane has no more, or the server dropped the oldest lines to fit its reply size cap (F20);
+ * asking for more lines changes neither.
+ */
+export function hasMoreHistory(h: PaneHistory): boolean {
+  return h.requestedLines < MAX_HISTORY_LINES && h.lines.length >= h.requestedLines;
 }
 
 /**

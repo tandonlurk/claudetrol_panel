@@ -167,7 +167,8 @@ export interface Actions {
   keys(pane: PaneId, keys: Key[]): Promise<void>;
   /** Read mode; press BTab and re-read up to 6 times until target. */
   setMode(pane: PaneId, mode: SettableMode): Promise<SetModeResult>;
-  history(pane: PaneId, lines: number): Promise<Capture>;
+  /** Skipped, rejecting with 'cancelled' and not capturing, if `wanted` returns false when its turn in the queue comes. */
+  history(pane: PaneId, lines: number, wanted?: () => boolean): Promise<Capture>;
 }
 
 // ---------- auth + http (A2) ----------
@@ -181,6 +182,15 @@ export interface AuthOptions {
   codeTtlMs?: number;
   /** A session ends after this long without use. Default 7 days. */
   sessionIdleMs?: number;
+  /** A session ends this long after sign-in, however much it's used. Default 30 days. */
+  sessionMaxAgeMs?: number;
+  /**
+   * The same two limits for a session signed in on a loopback Host (localhost, 127.x.x.x, ::1), whose cookie
+   * the browser sends to every local port (SECURITY-REVIEW F18). Defaults 1 hour and 12 hours; never longer
+   * than the limits above.
+   */
+  loopbackIdleMs?: number;
+  loopbackMaxAgeMs?: number;
   /** Clock, for tests. Default Date.now. */
   now?: () => number;
 }
@@ -200,26 +210,29 @@ export interface Auth {
   /** Consume a login code: true at most once per issued code, and only before it expires. */
   redeemCode(candidate: string): boolean;
   /**
-   * True when cookie `ct_auth` names a live session (F6). A session bound to a Host only counts on that Host.
-   * Counts as use of the session (idle expiry).
+   * True when cookie `ct_auth` names a live session (F6). A session bound to a Host only counts on that Host
+   * (a request without a Host doesn't match it). Counts as use of the session (idle expiry).
    */
   isAuthed(cookieHeader: string | undefined, host?: string): boolean;
   /** Opaque id of the live session behind the Cookie header (never the cookie value), like isAuthed. */
   sessionOf(cookieHeader: string | undefined, host?: string): string | undefined;
-  /** Mark a session used; false if it has ended (logout, idle expiry). */
+  /** Like sessionOf, but doesn't count as use: for a request that may still be refused (F21). */
+  peekSession(cookieHeader: string | undefined, host?: string): string | undefined;
+  /** Mark a session used; false if it has ended (logout, idle expiry, lifetime). */
   touchSession(id: string): boolean;
   /** true when the Cookie header carries any `ct_auth` value (a wrong one counts as a failed attempt; none doesn't). */
   hasCookie(cookieHeader: string | undefined): boolean;
   /**
    * Start a new session and return its Set-Cookie value. secure=true when the request came over https
-   * (x-forwarded-proto / cf-visitor). `host` (the login request's Host) binds the session to that Host.
+   * (x-forwarded-proto / cf-visitor from cloudflared). `host` (the login request's Host) binds the session to
+   * that Host and picks its limits (AuthOptions); the cookie's Max-Age is the session's lifetime.
    */
   cookie(secure: boolean, host?: string): string;
   /** Set-Cookie value that deletes the session cookie. */
   clearCookie(secure: boolean): string;
   /** End the session behind the Cookie header (on that Host). Returns its id if one ended. */
   logout(cookieHeader: string | undefined, host?: string): string | undefined;
-  /** Called with the id of every session that ends by logout or idle expiry. Returns an unsubscribe. */
+  /** Called with the id of every session that ends by logout, idle expiry or lifetime. Returns an unsubscribe. */
   onSessionEnd(listener: (id: string) => void): () => void;
   /**
    * Rate-limit key for the client: cf-connecting-ip when the TCP peer is loopback (cloudflared), else the

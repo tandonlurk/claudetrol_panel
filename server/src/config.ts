@@ -7,8 +7,13 @@ import {
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
+/** The config dir's path, without creating it (configDir() creates it). */
+export function configDirPath(): string {
+  return process.env.CLAUDETROL_CONFIG_DIR ?? join(homedir(), '.config', 'claudetrol');
+}
+
 export function configDir(): string {
-  const dir = process.env.CLAUDETROL_CONFIG_DIR ?? join(homedir(), '.config', 'claudetrol');
+  const dir = configDirPath();
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
   // The hook socket and the installed hook script rely on nobody else being able to write here.
   try {
@@ -77,6 +82,9 @@ export function removeRuntimeInfo(pid: number): void {
  * `tmuxSocket` from $TMUX (the basename of the tmux socket path: "default" unless tmux -L was used), so
  * hooks from panes of one tmux server only reach the Claudetrol mirroring that server.
  */
-export function hookSocketPath(tmuxSocket = 'default'): string {
-  return join(configDir(), `hook-${tmuxSocket}.sock`);
+export function hookSocketPath(tmuxSocket = 'default', dir = configDir()): string {
+  return join(dir, `hook-${tmuxSocket}.sock`);
 }
+
+/** Longest Unix socket path (sun_path is 104 bytes on macOS, 108 on Linux, including the NUL). */
+export const MAX_SOCKET_PATH = 103;

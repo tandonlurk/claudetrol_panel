@@ -1,12 +1,18 @@
 // Token check, login codes, per-login sessions and per-IP failure rate limiting (A2; F6/F7 in PROTOCOL.md P3).
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { isLoopbackHost } from './hosts';
 import type { Auth, AuthOptions, LoginCode } from './types';
 
 export const COOKIE_NAME = 'ct_auth';
-/** The browser may keep the cookie this long; the server ends idle sessions sooner (sessionIdleMs). */
-const COOKIE_MAX_AGE_S = 30 * 24 * 60 * 60;
+const HOUR_MS = 60 * 60 * 1000;
+const DAY_MS = 24 * HOUR_MS;
 const DEFAULT_CODE_TTL_MS = 10 * 60 * 1000;
-const DEFAULT_SESSION_IDLE_MS = 7 * 24 * 60 * 60 * 1000;
+// A session ends when it has been idle this long, or this long after sign-in, whichever comes first.
+const DEFAULT_SESSION_IDLE_MS = 7 * DAY_MS;
+const DEFAULT_SESSION_MAX_AGE_MS = 30 * DAY_MS;
+// Sessions signed in on a loopback Host are short: their cookie reaches every local port (SECURITY-REVIEW F18).
+const DEFAULT_LOOPBACK_IDLE_MS = HOUR_MS;
+const DEFAULT_LOOPBACK_MAX_AGE_MS = 12 * HOUR_MS;
 /** Codes outstanding at once (the local link and the phone QR are two). Older ones are dropped. */
 const MAX_CODES = 4;
 /** Live sessions kept; past this the least recently used one ends. */
@@ -95,12 +101,16 @@ export function createAuth(opts: AuthOptions): Auth {
   const windowMs = opts.windowMs ?? 60_000;
   const codeTtlMs = opts.codeTtlMs ?? DEFAULT_CODE_TTL_MS;
   const sessionIdleMs = opts.sessionIdleMs ?? DEFAULT_SESSION_IDLE_MS;
+  const sessionMaxAgeMs = opts.sessionMaxAgeMs ?? DEFAULT_SESSION_MAX_AGE_MS;
+  // Never looser than the limits for every session.
+  const loopbackIdleMs = Math.min(opts.loopbackIdleMs ?? DEFAULT_LOOPBACK_IDLE_MS, sessionIdleMs);
+  const loopbackMaxAgeMs = Math.min(opts.loopbackMaxAgeMs ?? DEFAULT_LOOPBACK_MAX_AGE_MS, sessionMaxAgeMs);
   const now = opts.now ?? Date.now;
 
   // One-time login codes and sessions live only in memory, keyed by a hash of their value, so a restart
   // (and so --rotate-token) ends them all. Insertion order = age (Maps keep it), which the caps use.
   const codes = new Map<string, number>(); // digest(code) -> expiresAt
-  interface Session { host: string | undefined; lastSeen: number }
+  interface Session { host: string | undefined; lastSeen: number; idleMs: number; expiresAt: number }
   const sessions = new Map<string, Session>(); // id = digest(cookie value) -> session
   const endListeners = new Set<(id: string) => void>();
 
@@ -110,10 +120,11 @@ export function createAuth(opts: AuthOptions): Auth {
       try { l(id); } catch { /* a listener's failure must not keep the session alive */ }
     }
   }
-  /** The session if it's live (ending it if it went idle), without touching it. */
+  /** The session if it's live (ending it if it went idle or reached its lifetime), without touching it. */
   function liveSession(id: string): Session | undefined {
     const s = sessions.get(id);
-    if (s && now() - s.lastSeen >= sessionIdleMs) {
+    const t = now();
+    if (s && (t - s.lastSeen >= s.idleMs || t >= s.expiresAt)) {
       endSession(id);
       return undefined;
     }
@@ -132,7 +143,8 @@ export function createAuth(opts: AuthOptions): Auth {
       if (found !== undefined || !SESSION_VALUE_RE.test(v)) continue;
       const id = digest(v);
       const s = liveSession(id);
-      if (s && (s.host === undefined || h === undefined || s.host === h)) found = id;
+      // A session bound to a Host needs that Host; a request without one doesn't match it.
+      if (s && (s.host === undefined || s.host === h)) found = id;
     }
     return found;
   }
@@ -147,7 +159,7 @@ export function createAuth(opts: AuthOptions): Auth {
     for (const id of [...sessions.keys()]) liveSession(id);
     const t = now();
     for (const [k, exp] of codes) if (t >= exp) codes.delete(k);
-  }, Math.min(60 * 60 * 1000, sessionIdleMs));
+  }, Math.min(HOUR_MS, sessionIdleMs, loopbackIdleMs));
   sessionSweep.unref();
   // Sliding window per key, but each list keeps at most `maxFailures` timestamps (only the newest
   // ones matter), and expired keys are swept on a timer rather than on every request (F4).
@@ -191,6 +203,8 @@ export function createAuth(opts: AuthOptions): Auth {
 
     sessionOf,
 
+    peekSession: findSession,
+
     touchSession(id) {
       const s = liveSession(id);
       if (!s) return false;
@@ -204,9 +218,15 @@ export function createAuth(opts: AuthOptions): Auth {
 
     cookie(secure, host) {
       const value = randomBytes(32).toString('hex');
-      sessions.set(digest(value), { host: normHost(host), lastSeen: now() });
+      const loopback = isLoopbackHost(host);
+      const maxAgeMs = loopback ? loopbackMaxAgeMs : sessionMaxAgeMs;
+      const t = now();
+      sessions.set(digest(value), {
+        host: normHost(host), lastSeen: t, idleMs: loopback ? loopbackIdleMs : sessionIdleMs, expiresAt: t + maxAgeMs,
+      });
       while (sessions.size > MAX_SESSIONS) endSession(sessions.keys().next().value!);
-      return `${COOKIE_NAME}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${COOKIE_MAX_AGE_S}`
+      // The browser drops the cookie when the session reaches its lifetime, not later.
+      return `${COOKIE_NAME}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(maxAgeMs / 1000)}`
         + (secure ? '; Secure' : '');
     },
 

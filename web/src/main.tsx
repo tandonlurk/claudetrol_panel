@@ -37,7 +37,9 @@ function trackViewport(): void {
 
 async function boot(): Promise<void> {
   trackViewport();
-  if (new URLSearchParams(location.search).get('mock') === '1') {
+  // Dev only: production builds drop this branch and the mock chunk, so a crafted ?mock=1 link
+  // can't show fake panes and prompts on the real origin (F14).
+  if (import.meta.env.DEV && new URLSearchParams(location.search).get('mock') === '1') {
     try {
       const { installMock } = await import('./mock');
       installMock();

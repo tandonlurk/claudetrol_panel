@@ -2,12 +2,12 @@ import { EventEmitter } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
 import type { ClaudeMode, Key, PaneInfo, ServerMsg, SettableMode } from '@claudetrol/shared';
 import { createAuth } from '../src/auth';
 import { createServer, type ClaudetrolServer, type ServerOptions } from '../src/http';
-import { originAllowed, parseClientMessage } from '../src/ws';
+import { historyReplyJson, MAX_HISTORY_REPLY_BYTES, originAllowed, parseClientMessage } from '../src/ws';
 import { createHostPolicy } from '../src/hosts';
 import type { Actions, Capture, HookEvent, PaneStore, ScreenSnapshot, ServerDeps, SetModeResult } from '../src/types';
 
@@ -43,11 +43,24 @@ class FakeActions implements Actions {
   failWith: Error | undefined;
   setModeResult: SetModeResult = { ok: true, mode: 'plan' };
   history_: Capture = { lines: ['old 1', 'old 2', 'visible'] };
+  /** `wanted` of each history call. */
+  wanted: ((() => boolean) | undefined)[] = [];
+  /** If set, history waits for it, then rejects 'cancelled' if no longer wanted, as actions.ts does at its turn. */
+  historyGate: Promise<void> | undefined;
   private maybeFail() { if (this.failWith) throw this.failWith; }
   async input(pane: string, text: string, submit: boolean) { this.calls.push(['input', pane, text, submit]); this.maybeFail(); }
   async keys(pane: string, keys: Key[]) { this.calls.push(['keys', pane, keys]); this.maybeFail(); }
   async setMode(pane: string, mode: SettableMode) { this.calls.push(['setMode', pane, mode]); this.maybeFail(); return this.setModeResult; }
-  async history(pane: string, lines: number) { this.calls.push(['history', pane, lines]); this.maybeFail(); return this.history_; }
+  async history(pane: string, lines: number, wanted?: () => boolean) {
+    this.calls.push(['history', pane, lines]);
+    this.wanted.push(wanted);
+    if (this.historyGate) {
+      await this.historyGate;
+      if (wanted && !wanted()) throw new Error('cancelled');
+    }
+    this.maybeFail();
+    return this.history_;
+  }
 }
 
 let tmp: string;
@@ -88,11 +101,14 @@ afterEach(async () => {
 
 class TestClient {
   msgs: ServerMsg[] = [];
+  /** Size on the wire of each message in `msgs`, in bytes. */
+  bytes: number[] = [];
   private waiters: { pred: (m: ServerMsg) => boolean; res: (m: ServerMsg) => void }[] = [];
   closed: Promise<number>;
   constructor(public ws: WebSocket) {
     ws.on('message', (data) => {
       const m = JSON.parse(String(data)) as ServerMsg;
+      this.bytes.push(Buffer.isBuffer(data) ? data.length : Buffer.byteLength(String(data)));
       this.msgs.push(m);
       this.waiters = this.waiters.filter((w) => (w.pred(m) ? (w.res(m), false) : true));
     });
@@ -138,6 +154,40 @@ function connect(headers: Record<string, string>): Promise<TestClient> {
 
 const goodHeaders = () => ({ cookie, origin: `http://127.0.0.1:${port}` });
 const client = () => connect(goodHeaders());
+
+async function until(pred: () => boolean, ms = 5000): Promise<void> {
+  const end = Date.now() + ms;
+  while (!pred()) {
+    if (Date.now() > end) throw new Error('timed out');
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+/** A line of `cells` cells, each with its own 24-bit foreground and background (an image-to-ANSI pane, SECURITY-REVIEW R35). */
+function denseLine(n: number, cells = 118): string {
+  let s = String(n).padStart(4, '0');
+  for (let i = 0; i < cells; i++) {
+    const v = (n * 31 + i * 7) % 256;
+    s += `\x1b[38;2;${v};${255 - v};${(v * 3) % 256}m\x1b[48;2;${(v * 5) % 256};${v};${(v * 11) % 256}m▀`;
+  }
+  return `${s}\x1b[0m`;
+}
+
+/** What the real store does on a change: the snapshot becomes the pane's latest, then it's emitted. */
+function emitScreen(s: ScreenSnapshot): void {
+  store.screens.set(s.pane, s);
+  store.emit('screen', s);
+}
+
+/** Stops reading the client's socket until resumed, so the server's send buffer fills up. */
+function stall(c: TestClient): { resume(): void } {
+  const sock = (c.ws as unknown as { _socket: { pause(): void; resume(): void } })._socket;
+  sock.pause();
+  return sock;
+}
+
+const screens = (c: TestClient, pane: string) =>
+  c.msgs.filter((m): m is Extract<ServerMsg, { t: 'screen' }> => m.t === 'screen' && m.pane === pane && !m.history);
 
 /** Status code of a failed upgrade. */
 async function upgradeStatus(headers: Record<string, string>, path = '/ws'): Promise<number | string> {
@@ -369,6 +419,28 @@ describe('actions', () => {
     expect(await c.ack('u')).toEqual({ t: 'ack', id: 'u', ok: false, error: 'unknown pane' });
     expect(actions.calls).toEqual([]);
   });
+
+  it('history is wanted only while the socket is open; a cancelled one is dropped quietly (F13)', async () => {
+    let release!: () => void;
+    actions.historyGate = new Promise<void>((r) => { release = r; });
+    const spies = [vi.spyOn(console, 'error'), vi.spyOn(console, 'warn')];
+    for (const s of spies) s.mockImplementation(() => {});
+    try {
+      const c = await client();
+      c.send({ t: 'history', id: 'h', pane: '%0', lines: 100 });
+      await until(() => actions.wanted.length === 1);
+      const wanted = actions.wanted[0]!;
+      expect(wanted()).toBe(true);
+      c.ws.close();
+      await c.closed;
+      await until(() => !wanted());
+      release(); // its turn comes after the client left: rejected 'cancelled'
+      await new Promise((r) => setTimeout(r, 50));
+      for (const s of spies) expect(s).not.toHaveBeenCalled();
+    } finally {
+      for (const s of spies) s.mockRestore();
+    }
+  });
 });
 
 describe('validation', () => {
@@ -473,6 +545,159 @@ describe('send buffer limit (SECURITY-REVIEW F13)', () => {
     for (let i = 0; i < 20; i++) c.send({ t: 'history', id: `h${i}`, pane: '%1', lines: 2000 });
     for (let i = 0; i < 20; i++) expect((await c.ack(`h${i}`)).ok).toBe(true);
   });
+
+  it('only the backlog counts toward the limit, not the message going out (SECURITY-REVIEW F20)', async () => {
+    await srv.close();
+    await startServer({ maxBufferedBytes: 1024 * 1024 });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const reader = await client();
+      const stalled = await client();
+      for (const c of [reader, stalled]) {
+        c.send({ t: 'subscribe', live: ['%0'], preview: [] });
+        await c.next('screen', (m) => m.pane === '%0');
+      }
+      const sock = (stalled.ws as unknown as { _socket: { pause(): void; resume(): void } })._socket;
+      sock.pause();
+      const lines = Array.from({ length: 600 }, (_, i) => denseLine(i)); // ~3.5 MB: over the limit by itself
+      store.emit('screen', { pane: '%0', seq: 8, lines });
+      expect((await reader.next('screen', (m) => m.seq === 8, 10_000)).lines).toEqual(lines);
+      await reader.sync();
+      // The stalled client still has the screen queued when the next message goes out.
+      store.emit('event', { pane: '%0', kind: 'needs_input', at: 42 });
+      await until(() => store.removed.length > 0);
+      sock.resume();
+      expect(await stalled.closed).toBe(1006);
+      await reader.next('event');
+      await reader.sync();
+      expect(reader.ws.readyState).toBe(WebSocket.OPEN);
+      expect(warn).toHaveBeenCalledTimes(1);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+});
+
+describe('held-back screens (SECURITY-REVIEW F13, F20)', () => {
+  /** ~3.5 MB of JSON a screen: two of them put a stalled client over the 4 MiB hold-back line. */
+  const big = Array.from({ length: 600 }, (_, i) => denseLine(i));
+  const settle = () => new Promise((r) => setTimeout(r, 3 * 200 + 100)); // a few retry periods
+
+  it('a client that fell behind gets the newest screen once it drains, even after the pane goes quiet', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const c = await client();
+      c.send({ t: 'subscribe', live: ['%0'], preview: [] });
+      await c.next('screen', (m) => m.pane === '%0');
+      const sock = stall(c);
+      for (let seq = 8; seq <= 13; seq++) emitScreen({ pane: '%0', seq, lines: [`frame ${seq}`, ...big] });
+      // Nothing changes from here on, so no new screen will come along to carry seq 13.
+      sock.resume();
+      const last = await c.next('screen', (m) => m.seq === 13, 15_000);
+      expect(last.lines).toEqual(['frame 13', ...big]);
+      await settle();
+      const seqs = screens(c, '%0').map((m) => m.seq);
+      expect(seqs.length).toBeLessThan(7); // some frames were held back, and the newer ones replaced them
+      expect(seqs.at(-1)).toBe(13);
+      expect(seqs.filter((s) => s === 13)).toHaveLength(1); // sent once, not again on every retry
+      await c.sync();
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('the initial screens of a big subscribe are paced: the client is not dropped and gets every pane', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const ids = Array.from({ length: 32 }, (_, i) => `%${10 + i}`);
+      const lines = big.slice(0, 170); // ~1 MB a screen
+      for (const [i, id] of ids.entries()) store.screens.set(id, { pane: id, seq: 100 + i, lines: [id, ...lines] });
+      const c = await client();
+      await c.next('hello');
+      c.send({ t: 'subscribe', live: [], preview: ids }); // ~32 MB in all: queued at once, that's over 16 MiB
+      for (const [i, id] of ids.entries()) expect((await c.next('screen', (m) => m.pane === id, 15_000)).seq).toBe(100 + i);
+      await settle();
+      for (const id of ids) expect(screens(c, id), id).toHaveLength(1);
+      await c.sync();
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('a held pane is forgotten once unsubscribed or gone', async () => {
+    store.screens.set('%2', { pane: '%2', seq: 1, lines: ['two'] });
+    const c = await client();
+    c.send({ t: 'subscribe', live: ['%0'], preview: ['%1', '%2'] });
+    for (const p of ['%0', '%1', '%2']) await c.next('screen', (m) => m.pane === p);
+    const sock = stall(c);
+    for (let seq = 8; seq <= 13; seq++) emitScreen({ pane: '%0', seq, lines: [`frame ${seq}`, ...big] });
+    emitScreen({ pane: '%1', seq: 4, lines: ['held 1'] });
+    emitScreen({ pane: '%2', seq: 2, lines: ['held 2'] });
+    c.send({ t: 'subscribe', live: ['%0'], preview: ['%2'] }); // still sent while reading is paused
+    await until(() => [...store.interest.values()].some((i) => i.preview.length === 1));
+    store.screens.delete('%2');
+    sock.resume();
+    await c.next('screen', (m) => m.seq === 13, 15_000);
+    await settle();
+    expect(screens(c, '%1').map((m) => m.seq)).toEqual([3]);
+    expect(screens(c, '%2').map((m) => m.seq)).toEqual([1]);
+  });
+});
+
+describe('history reply cap (SECURITY-REVIEW F20)', () => {
+  const reply = (lines: string[]) => JSON.stringify({ t: 'screen', pane: '%0', seq: 7, lines, history: true });
+
+  it('is the whole history screen when it fits', () => {
+    const lines = ['old 1', 'old 2', 'visible'];
+    expect(historyReplyJson('%0', 7, lines)).toBe(reply(lines));
+    expect(historyReplyJson('%0', 7, [])).toBe(reply([]));
+  });
+
+  it('keeps the newest lines that fit, counted in UTF-8 bytes', () => {
+    const lines = Array.from({ length: 40 }, (_, i) => `${i} é😀▀\x1b[1m"\\`.repeat(1 + (i % 3)));
+    const full = reply(lines);
+    const fullBytes = Buffer.byteLength(full);
+    expect(historyReplyJson('%0', 7, lines, fullBytes)).toBe(full);
+    expect(historyReplyJson('%0', 7, lines, fullBytes - 1)).toBe(reply(lines.slice(1)));
+    expect(historyReplyJson('%0', 7, lines, full.length)).not.toBe(full); // UTF-16 length undercounts
+    for (let budget = fullBytes; budget >= Buffer.byteLength(reply([])); budget -= 7) {
+      const json = historyReplyJson('%0', 7, lines, budget);
+      const kept = (JSON.parse(json) as { lines: string[] }).lines.length;
+      expect(json).toBe(reply(lines.slice(lines.length - kept)));
+      expect(Buffer.byteLength(json)).toBeLessThanOrEqual(budget);
+      // As many as fit: one more line wouldn't.
+      if (kept < lines.length) expect(Buffer.byteLength(reply(lines.slice(lines.length - kept - 1)))).toBeGreaterThan(budget);
+    }
+  });
+
+  it('a reply over the cap loses its oldest lines, is still acked ok, and the client stays connected', async () => {
+    const lines = Array.from({ length: 5000 }, (_, i) => denseLine(i));
+    // Whole, this reply is over the 16 MiB drop limit by itself: before F20 the client was dropped instead.
+    expect(Buffer.byteLength(JSON.stringify(lines))).toBeGreaterThan(16 * 1024 * 1024);
+    actions.history_ = { lines };
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const c = await client();
+      c.send({ t: 'history', id: 'big', pane: '%0', lines: 5000 });
+      expect(await c.next('ack', (a) => a.id === 'big', 15_000)).toEqual({ t: 'ack', id: 'big', ok: true });
+      const i = c.msgs.findIndex((m) => m.t === 'screen' && m.history === true);
+      expect(i).toBeGreaterThan(0);
+      expect(i).toBeLessThan(c.msgs.findIndex((m) => m.t === 'ack'));
+      expect(c.bytes[i]).toBeLessThanOrEqual(MAX_HISTORY_REPLY_BYTES);
+      expect(c.bytes[i]).toBeGreaterThan(MAX_HISTORY_REPLY_BYTES - 8 * 1024); // no room for another line
+      const s = c.msgs[i] as Extract<ServerMsg, { t: 'screen' }>;
+      expect(s.lines.length).toBeGreaterThan(1000);
+      expect(s.lines.length).toBeLessThan(5000);
+      expect(s).toEqual({ t: 'screen', pane: '%0', seq: 7, lines: lines.slice(-s.lines.length), history: true });
+      await c.sync();
+      expect(c.ws.readyState).toBe(WebSocket.OPEN);
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  });
 });
 
 describe('sessions on the socket (SECURITY-REVIEW F6, PROTOCOL.md P3)', () => {
@@ -515,5 +740,19 @@ describe('sessions on the socket (SECURITY-REVIEW F6, PROTOCOL.md P3)', () => {
     } finally {
       Date.now = realNow;
     }
+  });
+
+  it('a refused upgrade does not renew the session; an accepted one does (SECURITY-REVIEW F21)', async () => {
+    await srv.close();
+    let t = Date.now();
+    await startServer({}, { auth: createAuth({ token: TOKEN, now: () => t, sessionIdleMs: 10 * 60_000 }) });
+    const other = auth.cookie(false).split(';')[0]!;
+    const origin = `http://127.0.0.1:${port}`;
+    t += 6 * 60_000;
+    expect(await upgradeStatus({ cookie, origin: 'https://evil.example' })).toBe(403);
+    expect(await upgradeStatus({ cookie: other, origin })).toBe('open');
+    t += 5 * 60_000; // 11 minutes since sign-in, 5 since the accepted upgrade
+    expect(await upgradeStatus({ cookie, origin })).toBe(401);
+    expect(await upgradeStatus({ cookie: other, origin })).toBe('open');
   });
 });

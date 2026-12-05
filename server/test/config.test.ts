@@ -1,10 +1,12 @@
 import {
-  chmodSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync,
+  chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { configDir, loadOrCreateSecret, removeRuntimeInfo, rotateSecret, writeRuntimeInfo } from '../src/config';
+import {
+  configDir, configDirPath, loadOrCreateSecret, removeRuntimeInfo, rotateSecret, writeRuntimeInfo,
+} from '../src/config';
 
 // SECURITY-REVIEW F13: secrets and runtime.json must never sit, even briefly, in a file with a looser mode.
 describe('config files', () => {
@@ -23,6 +25,13 @@ describe('config files', () => {
     if (saved === undefined) delete process.env.CLAUDETROL_CONFIG_DIR;
     else process.env.CLAUDETROL_CONFIG_DIR = saved;
     rmSync(root, { recursive: true, force: true });
+  });
+
+  it('configDirPath names the dir without creating it; configDir creates it 0700 (F21)', () => {
+    expect(configDirPath()).toBe(dir);
+    expect(existsSync(dir)).toBe(false);
+    expect(configDir()).toBe(dir);
+    expect(statSync(dir).mode & 0o777).toBe(0o700);
   });
 
   it('creates a missing secret with mode 0600 in a 0700 dir, and reads it back', () => {

@@ -8,6 +8,24 @@ export function stripAnsi(s: string): string {
   return s.indexOf('\x1b') === -1 ? s : s.replace(ANSI_RE, '');
 }
 
+// OSC 8 hyperlink open/close (BEL or ST terminated, or cut off like ANSI_RE allows). ansi_up turns
+// http(s) links into live <a>s whose text needn't match the URL, and drops other schemes together
+// with their text (`ls --hyperlink`'s file:// names, or text hidden on purpose). Stripping the
+// wrappers first renders every link as its plain text (SECURITY-REVIEW F15). renderAnsiLines also
+// empties ansi_up's URL allowlist, so no <a> comes out whatever gets past this.
+const OSC8_RE = /\x1b\]8;[^\x07\x1b]*(?:\x07|\x1b\\)?/g;
+/** Removing a wrapper can join the text around it into a new one, so nesting takes a pass per level. */
+const OSC8_PASSES = 3;
+/** An OSC introducer with every ESC before it: removing those can't form a new one. */
+const OSC_INTRO_RE = /\x1b+\]/g;
+
+export function stripHyperlinks(s: string): string {
+  if (!s.includes('\x1b]8')) return s;
+  for (let i = 0; i < OSC8_PASSES && s.includes('\x1b]8;'); i++) s = s.replace(OSC8_RE, '');
+  // Deeper nesting, or a split introducer (`\x1b\x1b]8]8;…`): keep the text, drop the introducers.
+  return s.includes('\x1b]8') ? s.replace(OSC_INTRO_RE, ']') : s;
+}
+
 // Horizontal rule glyphs: solid/heavy/double lines, half lines, and the dashed/dotted family
 // Claude Code uses in diff and plan dialogs.
 const RULE_CHARS = /^[─━═╌╍┄┅┈┉╴╶╸╺]+$/;
@@ -82,11 +100,14 @@ export function renderAnsiLines(lines: readonly string[]): RenderedLine[] {
   const au = new AnsiUp();
   au.use_classes = true; // 16-color palette as classes so the theme can tune them for dark bg
   au.escape_html = true;
+  // No scheme is allowed, so ansi_up never emits an <a>: a link it still finds is dropped (F15). No
+  // prototype either: ansi_up looks schemes up by key, and `constructor:` would pass a plain {}.
+  au.url_allowlist = Object.create(null) as Record<string, never>;
   au.ansi_to_html('\x1b[0m');
   const out: RenderedLine[] = new Array(lines.length);
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    const html = au.ansi_to_html(line);
+    const html = au.ansi_to_html(stripHyperlinks(line));
     const plain = stripAnsi(line);
     const rule = ruleStyle(plain);
     if (rule) out[i] = { kind: 'rule', html: '', ...ruleColorOf(html), ...(rule === 'dashed' ? { dashed: true } : {}) };

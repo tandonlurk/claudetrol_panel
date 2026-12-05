@@ -1,9 +1,8 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { TouchEvent as ReactTouchEvent } from 'react';
 import { MAX_HISTORY_LINES, type PaneId } from '@claudetrol/shared';
-import type { PaneHistory } from '../contracts';
 import { commands, useHistory, useScreen } from '../data';
-import { trimHistoryOverlap } from '../lib/panes';
+import { hasMoreHistory, nextHistoryLines, trimHistoryOverlap } from '../lib/panes';
 import { TerminalView } from './TerminalView';
 import { followTouch } from './touch';
 import './PaneTerminal.css';
@@ -12,7 +11,6 @@ import './PaneTerminal.css';
 const PIN_SLACK = 24;
 /** Drag distance at scrollTop 0 that asks for history. */
 const PULL_THRESHOLD = 64;
-const FIRST_HISTORY_LINES = 2000;
 
 // History lines trimmed against the live screen as it was when the history arrived. Cached per
 // history array so 5 Hz live updates never re-trim (or re-render) thousands of history rows.
@@ -27,11 +25,6 @@ function trimmedHistory(history: readonly string[], live: readonly string[], row
 }
 
 type PullState = 'idle' | 'pulling' | 'armed';
-
-/** The last answer filled the request, so a bigger one may find more scrollback. */
-function hasMoreHistory(h: PaneHistory): boolean {
-  return h.requestedLines < MAX_HISTORY_LINES && h.lines.length >= h.requestedLines;
-}
 
 interface PaneTerminalProps {
   paneId: PaneId;
@@ -137,11 +130,7 @@ export const PaneTerminal = memo(function PaneTerminal({ paneId, rows }: PaneTer
 
   const loadHistory = useCallback(() => {
     if (history?.status === 'loading') return;
-    // First pull: 2000 lines; any later pull: 5000. A failed request is retried as it was.
-    let n = FIRST_HISTORY_LINES;
-    if (history?.status === 'failed') n = history.requestedLines || FIRST_HISTORY_LINES;
-    else if (history && history.lines.length > 0) n = MAX_HISTORY_LINES;
-    commands.requestHistory(paneId, n);
+    commands.requestHistory(paneId, nextHistoryLines(history));
   }, [history, paneId]);
 
   const hideHistory = useCallback(() => commands.clearHistory(paneId), [paneId]);

@@ -17,7 +17,7 @@
     "build": "npm run build -w web",
     "start": "tsx server/src/index.ts",
     "tunnel": "tsx server/src/index.ts --tunnel",
-    "test": "npm test -w server",
+    "test": "npm test -w server && npm test -w web",
     "typecheck": "npm run typecheck -w server && npm run typecheck -w web",
     "hooks:install": "tsx scripts/install-hooks.ts"
   }

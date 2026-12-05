@@ -1,6 +1,7 @@
 /**
- * In-browser mock of the Claudetrol server, enabled with `?mock=1` (main.tsx loads this chunk only
- * then). It implements docs/PROTOCOL.md end to end: session check, hello, subscribe/live/preview
+ * In-browser mock of the Claudetrol server, enabled with `?mock=1` on the Vite dev server (main.tsx
+ * loads this chunk only then; production builds don't contain it, F14). It implements
+ * docs/PROTOCOL.md end to end: session check, hello, subscribe/live/preview
  * screens, panes, events, acks, setMode cycling, history, ping/pong and error handling. Four panes
  * (%0 Claude asking for permission, %2 dev-server log, %1 Claude in auto mode, %3 idle zsh) run a
  * scenario on their own.

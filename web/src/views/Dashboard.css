@@ -118,8 +118,9 @@
   cursor: pointer;
   touch-action: manipulation;
 }
-.dash-foot-btn:active:not(:disabled) { background: var(--bg-elev-2, #202328); }
-.dash-foot-btn:disabled { cursor: default; opacity: 0.55; }
+.dash-foot-btn:active:not(:disabled):not([aria-disabled='true']) { background: var(--bg-elev-2, #202328); }
+.dash-foot-btn:disabled,
+.dash-foot-btn[aria-disabled='true'] { cursor: default; opacity: 0.55; }
 .dash-foot-btn--danger {
   border-color: color-mix(in srgb, var(--err, #ef5f5f) 55%, transparent);
   color: var(--err, #ef5f5f);

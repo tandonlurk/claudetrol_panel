@@ -1,11 +1,12 @@
 // Runs against an ISOLATED tmux server (-L ct-a1). Never point these tests at the default server:
 // one of its panes is a live Claude session and sending keys to it would corrupt it.
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { createTmuxClient } from '../src/tmux.js';
+import { detectKind } from '../src/status.js';
+import { capTitle, createTmuxClient, parsePaneList } from '../src/tmux.js';
 import type { RawPane } from '../src/types.js';
 
 const SOCKET = `ct-a1-${process.pid}`; // unique per run so parallel `npm test`s don't kill each other's server
@@ -164,7 +165,9 @@ describe.skipIf(!hasTmux())('tmux client (isolated server)', () => {
     const dir = mkdtempSync(join(tmpdir(), 'ct-h8-'));
     const out = join(dir, 'out');
     const cmd = `${raw ? 'stty raw -echo; ' : ''}exec cat > '${out}'`;
-    const pane = tmuxIso('new-window', '-d', '-P', '-F', '#{pane_id}', '-t', 't', cmd).trim();
+    // `t:` is the session. A bare `t` first matches any window whose name starts with t, and a window is
+    // briefly named `tmux` while its command starts, so it could fail with "index 0 in use".
+    const pane = tmuxIso('new-window', '-d', '-P', '-F', '#{pane_id}', '-t', 't:', cmd).trim();
     try {
       const ready = Date.now() + 5000;
       while (tmuxIso('display-message', '-p', '-t', pane, '#{pane_current_command}').trim() !== 'cat') {
@@ -218,5 +221,161 @@ describe.skipIf(!hasTmux())('tmux client (isolated server)', () => {
     }
     await sleep(200);
     expect((await tmux.capture(first, { ansi: false })).lines.join('\n')).not.toContain('guard-leak');
+  });
+
+  it('caps pane titles at 256 code points', async () => {
+    const titleOf = async () => (await tmux.listPanes()).find((p) => p.id === first)?.title;
+    tmuxIso('select-pane', '-t', first, '-T', 'a'.repeat(256));
+    expect(await titleOf()).toBe('a'.repeat(256));
+    tmuxIso('select-pane', '-t', first, '-T', `a${'😀'.repeat(300)}`); // tmux refuses a command over ~16 KB
+    expect(await titleOf()).toBe(`a${'😀'.repeat(255)}`);
+  });
+
+  /** A detached window running argv `cmd` (tmux execs it directly, no shell). Returns its pane id. */
+  function openWindow(cmd: string[], cwd?: string): string {
+    return tmuxIso('new-window', '-d', '-P', '-F', '#{pane_id}', '-t', 't:', ...(cwd ? ['-c', cwd] : []), ...cmd).trim();
+  }
+
+  async function listUntil(ok: (listed: RawPane[]) => boolean): Promise<RawPane[]> {
+    const end = Date.now() + 5000;
+    for (;;) {
+      const listed = await tmux.listPanes();
+      if (ok(listed) || Date.now() > end) return listed;
+      await sleep(50);
+    }
+  }
+
+  /** Every pane listed exactly once: the two from beforeAll plus `opened`. Then each opened one checked by `check`. */
+  function expectListed(listed: RawPane[], opened: string[], check: (p: RawPane, i: number) => void): void {
+    const ids = listed.map((p) => p.id);
+    expect(ids).toHaveLength(new Set(ids).size);
+    expect([...ids].sort()).toEqual([...panes.map((p) => p.id), ...opened].sort());
+    for (const [i, id] of opened.entries()) {
+      const p = listed.find((r) => r.id === id)!;
+      const [pid, cols, rows] = tmuxIso('display-message', '-p', '-t', id, '#{pane_pid} #{pane_width} #{pane_height}')
+        .trim().split(' ').map(Number);
+      expect({ pid: p.pid, cols: p.cols, rows: p.rows }).toEqual({ pid, cols, rows });
+      check(p, i);
+    }
+    expect(listed.find((p) => p.id === first)).toMatchObject({ pid: panes[0].pid, command: 'bash' });
+  }
+
+  // A directory name can hold any byte but NUL. Uncleaned, a `\n` in a cwd ended the pane's record and the rest
+  // read as another pane, and a SEP shifted every field after it.
+  it('a cwd with control characters can neither shift fields nor forge a pane', async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'ct-2c-')));
+    // In the pre-2c format (id, session, window, index, title, cwd, command, pid, width, height, active), these
+    // read as a pane %99 that runs claude, and as a second record for `first`.
+    const forge = (id: string) => [id, 't', '0', '0', 'forged', 'fake', 'claude', '1', '80', '24', '1'].join('\x1f');
+    const names = ['x\x1fy', `x\n${forge('%99')}`, `x\n${forge(first)}`, 'x\ry\x01\x7f'];
+    const opened: string[] = [];
+    try {
+      for (const n of names) {
+        mkdirSync(join(dir, n));
+        opened.push(openWindow(['bash', '--norc', '--noprofile'], join(dir, n)));
+      }
+      const listed = await listUntil((l) => opened.every((id) => l.find((p) => p.id === id)?.command === 'bash'));
+      expectListed(listed, opened, (p, i) => {
+        expect(p).toMatchObject({ session: 't', command: 'bash', cwd: join(dir, names[i].replace(/[\x01-\x1f\x7f]/g, '_')) });
+        expect(p.title).not.toBe('forged');
+        expect(detectKind(p)).toBe('shell');
+      });
+    } finally {
+      for (const id of opened) try { tmuxIso('kill-pane', '-t', id); } catch { /* already gone */ }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('a command name with control characters can neither shift fields nor split the record', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ct-2c-'));
+    const opened: string[] = [];
+    try {
+      for (const name of ['c\x1fclaude', 'c\nclaude']) {
+        // macOS names a process after its executable's file name (Linux after argv[0]), so run node as `name`.
+        const bin = join(dir, name);
+        try { linkSync(process.execPath, bin); } catch { copyFileSync(process.execPath, bin); }
+        opened.push(openWindow([bin, '-e', 'console.log("ready"); setInterval(() => {}, 1e9)']));
+      }
+      for (const id of opened) await waitForScreen(id, /^ready$/m);
+      expectListed(await tmux.listPanes(), opened, (p) => {
+        expect(['', 'c_claude']).toContain(p.command); // tmux 3.7 blanks such a name; older ones pass it on
+        expect(p.cwd).toMatch(/^\//);
+        expect(detectKind(p)).not.toBe('claude');
+      });
+    } finally {
+      for (const id of opened) try { tmuxIso('kill-pane', '-t', id); } catch { /* already gone */ }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('lists a pane once when it is in several sessions', async () => {
+    tmuxIso('new-session', '-d', '-t', 't', '-s', 'g'); // grouped with t: the same windows
+    try {
+      const raw = tmuxIso('list-panes', '-a', '-F', '#{pane_id}').trim().split('\n');
+      expect(raw).toHaveLength(2 * panes.length); // tmux lists each pane once per session
+      expect((await tmux.listPanes()).map((p) => p.id)).toEqual([...new Set(raw)]);
+    } finally {
+      tmuxIso('kill-session', '-t', 'g');
+    }
+  });
+});
+
+describe('capTitle', () => {
+  it('keeps the first `max` code points and never splits a surrogate pair', () => {
+    expect(capTitle('')).toBe('');
+    expect(capTitle('short')).toBe('short');
+    expect(capTitle('x'.repeat(300))).toBe('x'.repeat(256));
+    expect(capTitle(`a${'😀'.repeat(300)}`)).toBe(`a${'😀'.repeat(255)}`); // a UTF-16 cut would keep 127
+    expect(capTitle('😀é😀', 2)).toBe('😀é');
+    expect(capTitle('ab', 0)).toBe('');
+  });
+});
+
+describe('parsePaneList', () => {
+  const N = '0123456789abcdef';
+  const NUMS = ['0', '1', '123', '80', '24', '1']; // window, index, pid, width, height, active
+  const TEXT = ['t', 'host', 'bash', '/home/x']; // session, title, command, cwd
+  const rec = (id: string, text = TEXT, nums = NUMS, nonce = N) => `${[nonce, id, ...nums, ...text, nonce].join('\x1f')}\n`;
+  const pane = (id: string, o: Partial<RawPane> = {}): RawPane => ({
+    id, session: 't', window: 0, index: 1, title: 'host', cwd: '/home/x', command: 'bash', pid: 123, cols: 80, rows: 24,
+    active: true, ...o,
+  });
+
+  it('reads each record, numbers as numbers', () => {
+    const out = rec('%1') + rec('%2', ['s', '', 'claude', '/'], ['3', '0', '9', '100', '30', '0']);
+    expect(parsePaneList(out, N)).toEqual([
+      pane('%1'),
+      pane('%2', { session: 's', window: 3, index: 0, title: '', cwd: '/', command: 'claude', pid: 9, cols: 100, rows: 30, active: false }),
+    ]);
+    expect(parsePaneList('', N)).toEqual([]);
+  });
+
+  // As before tmux 3.0, which can't clean the text fields: only `SEP nonce \n` ends a record.
+  it('a `\n` in uncleaned text neither ends the record nor starts a forged one', () => {
+    const forged = rec('%99', ['t', 'forged', 'claude', 'fake'], NUMS, 'guessed-nonce').slice(0, -1);
+    expect(parsePaneList(rec('%1', ['t', 'host', 'bash', '/a\nb']) + rec('%2', ['t', 'host', 'bash', `/x\n${forged}`]), N))
+      .toEqual([pane('%1', { cwd: '/a\nb' }), pane('%2', { session: '', title: '', command: '', cwd: '' })]);
+  });
+
+  it('blanks all text, but keeps the pane, when a SEP in it shifts the fields', () => {
+    for (const text of [['t', 'host', 'c\x1fclaude', '/x'], ['t', 'host', 'bash', '/x\x1fclaude']]) {
+      expect(parsePaneList(rec('%1', text), N)).toEqual([pane('%1', { session: '', title: '', command: '', cwd: '' })]);
+    }
+  });
+
+  it('skips a record with a bad id or number, and anything that is not a whole record', () => {
+    const bad = [
+      rec('%x'), rec('1'), rec(''), rec('%1', TEXT, ['0', '1', '12a', '80', '24', '1']),
+      rec('%1', TEXT, ['0', '1', '', '80', '24', '1']), rec('%1', TEXT, ['0', '1', '1', '80', '24', '2']), rec('%1', TEXT.slice(1)),
+    ];
+    for (const b of bad) expect(parsePaneList(b + rec('%1'), N)).toEqual([pane('%1')]);
+    // Another nonce, and the pre-2c format.
+    expect(parsePaneList(rec('%1', TEXT, NUMS, 'other'), N)).toEqual([]);
+    expect(parsePaneList(`${['%1', 't', '0', '1', 'host', '/x', 'bash', '123', '80', '24', '1'].join('\x1f')}\n`, N)).toEqual([]);
+  });
+
+  it('lists an id once, as its first record', () => {
+    expect(parsePaneList(rec('%1', ['g', 'host', 'bash', '/home/x']) + rec('%1') + rec('%2'), N))
+      .toEqual([pane('%1', { session: 'g' }), pane('%2')]);
   });
 });
