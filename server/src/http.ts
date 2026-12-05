@@ -1,0 +1,449 @@
+// HTTP server (A2): auth endpoints, static web app and the /ws upgrade (ws.ts) on TCP; Claude hook
+// ingest on a separate Unix socket (listenHook).
+import { createReadStream } from 'node:fs';
+import { chmod, realpath, rm, stat } from 'node:fs/promises';
+import http, { type IncomingMessage, type ServerResponse } from 'node:http';
+import net, { type AddressInfo } from 'node:net';
+import path from 'node:path';
+import { PROTOCOL_VERSION, WS_PATH, type SessionInfo } from '@claudetrol/shared';
+import { safeEqual } from './auth';
+import { createHostPolicy } from './hosts';
+import type { ServerDeps } from './types';
+import { attachWebSocket, originAllowed, type WebSocketOptions } from './ws';
+
+export { isLoopbackAddress } from './auth';
+
+export type ServerOptions = WebSocketOptions;
+
+export interface ClaudetrolServer {
+  /** The underlying node:http server. */
+  server: http.Server;
+  /** Resolves with the bound port (pass 0 for an ephemeral one). */
+  listen(port: number, host: string): Promise<number>;
+  /**
+   * Serve `POST /api/hook` on a Unix socket (mode 0600, meant for the 0700 config dir). Hooks never go over
+   * TCP, so they can't reach the port cloudflared forwards, and when Claudetrol isn't running they go
+   * nowhere (SECURITY-REVIEW F3). Replaces a stale socket file; rejects if another live server owns it.
+   */
+  listenHook(socketPath: string): Promise<void>;
+  close(): Promise<void>;
+}
+
+/** Longest Unix socket path (sun_path is 104 bytes on macOS, 108 on Linux, including the NUL). */
+export const MAX_SOCKET_PATH = 103;
+
+/** true when something is accepting connections on the Unix socket at `p`. */
+function socketIsLive(p: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const s = net.connect(p);
+    s.once('connect', () => { s.destroy(); resolve(true); });
+    s.once('error', () => resolve(false));
+  });
+}
+
+const HOOK_BODY_LIMIT = 2 * 1024 * 1024; // UserPromptSubmit bodies include the whole prompt
+
+const CONTENT_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.map': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.avif': 'image/avif',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+  '.otf': 'font/otf',
+  '.wasm': 'application/wasm',
+};
+
+export function contentType(file: string): string {
+  return CONTENT_TYPES[path.extname(file).toLowerCase()] ?? 'application/octet-stream';
+}
+
+function firstHeader(v: string | string[] | undefined): string | undefined {
+  return Array.isArray(v) ? v[0] : v;
+}
+
+/** True when the original request was https (cloudflared sets x-forwarded-proto and cf-visitor). */
+export function requestIsSecure(req: IncomingMessage): boolean {
+  const proto = firstHeader(req.headers['x-forwarded-proto'])?.split(',')[0]?.trim().toLowerCase();
+  if (proto === 'https') return true;
+  return (firstHeader(req.headers['cf-visitor']) ?? '').toLowerCase().includes('https');
+}
+
+/**
+ * CSP for every response (F12). Terminal output is rendered as HTML in the app, so an XSS there would
+ * drive the WebSocket; this keeps script to our own files. 'unsafe-inline' styles are needed for the
+ * inline <style> blocks and ansi_up's style attributes. The socket's own host is listed explicitly in
+ * connect-src because older Safari doesn't treat ws:/wss: as 'self'. `host` must already be allowed.
+ */
+export function contentSecurityPolicy(host: string | undefined): string {
+  let wsSources = '';
+  if (host) {
+    try {
+      const h = new URL(`http://${host}`).host;
+      wsSources = ` ws://${h} wss://${h}`;
+    } catch { /* no explicit ws source */ }
+  }
+  return [
+    "default-src 'self'",
+    "script-src 'self'",
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data:",
+    `connect-src 'self'${wsSources}`,
+    "object-src 'none'",
+    "base-uri 'none'",
+    "form-action 'none'",
+    "frame-ancestors 'none'",
+  ].join('; ');
+}
+
+function escapeHtml(s: string): string {
+  return s.replace(/[&<>"']/g, (ch) => `&#${ch.charCodeAt(0)};`);
+}
+
+function htmlPage(title: string, body: string): string {
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8">`
+    + `<meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(title)}</title>`
+    + `<style>body{font:16px/1.5 system-ui,sans-serif;margin:2rem auto;max-width:32rem;padding:0 1rem;`
+    + `color:#ddd;background:#111}code{background:#222;padding:.1em .3em;border-radius:4px}</style></head>`
+    + `<body><h1>${escapeHtml(title)}</h1>${body}</body></html>\n`;
+}
+
+function send(res: ServerResponse, status: number, body: string, type: string, headers: Record<string, string> = {}): void {
+  res.writeHead(status, { 'Content-Type': type, 'Content-Length': Buffer.byteLength(body), ...headers });
+  res.end(body);
+}
+const sendText = (res: ServerResponse, status: number, body: string, headers?: Record<string, string>): void =>
+  send(res, status, body.endsWith('\n') ? body : `${body}\n`, 'text/plain; charset=utf-8', headers);
+const sendJson = (res: ServerResponse, status: number, value: unknown): void =>
+  send(res, status, JSON.stringify(value), 'application/json; charset=utf-8');
+const sendHtml = (res: ServerResponse, status: number, html: string): void =>
+  send(res, status, html, 'text/html; charset=utf-8');
+
+function methodNotAllowed(res: ServerResponse, allow: string): void {
+  sendText(res, 405, 'Method Not Allowed', { Allow: allow });
+}
+
+type BodyResult = { ok: true; body: string } | { ok: false; tooLarge: true } | { ok: false; tooLarge: false };
+
+function readBody(req: IncomingMessage, limit: number): Promise<BodyResult> {
+  return new Promise((resolve) => {
+    const declared = Number(req.headers['content-length']);
+    if (Number.isFinite(declared) && declared > limit) {
+      resolve({ ok: false, tooLarge: true });
+      return;
+    }
+    const chunks: Buffer[] = [];
+    let size = 0;
+    let done = false;
+    req.on('data', (chunk: Buffer) => {
+      if (done) return;
+      size += chunk.length;
+      if (size > limit) {
+        done = true;
+        chunks.length = 0;
+        resolve({ ok: false, tooLarge: true });
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (done) return;
+      done = true;
+      resolve({ ok: true, body: Buffer.concat(chunks).toString('utf8') });
+    });
+    req.on('error', () => {
+      if (done) return;
+      done = true;
+      resolve({ ok: false, tooLarge: false });
+    });
+  });
+}
+
+async function fileStat(file: string): Promise<import('node:fs').Stats | undefined> {
+  try {
+    const s = await stat(file);
+    return s.isFile() ? s : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function createServer(deps: ServerDeps, opts: ServerOptions = {}): ClaudetrolServer {
+  const { store, auth, hookSecret, parseHookRequest, serverVersion } = deps;
+  const hosts = deps.hosts ?? createHostPolicy({ bindHost: '127.0.0.1' });
+  const staticRoot = path.resolve(deps.staticDir);
+  let realRoot: string | undefined;
+
+  const server = http.createServer((req, res) => {
+    handle(req, res).catch((err: unknown) => {
+      console.error('[claudetrol] request failed:', err);
+      if (!res.headersSent) sendText(res, 500, 'Internal Server Error');
+      else res.destroy();
+    });
+  });
+  const wsHandle = attachWebSocket(server, { ...deps, hosts }, opts);
+
+  // Hook ingest lives on its own server so it can listen on a Unix socket only.
+  const hookServer = http.createServer((req, res) => {
+    handleHookSocket(req, res).catch((err: unknown) => {
+      console.error('[claudetrol] hook request failed:', err);
+      if (!res.headersSent) sendText(res, 500, 'Internal Server Error');
+      else res.destroy();
+    });
+  });
+  let hookSocketPath: string | undefined;
+
+  async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('X-Frame-Options', 'DENY');
+
+    // DNS rebinding (F10): a page on someone else's domain that resolves to us still sends its own Host.
+    if (!hosts.allows(req.headers.host)) {
+      req.resume();
+      return sendText(res, 421, 'Misdirected Request', { 'Cache-Control': 'no-store' });
+    }
+    res.setHeader('Content-Security-Policy', contentSecurityPolicy(req.headers.host));
+
+    let url: URL;
+    try {
+      url = new URL(req.url ?? '/', 'http://localhost');
+    } catch {
+      return sendText(res, 400, 'Bad Request');
+    }
+    const p = url.pathname;
+    const method = req.method ?? 'GET';
+
+    if (p === '/auth' || p.startsWith('/auth/') || p === '/api' || p.startsWith('/api/')) {
+      res.setHeader('Cache-Control', 'no-store');
+    }
+
+    if (p === '/healthz') {
+      if (method !== 'GET' && method !== 'HEAD') return methodNotAllowed(res, 'GET, HEAD');
+      return sendText(res, 200, 'ok', { 'Cache-Control': 'no-store' });
+    }
+    if (p === '/auth') {
+      if (method !== 'GET') return methodNotAllowed(res, 'GET');
+      return handleAuth(req, res, url);
+    }
+    if (p === '/api/session') {
+      if (method !== 'GET') return methodNotAllowed(res, 'GET');
+      if (!auth.isAuthed(req.headers.cookie, req.headers.host)) {
+        // A wrong cookie is a failed attempt; no cookie at all is just "not signed in" (F5).
+        if (auth.hasCookie(req.headers.cookie)) {
+          const ip = auth.clientIp(req.headers, req.socket.remoteAddress);
+          if (auth.isRateLimited(ip)) return tooManyAttempts(res);
+          auth.recordFailure(ip);
+        }
+        return sendJson(res, 401, { ok: false, error: 'unauthorized' });
+      }
+      const info: SessionInfo = { ok: true, serverVersion, protocol: PROTOCOL_VERSION };
+      return sendJson(res, 200, info);
+    }
+    if (p === '/api/logout') {
+      if (method !== 'POST') return methodNotAllowed(res, 'POST');
+      return handleLogout(req, res);
+    }
+    if (p === '/api' || p.startsWith('/api/') || p.startsWith('/auth/')) {
+      return sendJson(res, 404, { ok: false, error: 'not found' });
+    }
+    if (p === WS_PATH) {
+      return sendText(res, 426, 'Upgrade Required', { Upgrade: 'websocket', Connection: 'Upgrade' });
+    }
+    if (method !== 'GET' && method !== 'HEAD') return methodNotAllowed(res, 'GET, HEAD');
+    return serveStatic(req, res, p);
+  }
+
+  function tooManyAttempts(res: ServerResponse): void {
+    sendText(res, 429, 'Too many attempts. Try again in a minute.', { 'Retry-After': '60' });
+  }
+
+  function handleAuth(req: IncomingMessage, res: ServerResponse, url: URL): void {
+    // A valid code or token always wins, even from a rate-limited IP; only failures are limited (F5). That
+    // is safe because both are 128 bits or more: if either ever becomes a short typed code, limit /auth
+    // before checking it. Each login gets its own session, bound to the Host it came in on (F6).
+    const code = url.searchParams.get('code');
+    const token = url.searchParams.get('token');
+    const valid = (code !== null && auth.redeemCode(code)) || (token !== null && auth.checkToken(token));
+    if (valid) {
+      const cookie = auth.cookie(requestIsSecure(req), req.headers.host);
+      res.writeHead(303, { Location: '/', 'Set-Cookie': cookie, 'Content-Length': 0 });
+      res.end();
+      return;
+    }
+    const ip = auth.clientIp(req.headers, req.socket.remoteAddress);
+    if (auth.isRateLimited(ip)) return tooManyAttempts(res);
+    auth.recordFailure(ip);
+    sendHtml(res, 401, htmlPage('Not signed in',
+      '<p>This sign-in link is invalid, already used, or expired. Each link works once, for 10 minutes.</p>'
+      + '<p>On your Mac, press <code>Enter</code> in the Claudetrol terminal for a fresh link and QR code, '
+      + 'then scan it again.</p>'));
+  }
+
+  /**
+   * POST /api/logout (P3): same-origin only, ends the caller's session, clears the cookie, and the socket
+   * layer closes that session's sockets with 4401. Always 204 for a same-origin call, signed in or not.
+   */
+  function handleLogout(req: IncomingMessage, res: ServerResponse): void {
+    req.resume();
+    if (!originAllowed(req.headers.origin, req.headers.host)) {
+      return sendJson(res, 403, { ok: false, error: 'cross-origin logout refused' });
+    }
+    auth.logout(req.headers.cookie, req.headers.host);
+    res.writeHead(204, { 'Set-Cookie': auth.clearCookie(requestIsSecure(req)) });
+    res.end();
+  }
+
+  async function handleHookSocket(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'no-store');
+    let p: string;
+    try {
+      p = new URL(req.url ?? '/', 'http://localhost').pathname;
+    } catch {
+      req.resume();
+      return sendText(res, 400, 'Bad Request');
+    }
+    if (p !== '/api/hook') {
+      req.resume();
+      return sendJson(res, 404, { ok: false, error: 'not found' });
+    }
+    if (req.method !== 'POST') {
+      req.resume();
+      return methodNotAllowed(res, 'POST');
+    }
+    // Only this user can reach the socket (0600 in a 0700 dir); the secret and parseHookRequest's
+    // proxy-header check stay as defense in depth. Check the secret before reading up to 2 MiB of body (F13).
+    const given = firstHeader(req.headers['x-claudetrol-secret']);
+    if (!hookSecret || given === undefined || !safeEqual(given, hookSecret)) {
+      req.resume();
+      return sendJson(res, 403, { ok: false, error: 'bad hook secret' });
+    }
+    const body = await readBody(req, HOOK_BODY_LIMIT);
+    if (!body.ok) {
+      if (body.tooLarge) return sendJson(res, 413, { ok: false, error: 'payload too large' });
+      return sendJson(res, 400, { ok: false, error: 'bad request body' });
+    }
+    const result = parseHookRequest({ headers: req.headers, body: body.body }, hookSecret);
+    if (!result.ok) return sendJson(res, result.status, { ok: false, error: result.error });
+    store.applyHook(result.event);
+    res.writeHead(204);
+    res.end();
+  }
+
+  async function serveStatic(req: IncomingMessage, res: ServerResponse, pathname: string): Promise<void> {
+    let rel: string;
+    try {
+      rel = decodeURIComponent(pathname);
+    } catch {
+      return sendText(res, 400, 'Bad Request');
+    }
+    if (rel.includes('\0')) return sendText(res, 400, 'Bad Request');
+    const file = path.resolve(staticRoot, `.${path.sep}${rel}`);
+    if (file !== staticRoot && !file.startsWith(staticRoot + path.sep)) return sendText(res, 404, 'Not Found');
+
+    // Hidden files (dotfiles) are never served.
+    const hidden = rel.split('/').some((seg) => seg.startsWith('.'));
+    const st = hidden ? undefined : await fileStat(file);
+    if (st && (await insideRoot(file))) {
+      const immutable = rel.startsWith('/assets/');
+      return sendFile(req, res, file, st, immutable ? 'public, max-age=31536000, immutable' : 'no-cache');
+    }
+
+    // SPA fallback.
+    const index = path.join(staticRoot, 'index.html');
+    const ist = await fileStat(index);
+    if (!ist) {
+      res.setHeader('Cache-Control', 'no-store');
+      return sendHtml(res, 200, htmlPage('Claudetrol: web app not built',
+        '<p>The server is running, but the web app hasn\'t been built yet.</p>'
+        + '<p>Run <code>npm run build</code> and reload, or use <code>npm run dev:web</code> '
+        + 'and open the Vite dev server on port 5173.</p>'));
+    }
+    return sendFile(req, res, index, ist, 'no-cache');
+  }
+
+  /** Resolve symlinks so a link inside web/dist can't point outside it. */
+  async function insideRoot(file: string): Promise<boolean> {
+    try {
+      realRoot ??= await realpath(staticRoot);
+      const real = await realpath(file);
+      return real === realRoot || real.startsWith(realRoot + path.sep);
+    } catch {
+      return false;
+    }
+  }
+
+  function sendFile(req: IncomingMessage, res: ServerResponse, file: string, st: import('node:fs').Stats, cache: string): void {
+    res.writeHead(200, {
+      'Content-Type': contentType(file),
+      'Content-Length': st.size,
+      'Cache-Control': cache,
+      'Last-Modified': st.mtime.toUTCString(),
+    });
+    if (req.method === 'HEAD') {
+      res.end();
+      return;
+    }
+    const stream = createReadStream(file);
+    stream.on('error', () => res.destroy());
+    stream.pipe(res);
+  }
+
+  return {
+    server,
+    async listenHook(socketPath) {
+      if (Buffer.byteLength(socketPath) > MAX_SOCKET_PATH) throw new Error(`hook socket path is too long: ${socketPath}`);
+      if (await socketIsLive(socketPath)) {
+        throw new Error(`another Claudetrol server is already receiving hooks at ${socketPath}`);
+      }
+      await rm(socketPath, { force: true }); // stale socket from a run that didn't shut down cleanly
+      await new Promise<void>((resolve, reject) => {
+        const onError = (err: Error): void => reject(err);
+        hookServer.once('error', onError);
+        hookServer.listen(socketPath, () => {
+          hookServer.off('error', onError);
+          resolve();
+        });
+      });
+      hookSocketPath = socketPath;
+      await chmod(socketPath, 0o600);
+    },
+    listen(port, host) {
+      return new Promise((resolve, reject) => {
+        const onError = (err: Error): void => reject(err);
+        server.once('error', onError);
+        server.listen(port, host, () => {
+          server.off('error', onError);
+          resolve((server.address() as AddressInfo).port);
+        });
+      });
+    },
+    async close() {
+      wsHandle.close();
+      const closeOne = (srv: http.Server) => new Promise<void>((resolve) => {
+        if (!srv.listening) {
+          resolve();
+          return;
+        }
+        srv.close(() => resolve());
+        srv.closeAllConnections();
+      });
+      await Promise.all([closeOne(server), closeOne(hookServer)]);
+      if (hookSocketPath) await rm(hookSocketPath, { force: true }).catch(() => {});
+    },
+  };
+}

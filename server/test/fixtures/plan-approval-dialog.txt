@@ -1,0 +1,20 @@
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ Ready to code?
+
+ Here is Claude's plan:
+╭────────────────────────────────────────────────────────────╮
+│ Placeholder plan                                           │
+│                                                            │
+│ 1. Placeholder first step                                  │
+│ 2. Placeholder second step                                 │
+│ 3. Placeholder third step                                  │
+╰────────────────────────────────────────────────────────────╯
+
+ Would you like to proceed?
+
+ ❯ 1. Yes, and use auto mode
+   2. Yes, auto-accept edits
+   3. Yes, manually approve edits
+   4. Tell Claude what to change
+
+ ctrl-g to edit in Vim · ~/.claude/plans/placeholder.md

@@ -1,0 +1,28 @@
+/* App frame: connection banner (in flow) above the current view, filling the visual viewport. */
+
+.view-root {
+  height: var(--app-height, 100dvh);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--bg, #0e1013);
+  color: var(--text, #e6e6e6);
+  font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+}
+
+/* Wraps ConnectionBanner: in flow, so a visible banner pushes the view down. */
+.view-banner {
+  flex-shrink: 0;
+}
+
+.view-main {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+/* While the banner shows, it owns the top safe-area inset. */
+.view-root[data-banner] .dash-head { padding-top: 12px; }
+.view-root[data-banner] .focus-top { padding-top: 0; }

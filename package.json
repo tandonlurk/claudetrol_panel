@@ -1,0 +1,24 @@
+{
+  "name": "claudetrol-panel",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "shared",
+    "server",
+    "web"
+  ],
+  "engines": {
+    "node": ">=22.12"
+  },
+  "scripts": {
+    "dev:server": "npm run dev -w server",
+    "dev:web": "npm run dev -w web",
+    "build": "npm run build -w web",
+    "start": "tsx server/src/index.ts",
+    "tunnel": "tsx server/src/index.ts --tunnel",
+    "test": "npm test -w server",
+    "typecheck": "npm run typecheck -w server && npm run typecheck -w web",
+    "hooks:install": "tsx scripts/install-hooks.ts"
+  }
+}

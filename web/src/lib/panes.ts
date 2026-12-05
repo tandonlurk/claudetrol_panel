@@ -1,0 +1,208 @@
+// Pure pane helpers shared by the dashboard and the focus view.
+import type { ClaudeMode, PaneId, PaneInfo } from '@claudetrol/shared';
+import { isBlankLine, isSolidDashRule, stripAnsi } from './ansi';
+
+// Claude sets the title to "✳ <topic>" and animates a spinner glyph in front of it while working.
+const LEADING_GLYPHS = /^[\s⠀-⣿·✢✳✶✻✽️]+/u;
+// The default tmux pane title of a shell is the Mac's hostname, which says nothing about the pane.
+const HOSTNAME_TITLE = /^[A-Za-z0-9][A-Za-z0-9-]*\.local$/;
+
+export function basename(path: string): string {
+  const trimmed = path.replace(/\/+$/, '');
+  if (!trimmed) return path ? '/' : '';
+  return trimmed.slice(trimmed.lastIndexOf('/') + 1);
+}
+
+/** "~/dev/claudetrol_panel" style, keeping at most the last two segments after the home dir. */
+export function shortCwd(cwd: string): string {
+  if (!cwd) return '';
+  const home = /^\/(?:Users|home)\/[^/]+/.exec(cwd);
+  let rest = home ? cwd.slice(home[0].length) : cwd;
+  const prefix = home ? '~' : '';
+  const parts = rest.split('/').filter(Boolean);
+  if (parts.length > 2) rest = '/…/' + parts.slice(-2).join('/');
+  else rest = parts.length ? '/' + parts.join('/') : '';
+  return prefix + rest || '/';
+}
+
+export function displayTitle(pane: Pick<PaneInfo, 'title' | 'cwd' | 'command' | 'kind' | 'target'>): string {
+  const t = pane.title.replace(LEADING_GLYPHS, '').trim();
+  if (t && !(pane.kind !== 'claude' && HOSTNAME_TITLE.test(t))) return t;
+  return basename(pane.cwd) || pane.command || pane.target;
+}
+
+export type StatusTone = 'working' | 'needs' | 'idle' | 'unknown' | 'command';
+
+export interface PaneStatus {
+  tone: StatusTone;
+  label: string;
+}
+
+/** Claude panes: their state. Shells and others: the running command. */
+export function paneStatus(pane: Pick<PaneInfo, 'kind' | 'command' | 'claude'>): PaneStatus {
+  if (pane.kind === 'claude') {
+    switch (pane.claude?.state) {
+      case 'working': return { tone: 'working', label: 'working' };
+      case 'needs_input': return { tone: 'needs', label: 'needs input' };
+      case 'idle': return { tone: 'idle', label: 'idle' };
+      default: return { tone: 'unknown', label: '—' };
+    }
+  }
+  return { tone: 'command', label: pane.command || pane.kind };
+}
+
+export function needsInput(pane: Pick<PaneInfo, 'claude'>): boolean {
+  return pane.claude?.state === 'needs_input';
+}
+
+const MODE_LABELS: Record<ClaudeMode, string> = {
+  default: 'default',
+  acceptEdits: 'accept edits',
+  plan: 'plan',
+  auto: 'auto',
+  bypassPermissions: 'bypass',
+  unknown: '',
+};
+
+/** Short chip label; '' for unknown. */
+export function modeLabel(mode: ClaudeMode | undefined): string {
+  return mode ? MODE_LABELS[mode] ?? '' : '';
+}
+
+/** needs_input panes first; otherwise server order (stable). */
+export function sortForDashboard<T extends Pick<PaneInfo, 'claude'>>(panes: readonly T[]): T[] {
+  const needs: T[] = [];
+  const rest: T[] = [];
+  for (const p of panes) (needsInput(p) ? needs : rest).push(p);
+  return needs.length ? needs.concat(rest) : rest;
+}
+
+export interface Summary {
+  total: number;
+  needs: number;
+  working: number;
+}
+
+export function summarize(panes: readonly Pick<PaneInfo, 'claude'>[]): Summary {
+  let needs = 0;
+  let working = 0;
+  for (const p of panes) {
+    if (p.claude?.state === 'needs_input') needs++;
+    else if (p.claude?.state === 'working') working++;
+  }
+  return { total: panes.length, needs, working };
+}
+
+/**
+ * Index where Claude Code's bottom chrome starts: the prompt box between the last two `────`
+ * rules, plus the status line(s) under it. Returns lines.length when it isn't recognised.
+ */
+export function chromeStart(lines: readonly string[]): number {
+  const n = lines.length;
+  let last = -1;
+  for (let i = n - 1; i >= Math.max(0, n - 12); i--) {
+    if (isSolidDashRule(lines[i])) { last = i; break; }
+  }
+  if (last < 0) return n;
+  for (let i = last - 1; i >= Math.max(0, last - 40); i--) {
+    if (isSolidDashRule(lines[i])) return i;
+  }
+  return n;
+}
+
+/**
+ * Indices of the lines a dashboard card previews: the last `max` non-blank lines. For a claude
+ * pane not waiting on a dialog, the prompt box and status line are dropped so the preview shows
+ * the conversation; in needs_input the dialog is what matters, so nothing is dropped.
+ */
+export function previewIndices(
+  lines: readonly string[],
+  pane: Pick<PaneInfo, 'kind' | 'claude'>,
+  max = 8,
+): number[] {
+  let end = lines.length;
+  if (pane.kind === 'claude' && !needsInput(pane)) end = chromeStart(lines);
+  const out: number[] = [];
+  for (let i = end - 1; i >= 0 && out.length < max; i--) {
+    if (!isBlankLine(lines[i])) out.push(i);
+  }
+  return out.reverse();
+}
+
+/**
+ * History replies include the visible screen at request time. Cut the history where the live
+ * screen begins: find the live screen's first few non-blank lines near the end of the history;
+ * failing that, drop the last `rows` lines. Trailing blank lines of the result are trimmed.
+ */
+export function trimHistoryOverlap(
+  history: readonly string[],
+  live: readonly string[],
+  rows: number,
+  keyLines = 3,
+): string[] {
+  const norm = (s: string) => stripAnsi(s).trimEnd();
+  const key: string[] = [];
+  for (const l of live) {
+    const t = norm(l);
+    if (t.trim()) {
+      key.push(t);
+      if (key.length === keyLines) break;
+    }
+  }
+  let cut = -1;
+  if (key.length) {
+    const from = Math.max(0, history.length - Math.max(rows, live.length) * 2 - 20);
+    const nb: { i: number; t: string }[] = [];
+    for (let i = from; i < history.length; i++) {
+      const t = norm(history[i]);
+      if (t.trim()) nb.push({ i, t });
+    }
+    // Latest match wins. A match may run off the end of the history (the live screen scrolled
+    // after the request) as long as at least two key lines (or the whole key) line up.
+    const minMatch = Math.min(2, key.length);
+    for (let j = nb.length - minMatch; j >= 0 && cut < 0; j--) {
+      const m = Math.min(key.length, nb.length - j);
+      let ok = true;
+      for (let k = 0; k < m && ok; k++) ok = nb[j + k].t === key[k];
+      if (ok) cut = nb[j].i;
+    }
+  }
+  if (cut < 0) cut = Math.max(0, history.length - Math.max(0, rows));
+  while (cut > 0 && isBlankLine(history[cut - 1])) cut--;
+  return history.slice(0, cut);
+}
+
+/**
+ * Panes shown as live tiles in the focus view: the active pane plus the next ones in server
+ * order, preferring needs_input panes. While the active pane is already one of `prev`, the
+ * previous tiles are kept so tapping a tile doesn't reshuffle the grid. Returned in server order.
+ */
+export function pickTiles(
+  panes: readonly Pick<PaneInfo, 'id' | 'claude'>[],
+  activeId: PaneId | undefined,
+  count: number,
+  prev: readonly PaneId[] = [],
+): PaneId[] {
+  const start = activeId === undefined ? -1 : panes.findIndex((p) => p.id === activeId);
+  if (start < 0 || activeId === undefined) return [];
+  const n = Math.max(1, Math.min(count, panes.length));
+  if (n === 1) return [activeId];
+  const chosen: PaneId[] = [activeId];
+  const has = (id: PaneId) => chosen.includes(id);
+  if (prev.includes(activeId)) {
+    const exists = new Set(panes.map((p) => p.id));
+    for (const id of prev) if (chosen.length < n && exists.has(id) && !has(id)) chosen.push(id);
+  }
+  const ring = panes.slice(start + 1).concat(panes.slice(0, start));
+  for (const p of ring) if (chosen.length < n && needsInput(p) && !has(p.id)) chosen.push(p.id);
+  for (const p of ring) if (chosen.length < n && !has(p.id)) chosen.push(p.id);
+  const order = new Map(panes.map((p, i) => [p.id, i]));
+  return chosen.sort((a, b) => order.get(a)! - order.get(b)!);
+}
+
+export function sameIds(a: readonly PaneId[], b: readonly PaneId[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}

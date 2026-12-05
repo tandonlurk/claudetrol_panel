@@ -1,0 +1,5 @@
+user@host project % ls
+README.md  package.json  src
+user@host project % echo done
+done
+user@host project %

@@ -1,0 +1,82 @@
+/**
+ * In-browser mock of the Claudetrol server, enabled with `?mock=1` (main.tsx loads this chunk only
+ * then). It implements docs/PROTOCOL.md end to end: session check, hello, subscribe/live/preview
+ * screens, panes, events, acks, setMode cycling, history, ping/pong and error handling. Four panes
+ * (%0 Claude asking for permission, %2 dev-server log, %1 Claude in auto mode, %3 idle zsh) run a
+ * scenario on their own.
+ *
+ * Debug handle, from the browser console:
+ *   __ctMock.disconnect()              drop the socket like a network loss (the app reconnects)
+ *   __ctMock.down(ms)                  server unreachable for ms: refuses sockets and session checks (backoff)
+ *   __ctMock.unauthorized(on = true)   session ended: open sockets close with 4401, /api/session answers 401
+ *   __ctMock.rateLimited(on = true)    /api/session answers 429 and sockets are refused while on (P3)
+ *   __ctMock.logout()                  what the Sign out button calls (POST /api/logout)
+ *   __ctMock.needsInput(paneId = '%0') open a permission dialog on a Claude pane now
+ *   __ctMock.setState(paneId, 'working' | 'idle')
+ *   __ctMock.speed(factor)             scenario speed (2 = twice as fast); protocol timing is unchanged
+ *   __ctMock.pause() / resume()        freeze the scenario (input still works)
+ *   __ctMock.restart()                 server restart: drops sockets and restarts every seq at 1
+ *   __ctMock.server                    the MockServer itself
+ *
+ * Start in a P3 state from the URL (no server needed):
+ *   ?mock=1&signedOut=1                signed out (401): the "Signed out" card, no automatic retries
+ *   ?mock=1&limited=1                  rate-limited (429): the "Too many attempts" card and its countdown
+ * "Check again" / "Try again" stay refused until __ctMock.unauthorized(false) / rateLimited(false).
+ */
+import { setTransport } from '../data';
+import type { LogoutResult } from '../data';
+import { MockServer } from './server';
+import { MockSocket } from './socket';
+
+export interface MockHandle {
+  disconnect(): void;
+  down(ms: number): void;
+  unauthorized(on?: boolean): void;
+  rateLimited(on?: boolean): void;
+  logout(): Promise<LogoutResult>;
+  needsInput(paneId?: string): boolean;
+  setState(paneId: string, state: 'working' | 'idle'): boolean;
+  speed(factor: number): void;
+  pause(): void;
+  resume(): void;
+  restart(): void;
+  server: MockServer;
+}
+
+declare global {
+  interface Window {
+    __ctMock?: MockHandle;
+  }
+}
+
+/** Point the data layer at a fresh mock server. Call before startStore(). Idempotent. */
+export function installMock(): MockHandle {
+  if (window.__ctMock) return window.__ctMock;
+  const server = new MockServer();
+  // P3 states from the URL, set before the store's first session check.
+  const params = new URLSearchParams(location.search);
+  if (params.get('signedOut') === '1') server.setUnauthorized(true);
+  if (params.get('limited') === '1') server.setRateLimited(true);
+  setTransport({
+    mock: true,
+    checkSession: () => server.checkSession(),
+    logout: () => server.logout(),
+    createSocket: () => new MockSocket(server),
+  });
+  const handle: MockHandle = {
+    disconnect: () => server.disconnect(),
+    down: (ms) => server.down(ms),
+    unauthorized: (on = true) => server.setUnauthorized(on),
+    rateLimited: (on = true) => server.setRateLimited(on),
+    logout: () => server.logout(),
+    needsInput: (paneId = '%0') => server.needsInput(paneId),
+    setState: (paneId, state) => server.setState(paneId, state),
+    speed: (factor) => server.speed(factor),
+    pause: () => server.pause(),
+    resume: () => server.resume(),
+    restart: () => server.restart(),
+    server,
+  };
+  window.__ctMock = handle;
+  return handle;
+}

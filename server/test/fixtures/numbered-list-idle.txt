@@ -1,0 +1,15 @@
+❯ 1. first placeholder request
+  2. second placeholder request
+
+⏺ Placeholder plan:
+
+  1. Placeholder step one
+  2. Placeholder step two
+  3. Placeholder step three
+
+✻ Crunched for 12s · done 5:54 PM
+
+────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle)

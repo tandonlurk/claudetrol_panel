@@ -1,0 +1,56 @@
+import { hostname } from 'node:os';
+import { describe, expect, it } from 'vitest';
+import { createHostPolicy, hostOf } from '../src/hosts';
+
+describe('hostOf', () => {
+  it('extracts the lowercased hostname and drops the port', () => {
+    expect(hostOf('LocalHost:7777')).toBe('localhost');
+    expect(hostOf('127.0.0.1')).toBe('127.0.0.1');
+    expect(hostOf('[::1]:5173')).toBe('::1');
+    expect(hostOf('abc-def.trycloudflare.com')).toBe('abc-def.trycloudflare.com');
+  });
+
+  it('rejects anything that is not a plain host[:port]', () => {
+    for (const h of [undefined, '', ' ', 'localhost@evil.example', 'user:pw@localhost', 'localhost/x', 'local host',
+      'localhost?x', 'localhost#x', 'localhost\\x', 'localhost:notaport', 'x'.repeat(301)]) {
+      expect(hostOf(h), JSON.stringify(h)).toBeUndefined();
+    }
+  });
+});
+
+describe('createHostPolicy', () => {
+  it('loopback bind: only loopback names, on any port', () => {
+    const p = createHostPolicy({ bindHost: '127.0.0.1' });
+    for (const h of ['localhost', 'localhost:5173', '127.0.0.1:7777', '[::1]:7777', 'LOCALHOST:1']) expect(p.allows(h), h).toBe(true);
+    for (const h of ['rebind.attacker.example', 'localhost.attacker.example', '127.0.0.1.nip.io', '10.0.0.5', '127.0.0.2',
+      'abc.trycloudflare.com', undefined]) {
+      expect(p.allows(h), String(h)).toBe(false);
+    }
+  });
+
+  it('a specific --host is allowed too', () => {
+    const p = createHostPolicy({ bindHost: '192.168.1.20' });
+    expect(p.allows('192.168.1.20:7777')).toBe(true);
+    expect(p.allows('192.168.1.21:7777')).toBe(false);
+    expect(createHostPolicy({ bindHost: '::1' }).allows('[::1]:7777')).toBe(true);
+  });
+
+  it('wildcard bind (LAN): IP literals and this Mac\'s name, never other domain names', () => {
+    const p = createHostPolicy({ bindHost: '0.0.0.0' });
+    expect(p.allows('192.168.1.20:7777')).toBe(true);
+    expect(p.allows('[fe80::1]:7777')).toBe(true);
+    const me = hostname().toLowerCase();
+    expect(p.allows(`${me.endsWith('.local') ? me : `${me}.local`}:7777`)).toBe(true);
+    expect(p.allows('rebind.attacker.example')).toBe(false);
+    expect(createHostPolicy({ bindHost: '::' }).allows('10.0.0.5')).toBe(true);
+  });
+
+  it('addHost allows one exact name (the tunnel), not its siblings', () => {
+    const p = createHostPolicy({ bindHost: '127.0.0.1' });
+    p.addHost('Abc-Def.trycloudflare.com');
+    expect(p.allows('abc-def.trycloudflare.com')).toBe(true);
+    expect(p.allows('abc-def.trycloudflare.com:443')).toBe(true);
+    expect(p.allows('other.trycloudflare.com')).toBe(false);
+    expect(createHostPolicy({ bindHost: '127.0.0.1', extraHosts: ['x.example'] }).allows('x.example')).toBe(true);
+  });
+});

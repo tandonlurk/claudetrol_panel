@@ -1,0 +1,250 @@
+// Token check, login codes, per-login sessions and per-IP failure rate limiting (A2; F6/F7 in PROTOCOL.md P3).
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import type { Auth, AuthOptions, LoginCode } from './types';
+
+export const COOKIE_NAME = 'ct_auth';
+/** The browser may keep the cookie this long; the server ends idle sessions sooner (sessionIdleMs). */
+const COOKIE_MAX_AGE_S = 30 * 24 * 60 * 60;
+const DEFAULT_CODE_TTL_MS = 10 * 60 * 1000;
+const DEFAULT_SESSION_IDLE_MS = 7 * 24 * 60 * 60 * 1000;
+/** Codes outstanding at once (the local link and the phone QR are two). Older ones are dropped. */
+const MAX_CODES = 4;
+/** Live sessions kept; past this the least recently used one ends. */
+const MAX_SESSIONS = 1000;
+/** Session cookie values: 32 random bytes, hex. */
+const SESSION_VALUE_RE = /^[0-9a-f]{64}$/;
+/** Rate-limiter table size. Past it, new keys share one bucket, so memory and per-request work stay bounded (F4). */
+const MAX_KEYS = 10_000;
+const OVERFLOW_KEY = '\0overflow';
+/** Only this many ct_auth values in one Cookie header are hashed (F4: a 16 KB header of junk values). */
+const MAX_COOKIE_VALUES = 4;
+/** Longest textual IP address (IPv4-mapped IPv6); longer keys are truncated. */
+const MAX_KEY_LENGTH = 45;
+
+/** Map key for a secret value. Lookups by hash don't reveal anything about the stored values' bytes. */
+const digest = (v: string): string => createHash('sha256').update(v, 'utf8').digest('hex');
+
+/** Lowercased Host header, for binding a session to the host it was issued on. */
+const normHost = (host: string | undefined): string | undefined => host?.trim().toLowerCase() || undefined;
+
+/** Constant-time string compare that doesn't leak length (both sides hashed to 32 bytes first). */
+export function safeEqual(a: string, b: string): boolean {
+  const ha = createHash('sha256').update(a, 'utf8').digest();
+  const hb = createHash('sha256').update(b, 'utf8').digest();
+  return timingSafeEqual(ha, hb);
+}
+
+/** Value of cookie `name` from a Cookie header (all occurrences, since browsers may send duplicates). */
+function cookieValues(header: string | undefined, name: string): string[] {
+  if (!header) return [];
+  const out: string[] = [];
+  for (const part of header.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq < 0) continue;
+    if (part.slice(0, eq).trim() !== name) continue;
+    let v = part.slice(eq + 1).trim();
+    if (v.startsWith('"') && v.endsWith('"') && v.length >= 2) v = v.slice(1, -1);
+    out.push(v);
+  }
+  return out;
+}
+
+function firstHeader(v: string | string[] | undefined): string | undefined {
+  return Array.isArray(v) ? v[0] : v;
+}
+
+export function isLoopbackAddress(addr: string | undefined): boolean {
+  if (!addr) return false;
+  const a = addr.startsWith('::ffff:') ? addr.slice(7) : addr;
+  return a === '::1' || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(a);
+}
+
+/** Expand an IPv6 address to 8 hextets, or undefined if it doesn't parse. */
+function ipv6Hextets(addr: string): string[] | undefined {
+  const a = addr.replace(/%.*$/, '').toLowerCase(); // drop a zone id (fe80::1%en0)
+  if (!/^[0-9a-f:.]+$/.test(a)) return undefined;
+  const halves = a.split('::');
+  if (halves.length > 2) return undefined;
+  const part = (h: string) => (h === '' ? [] : h.split(':'));
+  const head = part(halves[0]!);
+  const tail = halves.length === 2 ? part(halves[1]!) : [];
+  // An embedded IPv4 tail (::ffff:1.2.3.4) counts as two hextets.
+  const width = (xs: string[]) => xs.reduce((n, x) => n + (x.includes('.') ? 2 : 1), 0);
+  const missing = 8 - width(head) - width(tail);
+  if (halves.length === 1 ? missing !== 0 : missing < 1) return undefined;
+  const all = [...head, ...Array<string>(halves.length === 2 ? missing : 0).fill('0'), ...tail];
+  return all.every((x) => /^[0-9a-f]{1,4}$/.test(x) || x.includes('.')) ? all : undefined;
+}
+
+/**
+ * Rate-limiter key for a client address: IPv4 as is, IPv6 grouped by /64 (one host usually
+ * controls a whole /64, so per-address keys would be free to mint), capped in length.
+ */
+export function ipKey(addr: string): string {
+  const a = addr.trim().replace(/^::ffff:(?=\d+\.\d+\.\d+\.\d+$)/i, '');
+  if (a.includes(':')) {
+    const h = ipv6Hextets(a);
+    if (h) return `${h.slice(0, 4).map((x) => x.replace(/^0+(?=.)/, '')).join(':')}::/64`;
+  }
+  return a.slice(0, MAX_KEY_LENGTH) || 'unknown';
+}
+
+export function createAuth(opts: AuthOptions): Auth {
+  const { token } = opts;
+  const maxFailures = opts.maxFailures ?? 10;
+  const windowMs = opts.windowMs ?? 60_000;
+  const codeTtlMs = opts.codeTtlMs ?? DEFAULT_CODE_TTL_MS;
+  const sessionIdleMs = opts.sessionIdleMs ?? DEFAULT_SESSION_IDLE_MS;
+  const now = opts.now ?? Date.now;
+
+  // One-time login codes and sessions live only in memory, keyed by a hash of their value, so a restart
+  // (and so --rotate-token) ends them all. Insertion order = age (Maps keep it), which the caps use.
+  const codes = new Map<string, number>(); // digest(code) -> expiresAt
+  interface Session { host: string | undefined; lastSeen: number }
+  const sessions = new Map<string, Session>(); // id = digest(cookie value) -> session
+  const endListeners = new Set<(id: string) => void>();
+
+  function endSession(id: string): void {
+    if (!sessions.delete(id)) return;
+    for (const l of endListeners) {
+      try { l(id); } catch { /* a listener's failure must not keep the session alive */ }
+    }
+  }
+  /** The session if it's live (ending it if it went idle), without touching it. */
+  function liveSession(id: string): Session | undefined {
+    const s = sessions.get(id);
+    if (s && now() - s.lastSeen >= sessionIdleMs) {
+      endSession(id);
+      return undefined;
+    }
+    return s;
+  }
+  function touch(id: string, s: Session): void {
+    s.lastSeen = now();
+    sessions.delete(id); // move to the end: most recently used
+    sessions.set(id, s);
+  }
+  function findSession(cookieHeader: string | undefined, host: string | undefined): string | undefined {
+    const h = normHost(host);
+    let found: string | undefined;
+    // Only well-formed values are looked up, and at most MAX_COOKIE_VALUES of them (F4: junk headers stay cheap).
+    for (const v of cookieValues(cookieHeader, COOKIE_NAME).slice(0, MAX_COOKIE_VALUES)) {
+      if (found !== undefined || !SESSION_VALUE_RE.test(v)) continue;
+      const id = digest(v);
+      const s = liveSession(id);
+      if (s && (s.host === undefined || h === undefined || s.host === h)) found = id;
+    }
+    return found;
+  }
+
+  function sessionOf(cookieHeader: string | undefined, host?: string): string | undefined {
+    const id = findSession(cookieHeader, host);
+    if (id !== undefined) touch(id, sessions.get(id)!);
+    return id;
+  }
+
+  const sessionSweep = setInterval(() => {
+    for (const id of [...sessions.keys()]) liveSession(id);
+    const t = now();
+    for (const [k, exp] of codes) if (t >= exp) codes.delete(k);
+  }, Math.min(60 * 60 * 1000, sessionIdleMs));
+  sessionSweep.unref();
+  // Sliding window per key, but each list keeps at most `maxFailures` timestamps (only the newest
+  // ones matter), and expired keys are swept on a timer rather than on every request (F4).
+  const failures = new Map<string, number[]>();
+  const sweep = setInterval(() => {
+    const now = Date.now();
+    for (const [k, list] of failures) if (now - list[list.length - 1]! >= windowMs) failures.delete(k);
+  }, windowMs);
+  sweep.unref();
+
+  const keyFor = (ip: string): string => (failures.has(ip) || failures.size < MAX_KEYS ? ip : OVERFLOW_KEY);
+  const recentCount = (list: number[] | undefined, now: number): number =>
+    list ? list.filter((t) => now - t < windowMs).length : 0;
+
+  return {
+    checkToken(candidate) {
+      if (typeof candidate !== 'string' || candidate.length === 0) return false;
+      return safeEqual(candidate, token);
+    },
+
+    issueCode(): LoginCode {
+      const code = randomBytes(16).toString('base64url');
+      const expiresAt = now() + codeTtlMs;
+      codes.set(digest(code), expiresAt);
+      while (codes.size > MAX_CODES) codes.delete(codes.keys().next().value!);
+      return { code, expiresAt };
+    },
+
+    redeemCode(candidate) {
+      if (typeof candidate !== 'string' || candidate.length === 0 || candidate.length > 64) return false;
+      const key = digest(candidate);
+      const exp = codes.get(key);
+      if (exp === undefined) return false;
+      codes.delete(key); // single use, even if it turns out to be expired
+      return now() < exp;
+    },
+
+    isAuthed(cookieHeader, host) {
+      return sessionOf(cookieHeader, host) !== undefined;
+    },
+
+    sessionOf,
+
+    touchSession(id) {
+      const s = liveSession(id);
+      if (!s) return false;
+      touch(id, s);
+      return true;
+    },
+
+    hasCookie(cookieHeader) {
+      return cookieValues(cookieHeader, COOKIE_NAME).length > 0;
+    },
+
+    cookie(secure, host) {
+      const value = randomBytes(32).toString('hex');
+      sessions.set(digest(value), { host: normHost(host), lastSeen: now() });
+      while (sessions.size > MAX_SESSIONS) endSession(sessions.keys().next().value!);
+      return `${COOKIE_NAME}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${COOKIE_MAX_AGE_S}`
+        + (secure ? '; Secure' : '');
+    },
+
+    clearCookie(secure) {
+      return `${COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0` + (secure ? '; Secure' : '');
+    },
+
+    logout(cookieHeader, host) {
+      const id = findSession(cookieHeader, host);
+      if (id !== undefined) endSession(id);
+      return id;
+    },
+
+    onSessionEnd(listener) {
+      endListeners.add(listener);
+      return () => { endListeners.delete(listener); };
+    },
+
+    clientIp(headers, remoteAddress) {
+      let peer = remoteAddress || 'unknown';
+      if (peer.startsWith('::ffff:')) peer = peer.slice(7);
+      // cf-connecting-ip is only trustworthy when cloudflared (a loopback peer) set it; anyone
+      // else reaching a non-loopback --host could put any value there and mint fresh keys.
+      const cf = isLoopbackAddress(peer) ? firstHeader(headers['cf-connecting-ip'])?.trim() : undefined;
+      return ipKey(cf || peer);
+    },
+
+    isRateLimited(ip) {
+      return recentCount(failures.get(keyFor(ip)), Date.now()) >= maxFailures;
+    },
+
+    recordFailure(ip) {
+      const now = Date.now();
+      const key = keyFor(ip);
+      const list = (failures.get(key) ?? []).filter((t) => now - t < windowMs);
+      list.push(now);
+      if (list.length > maxFailures) list.splice(0, list.length - maxFailures);
+      failures.set(key, list);
+    },
+  };
+}

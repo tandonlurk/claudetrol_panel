@@ -1,0 +1,61 @@
+# Claudetrol Panel
+
+A phone control panel for Claude Code sessions (and shells) running in tmux panes. A local Node server mirrors each pane: it captures the screen with `capture-pane` and types into the pane with `send-keys` or a paste. It serves a mobile web app over a WebSocket, and you reach it from the phone through a Cloudflare quick tunnel protected by a token.
+
+## Layout and ownership
+Two groups build in parallel. **Edit only the directories your group owns.**
+
+| Path | Owner | What |
+|---|---|---|
+| `shared/src/protocol.ts` | frozen | The WebSocket contract. Propose changes in `docs/PROTOCOL.md` → "Proposed changes". |
+| `docs/PROTOCOL.md` | both (append only) | Protocol semantics |
+| `server/` | Group A (backend) | tmux bridge, status parser, poller, HTTP/WS, auth, tunnel, actions, hook ingest |
+| `hooks/`, `scripts/` | Group A | Claude Code hook script, the `hooks:install` script |
+| `web/` | Group B (frontend) | Vite + React + TS app (`ansi_up` for ANSI → HTML) |
+
+The internal server interfaces are in `server/src/types.ts`, and the on-disk config helpers are in `server/src/config.ts`.
+
+## Rules
+- **Never send input to the user's real tmux server in automated tests or verification.** The real server is the default socket, and one of its panes is a live Claude session. Typing into it corrupts that session. Always use an isolated tmux server: `tmux -L ct-test …`, with `--socket ct-test` on the Claudetrol server. Read-only `list-panes` and `capture-pane` on the real server are fine.
+- **Dependencies are already installed. Do not run `npm install`.** The two groups share one `node_modules` and lockfile, and installs running at the same time corrupt them. If you truly need a package, stop and ask the user.
+- Don't commit unless the user asks.
+- Ports: the server on `7777`, the Vite dev server on `5173`.
+- Server modules use `execFile` for tmux, never a shell string.
+
+## Commands
+```bash
+npm run dev:server                 # tsx watch server/src/index.ts  (add `-- --socket ct-test` for isolated)
+npm run dev:web                    # vite on :5173, proxying /ws /auth /api -> :7777
+npm run build                      # builds web/dist
+npm start                          # serves web/dist + /ws on 127.0.0.1:7777 and prints the auth URL
+npm run tunnel                     # = npm start -- --tunnel: also opens a cloudflared quick tunnel + prints a phone QR (retries on Cloudflare 429s)
+npm start -- --socket ct-test      # point at an isolated tmux server
+npm test                           # server vitest (unit + isolated-tmux integration)
+npm run typecheck
+npm run hooks:install              # opt-in: adds Claude hooks to ~/.claude/settings.json (backs it up first)
+```
+Everything lives in `~/.config/claudetrol/`, mode 0700:
+
+| File | What |
+|---|---|
+| `token` | The access token |
+| `hook-secret` | Secret the hook sends with each event |
+| `runtime.json` | Port, pid and tunnel URL. Informational only; removed on shutdown. |
+| `hook-<tmux server>.sock` | The server's hook listener |
+| `claudetrol-hook.sh` | The installed read-only copy of `hooks/claudetrol-hook.sh` |
+
+Set `CLAUDETROL_CONFIG_DIR` to use a temporary directory in tests.
+
+Hooks reach the server only through that Unix socket, never over TCP. The hook script picks the socket from the basename of the tmux socket in `$TMUX`: `default`, or the `-L` name. So a server started with `--socket ct-test` only gets hooks from panes of that tmux server. After changing `hooks/claudetrol-hook.sh`, re-run `npm run hooks:install`; Claude Code runs the installed copy, not the repo file.
+
+## Test end to end safely
+```bash
+tmux -L ct-test new-session -d -s t -x 100 -y 30 'bash --norc'
+tmux -L ct-test split-window -t t 'bash --norc'
+npm start -- --socket ct-test      # note the printed http://127.0.0.1:7777/auth?token=… URL
+# frontend: open http://localhost:5173/auth?token=… (dev) or :7777 (built) at a 390x844 viewport
+tmux -L ct-test kill-server        # clean up
+```
+Frontend-only work: `npm run dev:web`, then open `http://localhost:5173/?mock=1`. The in-browser mock implements the full protocol, so no server is needed.
+
+Real-phone end-to-end test (the user does this): `npm run build && npm run tunnel`, then scan the QR code.

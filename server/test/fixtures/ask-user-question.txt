@@ -1,0 +1,14 @@
+────────────────────────────────────────────────────────────────────────────────────────────────────
+ ←  ☐ Placeholder  ✔ Submit  →
+
+Which placeholder approach should we use?
+
+❯ 1. First placeholder option
+     Description of the first placeholder option
+  2. Second placeholder option
+     Description of the second placeholder option
+  3. Type something.
+────────────────────────────────────────────────────────────────────────────────────────────────────
+  4. Chat about this
+
+Enter to select · ↑/↓ to navigate · Esc to cancel

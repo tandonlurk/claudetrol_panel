@@ -1,0 +1,156 @@
+/* Dashboard pane card. */
+
+.card {
+  --needs-c: var(--needs, #f0b232);
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+  padding: 11px 12px 12px;
+  border: 1px solid var(--border, #2a2f36);
+  border-radius: var(--radius, 12px);
+  background: var(--bg-elev, #16191d);
+  color: inherit;
+  text-decoration: none;
+  -webkit-tap-highlight-color: transparent;
+  -webkit-touch-callout: none;
+  user-select: none;
+  -webkit-user-select: none;
+  transition: transform 120ms ease, background-color 120ms ease, border-color 200ms ease;
+}
+.card:active {
+  transform: scale(0.985);
+  background: var(--bg-elev-2, #1e2227);
+}
+.card:focus-visible {
+  outline: 2px solid var(--accent, #d97757);
+  outline-offset: 2px;
+}
+
+/* needs_input: amber border and a pulsing glow (opacity-only animation, compositor friendly). */
+.card.is-needs {
+  border-color: color-mix(in srgb, var(--needs-c) 65%, transparent);
+}
+.card.is-needs::after {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  pointer-events: none;
+  box-shadow:
+    0 0 0 1px var(--needs-c),
+    0 0 16px 1px color-mix(in srgb, var(--needs-c) 45%, transparent);
+  opacity: 0.15;
+  animation: card-pulse 1.8s ease-in-out infinite;
+}
+@keyframes card-pulse {
+  50% { opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .card.is-needs::after { animation: none; opacity: 0.8; }
+  .card { transition: none; }
+}
+
+.card-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.card-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font: 600 15px/1.25 var(--font-sans, system-ui, sans-serif);
+  color: var(--text, #e6e6e6);
+}
+
+.card-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  min-height: 20px;
+  font-size: 11.5px;
+  color: var(--text-faint, #5f656c);
+}
+.card-target {
+  flex-shrink: 0;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 11px;
+}
+.card-cwd {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--text-dim, #9aa0a6);
+  opacity: 0.8;
+}
+.card-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+/* ~8 line ANSI preview: fixed height so 1 Hz updates never shift the grid. */
+.card-preview {
+  --term-size: 10.5px;
+  --term-lh: 1.32;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  height: calc(8 * var(--term-size) * var(--term-lh) + 14px);
+  padding: 7px 9px;
+  overflow: hidden;
+  border-radius: 8px;
+  background: var(--bg, #0e1013);
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: var(--term-size);
+  line-height: var(--term-lh);
+  contain: strict;
+}
+.card-preview .term-rule { flex-shrink: 0; }
+.card-empty {
+  align-self: center;
+  margin: auto 0;
+  color: var(--text-faint, #5f656c);
+  font-family: var(--font-sans, system-ui, sans-serif);
+  font-size: 11.5px;
+}
+
+/* Skeletons */
+.card-preview.is-loading {
+  justify-content: flex-start;
+  gap: 8px;
+  padding-top: 12px;
+}
+.card-preview.is-loading > i,
+.skel {
+  display: block;
+  height: 8px;
+  border-radius: 4px;
+  background: linear-gradient(
+    90deg,
+    var(--bg-elev-2, #1e2227) 0%,
+    color-mix(in srgb, var(--bg-elev-2, #1e2227) 55%, var(--border, #2a2f36)) 50%,
+    var(--bg-elev-2, #1e2227) 100%
+  );
+  background-size: 200% 100%;
+  animation: card-shimmer 1.4s linear infinite;
+}
+.skel { display: inline-block; }
+.card.is-skeleton { pointer-events: none; }
+@keyframes card-shimmer {
+  from { background-position: 100% 0; }
+  to { background-position: -100% 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .card-preview.is-loading > i, .skel { animation: none; }
+}

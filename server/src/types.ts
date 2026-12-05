@@ -1,0 +1,250 @@
+// Internal server interfaces. Each module is built behind these so A1/A2/A3 can work in parallel.
+// Factories (each module exports exactly these; index.ts wires them):
+//   tmux.ts    (A1) createTmuxClient(opts: TmuxClientOptions): TmuxClient
+//   status.ts  (A1) parseStatus(plainLines: string[]): ScreenStatus
+//                   detectKind(raw: RawPane): PaneKind
+//   poller.ts  (A1) createPaneStore(opts: PaneStoreOptions): PaneStore
+//   actions.ts (A3) createActions(opts: ActionsOptions): Actions
+//   hooks.ts   (A3) parseHookRequest(req: HookRequest, secret: string): HookParseResult
+//   auth.ts    (A2) createAuth(opts: AuthOptions): Auth
+//   http.ts    (A2) createServer(deps: ServerDeps): { listen(port: number, host: string): Promise<number /* bound port */>;
+//                     listenHook(socketPath: string): Promise<void> /* /api/hook on a Unix socket */; close(): Promise<void> }
+//   ws.ts      (A2) attachWebSocket(...)  (internal to A2)
+//   tunnel.ts  (A2) startTunnel(port: number): Promise<{ url: string; stop(): void }>
+import type { EventEmitter } from 'node:events';
+import type {
+  ClaudeMode, ClaudeState, Cursor, Key, PaneEventKind, PaneId, PaneInfo, PaneKind, SettableMode,
+} from '@claudetrol/shared';
+import type { HostPolicy } from './hosts';
+
+// ---------- tmux (A1) ----------
+
+export interface TmuxClientOptions {
+  /** tmux -L socket name. undefined = the user's default server. Tests MUST use an isolated one. */
+  socket?: string;
+}
+
+/** One row of `tmux list-panes -a`. */
+export interface RawPane {
+  id: PaneId;          // #{pane_id}
+  session: string;     // #{session_name}
+  window: number;      // #{window_index}
+  index: number;       // #{pane_index}
+  title: string;       // #{pane_title}
+  cwd: string;         // #{pane_current_path}
+  command: string;     // #{pane_current_command}
+  pid: number;         // #{pane_pid}
+  cols: number;        // #{pane_width}
+  rows: number;        // #{pane_height}
+  active: boolean;     // #{pane_active}
+}
+
+export interface CaptureOptions {
+  /** Keep ANSI SGR escapes (-e). Default true. */
+  ansi?: boolean;
+  /** Include this many scrollback lines above the visible area (-S -N). Default 0. */
+  history?: number;
+}
+
+export interface Capture {
+  lines: string[];     // wrapped lines joined (-J), trailing blank lines trimmed
+  cursor?: Cursor;
+}
+
+/** All calls use execFile (never a shell). Rejects on tmux error (e.g. pane gone). */
+export interface TmuxClient {
+  listPanes(): Promise<RawPane[]>;
+  capture(pane: PaneId, opts?: CaptureOptions): Promise<Capture>;
+  /** send-keys -l -- text   (no newlines; caller splits/pastes) */
+  sendLiteral(pane: PaneId, text: string): Promise<void>;
+  /** send-keys <names...>  (tmux key names, e.g. "Enter", "BTab", "C-c") */
+  sendKeys(pane: PaneId, keys: string[]): Promise<void>;
+  /** load-buffer (stdin) + paste-buffer -p -d (bracketed paste) */
+  paste(pane: PaneId, text: string): Promise<void>;
+}
+
+// ---------- status (A1) ----------
+
+/** Derived from the plain-text (no ANSI) screen. */
+export interface ScreenStatus {
+  state: ClaudeState;  // 'working' if "esc to interrupt"; 'needs_input' if a numbered permission/select dialog; else 'idle'
+  mode: ClaudeMode;    // from status line: "⏸ plan mode on" | "accept edits on" | "auto mode on" | "bypass permissions on" | default
+  /** True if the screen looks like Claude Code at all (status line / prompt box seen). */
+  looksLikeClaude: boolean;
+}
+
+// ---------- hooks (A3 parses, A1's store merges) ----------
+
+export type HookEventName = 'SessionStart' | 'UserPromptSubmit' | 'Notification' | 'Stop' | 'SessionEnd';
+
+export interface HookEvent {
+  pane: PaneId;              // from $TMUX_PANE
+  event: HookEventName;
+  sessionId?: string;
+  message?: string;          // Notification message
+  at: number;                // ms epoch (server receive time)
+}
+
+export interface HookRequest {
+  headers: Record<string, string | string[] | undefined>;
+  body: string;              // raw JSON Claude Code passed to the hook on stdin
+}
+
+export type HookParseResult =
+  | { ok: true; event: HookEvent }
+  | { ok: false; status: 400 | 403; error: string };
+
+// ---------- pane store / poller (A1) ----------
+
+export interface PaneStoreOptions {
+  tmux: TmuxClient;
+  /** Defaults: live 200ms, preview 1000ms, background 3000ms, topology 2000ms. Tests shorten these. */
+  intervals?: Partial<{ live: number; preview: number; background: number; topology: number }>;
+}
+
+export interface ScreenSnapshot {
+  pane: PaneId;
+  seq: number;               // per-pane, increments on every content change
+  lines: string[];           // ANSI kept
+  cursor?: Cursor;
+}
+
+export interface PaneEvent {
+  pane: PaneId;
+  kind: PaneEventKind;
+  message?: string;
+  at: number;
+}
+
+/**
+ * Status merge rules (A1 implements in applyHook + the poller):
+ *  - kind: 'claude' if detectKind(raw) says so, OR any hook event has arrived for that pane
+ *    (until SessionEnd), OR the screen looksLikeClaude.
+ *  - state: if the screen says 'working' or 'needs_input' -> use the screen.
+ *    Otherwise a Notification hook whose message mentions permission/approval -> 'needs_input' until the
+ *    next UserPromptSubmit/Stop hook or a screen change to working. UserPromptSubmit -> 'working' until Stop.
+ *    Otherwise 'idle'.
+ *  - mode: always from the screen (hooks don't report it).
+ *  - events: emit 'needs_input' on any transition into needs_input; 'stopped' on a Stop hook OR (no hooks
+ *    seen for the pane) a screen transition working -> idle; 'notification' on other Notification hooks.
+ *  - Emit 'panes' only when something in PaneInfo[] actually changes (deep compare).
+ */
+export interface PaneStore extends EventEmitter {
+  start(): Promise<void>;
+  stop(): void;
+  getPanes(): PaneInfo[];
+  getScreen(pane: PaneId): ScreenSnapshot | undefined;
+  /** Per WS client interest. The poller polls each pane at the fastest rate any client wants. */
+  setInterest(clientId: string, live: PaneId[], preview: PaneId[]): void;
+  removeClient(clientId: string): void;
+  /** Capture now (after input/keys) and emit if changed. */
+  refresh(pane: PaneId): Promise<ScreenSnapshot | undefined>;
+  applyHook(ev: HookEvent): void;
+  hasPane(pane: PaneId): boolean;
+  // events: 'panes' (PaneInfo[]), 'screen' (ScreenSnapshot), 'event' (PaneEvent)
+}
+
+// ---------- actions (A3) ----------
+
+export interface ActionsOptions {
+  tmux: TmuxClient;
+  /** Current mode of a pane from a fresh capture (index wires parseStatus over tmux.capture({ansi:false})). */
+  readMode: (pane: PaneId) => Promise<ClaudeMode>;
+  /** Ask the store to capture now and push (index wires store.refresh). */
+  refresh: (pane: PaneId) => Promise<unknown>;
+  /** Delay before Enter after text (ms). Default 100. Tests set 0. */
+  submitDelayMs?: number;
+  /** Delay between BTab presses before re-reading the mode (ms). Default 150. */
+  modeStepDelayMs?: number;
+}
+
+export interface SetModeResult { ok: boolean; mode: ClaudeMode; error?: string }
+
+/** All per-pane calls are serialized through a per-pane queue. */
+export interface Actions {
+  /** single-line -> sendLiteral; multi-line -> paste; submit -> wait submitDelayMs then Enter. */
+  input(pane: PaneId, text: string, submit: boolean): Promise<void>;
+  keys(pane: PaneId, keys: Key[]): Promise<void>;
+  /** Read mode; press BTab and re-read up to 6 times until target. */
+  setMode(pane: PaneId, mode: SettableMode): Promise<SetModeResult>;
+  history(pane: PaneId, lines: number): Promise<Capture>;
+}
+
+// ---------- auth + http (A2) ----------
+
+export interface AuthOptions {
+  token: string;
+  /** Failed attempts per client IP per window before 429. Default 10 per 60s. */
+  maxFailures?: number;
+  windowMs?: number;
+  /** A one-time login code works for this long. Default 10 minutes. */
+  codeTtlMs?: number;
+  /** A session ends after this long without use. Default 7 days. */
+  sessionIdleMs?: number;
+  /** Clock, for tests. Default Date.now. */
+  now?: () => number;
+}
+
+/** One-time login code (PROTOCOL.md P3). */
+export interface LoginCode {
+  code: string;
+  /** ms epoch. */
+  expiresAt: number;
+}
+
+export interface Auth {
+  /** Constant-time compare. */
+  checkToken(candidate: string): boolean;
+  /** Mint a random one-time login code for `/auth?code=` (P3). Only the newest few stay valid. */
+  issueCode(): LoginCode;
+  /** Consume a login code: true at most once per issued code, and only before it expires. */
+  redeemCode(candidate: string): boolean;
+  /**
+   * True when cookie `ct_auth` names a live session (F6). A session bound to a Host only counts on that Host.
+   * Counts as use of the session (idle expiry).
+   */
+  isAuthed(cookieHeader: string | undefined, host?: string): boolean;
+  /** Opaque id of the live session behind the Cookie header (never the cookie value), like isAuthed. */
+  sessionOf(cookieHeader: string | undefined, host?: string): string | undefined;
+  /** Mark a session used; false if it has ended (logout, idle expiry). */
+  touchSession(id: string): boolean;
+  /** true when the Cookie header carries any `ct_auth` value (a wrong one counts as a failed attempt; none doesn't). */
+  hasCookie(cookieHeader: string | undefined): boolean;
+  /**
+   * Start a new session and return its Set-Cookie value. secure=true when the request came over https
+   * (x-forwarded-proto / cf-visitor). `host` (the login request's Host) binds the session to that Host.
+   */
+  cookie(secure: boolean, host?: string): string;
+  /** Set-Cookie value that deletes the session cookie. */
+  clearCookie(secure: boolean): string;
+  /** End the session behind the Cookie header (on that Host). Returns its id if one ended. */
+  logout(cookieHeader: string | undefined, host?: string): string | undefined;
+  /** Called with the id of every session that ends by logout or idle expiry. Returns an unsubscribe. */
+  onSessionEnd(listener: (id: string) => void): () => void;
+  /**
+   * Rate-limit key for the client: cf-connecting-ip when the TCP peer is loopback (cloudflared), else the
+   * socket address. IPv6 is grouped by /64.
+   */
+  clientIp(headers: Record<string, string | string[] | undefined>, remoteAddress: string | undefined): string;
+  /**
+   * true = blocked (429). Check this only after the credentials failed: valid credentials are never
+   * rate-limited (SECURITY-REVIEW F5).
+   */
+  isRateLimited(ip: string): boolean;
+  recordFailure(ip: string): void;
+}
+
+export interface ServerDeps {
+  store: PaneStore;
+  actions: Actions;
+  auth: Auth;
+  hookSecret: string;
+  parseHookRequest: (req: HookRequest, secret: string) => HookParseResult;
+  /** Absolute path to web/dist (may not exist in dev). */
+  staticDir: string;
+  serverVersion: string;
+  /** Host header allow-list (F10). Default: loopback names only. */
+  hosts?: HostPolicy;
+}
+
+export type { ClaudeMode, ClaudeState, Key, PaneId, PaneInfo, PaneKind, SettableMode };

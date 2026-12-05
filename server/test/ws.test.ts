@@ -1,0 +1,519 @@
+import { EventEmitter } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import WebSocket from 'ws';
+import type { ClaudeMode, Key, PaneInfo, ServerMsg, SettableMode } from '@claudetrol/shared';
+import { createAuth } from '../src/auth';
+import { createServer, type ClaudetrolServer, type ServerOptions } from '../src/http';
+import { originAllowed, parseClientMessage } from '../src/ws';
+import { createHostPolicy } from '../src/hosts';
+import type { Actions, Capture, HookEvent, PaneStore, ScreenSnapshot, ServerDeps, SetModeResult } from '../src/types';
+
+const TOKEN = 'ef'.repeat(32);
+
+const PANES: PaneInfo[] = [
+  { id: '%0', target: '0:1.1', session: '0', window: 1, index: 1, title: '✳ Claude', cwd: '/tmp', command: 'claude',
+    kind: 'claude', cols: 100, rows: 30, active: true, claude: { state: 'idle', mode: 'default' } },
+  { id: '%1', target: '0:1.2', session: '0', window: 1, index: 2, title: 'zsh', cwd: '/tmp', command: 'zsh',
+    kind: 'shell', cols: 100, rows: 30, active: false },
+];
+
+class FakeStore extends EventEmitter implements PaneStore {
+  screens = new Map<string, ScreenSnapshot>([
+    ['%0', { pane: '%0', seq: 7, lines: ['hello from %0'], cursor: { x: 1, y: 2 } }],
+    ['%1', { pane: '%1', seq: 3, lines: ['$ '] }],
+  ]);
+  interest = new Map<string, { live: string[]; preview: string[] }>();
+  removed: string[] = [];
+  async start() {}
+  stop() {}
+  getPanes() { return PANES; }
+  getScreen(p: string) { return this.screens.get(p); }
+  setInterest(id: string, live: string[], preview: string[]) { this.interest.set(id, { live, preview }); }
+  removeClient(id: string) { this.removed.push(id); this.interest.delete(id); }
+  async refresh() { return undefined; }
+  applyHook(_ev: HookEvent) {}
+  hasPane(p: string) { return PANES.some((x) => x.id === p); }
+}
+
+class FakeActions implements Actions {
+  calls: unknown[][] = [];
+  failWith: Error | undefined;
+  setModeResult: SetModeResult = { ok: true, mode: 'plan' };
+  history_: Capture = { lines: ['old 1', 'old 2', 'visible'] };
+  private maybeFail() { if (this.failWith) throw this.failWith; }
+  async input(pane: string, text: string, submit: boolean) { this.calls.push(['input', pane, text, submit]); this.maybeFail(); }
+  async keys(pane: string, keys: Key[]) { this.calls.push(['keys', pane, keys]); this.maybeFail(); }
+  async setMode(pane: string, mode: SettableMode) { this.calls.push(['setMode', pane, mode]); this.maybeFail(); return this.setModeResult; }
+  async history(pane: string, lines: number) { this.calls.push(['history', pane, lines]); this.maybeFail(); return this.history_; }
+}
+
+let tmp: string;
+beforeAll(() => {
+  tmp = mkdtempSync(join(tmpdir(), 'ct-ws-'));
+  process.env.CLAUDETROL_CONFIG_DIR = tmp;
+});
+afterAll(() => rmSync(tmp, { recursive: true, force: true }));
+
+let srv: ClaudetrolServer;
+let port: number;
+let store: FakeStore;
+let actions: FakeActions;
+let cookie: string;
+let auth: ReturnType<typeof createAuth>;
+const open: WebSocket[] = [];
+
+async function startServer(opts: ServerOptions = {}, extraDeps: Partial<ServerDeps> = {}) {
+  store = new FakeStore();
+  actions = new FakeActions();
+  auth = (extraDeps.auth as ReturnType<typeof createAuth> | undefined) ?? createAuth({ token: TOKEN });
+  cookie = auth.cookie(false).split(';')[0]!;
+  srv = createServer({
+    store, actions, auth, hookSecret: 'x', parseHookRequest: () => ({ ok: false, status: 400, error: 'no' }),
+    staticDir: join(tmp, 'dist'), serverVersion: '1.2.3', ...extraDeps,
+  }, opts);
+  port = await srv.listen(0, '127.0.0.1');
+}
+
+beforeEach(async () => {
+  await startServer();
+});
+
+afterEach(async () => {
+  for (const ws of open.splice(0)) ws.terminate();
+  await srv.close();
+});
+
+class TestClient {
+  msgs: ServerMsg[] = [];
+  private waiters: { pred: (m: ServerMsg) => boolean; res: (m: ServerMsg) => void }[] = [];
+  closed: Promise<number>;
+  constructor(public ws: WebSocket) {
+    ws.on('message', (data) => {
+      const m = JSON.parse(String(data)) as ServerMsg;
+      this.msgs.push(m);
+      this.waiters = this.waiters.filter((w) => (w.pred(m) ? (w.res(m), false) : true));
+    });
+    this.closed = new Promise((res) => ws.on('close', (code) => res(code)));
+  }
+  send(m: unknown) { this.ws.send(typeof m === 'string' ? m : JSON.stringify(m)); }
+  /** First matching message, including ones already received. */
+  next<T extends ServerMsg['t']>(t: T, pred: (m: Extract<ServerMsg, { t: T }>) => boolean = () => true, ms = 2000) {
+    type M = Extract<ServerMsg, { t: T }>;
+    const match = (m: ServerMsg): boolean => m.t === t && pred(m as M);
+    const found = this.msgs.find(match);
+    if (found) return Promise.resolve(found as M);
+    return new Promise<M>((res, rej) => {
+      const timer = setTimeout(() => rej(new Error(`timed out waiting for ${t}; got ${JSON.stringify(this.msgs)}`)), ms);
+      this.waiters.push({ pred: match, res: (m) => { clearTimeout(timer); res(m as M); } });
+    });
+  }
+  ack(id: string) { return this.next('ack', (a) => a.id === id); }
+  /** Round-trip a ping so everything the server sent before has arrived. */
+  async sync() {
+    const before = this.msgs.filter((m) => m.t === 'pong').length;
+    this.send({ t: 'ping' });
+    await new Promise<void>((res, rej) => {
+      const timer = setTimeout(() => rej(new Error('no pong')), 2000);
+      const check = () => {
+        if (this.msgs.filter((m) => m.t === 'pong').length > before) { clearTimeout(timer); res(); } else setTimeout(check, 5);
+      };
+      check();
+    });
+  }
+  count(pred: (m: ServerMsg) => boolean) { return this.msgs.filter(pred).length; }
+}
+
+function connect(headers: Record<string, string>): Promise<TestClient> {
+  return new Promise((res, rej) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, { headers });
+    open.push(ws);
+    const c = new TestClient(ws);
+    ws.once('open', () => res(c));
+    ws.once('error', rej);
+  });
+}
+
+const goodHeaders = () => ({ cookie, origin: `http://127.0.0.1:${port}` });
+const client = () => connect(goodHeaders());
+
+/** Status code of a failed upgrade. */
+async function upgradeStatus(headers: Record<string, string>, path = '/ws'): Promise<number | string> {
+  return new Promise((res) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}${path}`, { headers });
+    open.push(ws);
+    ws.once('open', () => res('open'));
+    ws.once('error', (err) => {
+      const m = /Unexpected server response: (\d+)/.exec(err.message);
+      res(m ? Number(m[1]) : err.message);
+    });
+  });
+}
+
+describe('upgrade', () => {
+  it('no cookie → 401', async () => {
+    expect(await upgradeStatus({ origin: `http://127.0.0.1:${port}` })).toBe(401);
+  });
+
+  it('bad cookie → 401', async () => {
+    expect(await upgradeStatus({ cookie: 'ct_auth=00', origin: `http://127.0.0.1:${port}` })).toBe(401);
+  });
+
+  it('foreign or missing Origin → 403', async () => {
+    expect(await upgradeStatus({ cookie, origin: 'https://evil.example' })).toBe(403);
+    expect(await upgradeStatus({ cookie, origin: `http://127.0.0.1:${port + 1}.evil.example` })).toBe(403);
+    expect(await upgradeStatus({ cookie })).toBe(403);
+    expect(await upgradeStatus({ cookie, origin: 'null' })).toBe(403);
+  });
+
+  it('loopback Origin on a different port is rejected (local page hijack, SECURITY-REVIEW F1)', async () => {
+    expect(await upgradeStatus({ cookie, origin: 'http://localhost:5173' })).toBe(403);
+    expect(await upgradeStatus({ cookie, origin: 'http://127.0.0.1:5173' })).toBe(403);
+  });
+
+  it('Vite dev proxy (Host kept as localhost:5173) is allowed', async () => {
+    expect(await upgradeStatus({ cookie, origin: 'http://localhost:5173', host: 'localhost:5173' })).toBe('open');
+  });
+
+  it('Origin matching a non-loopback Host is allowed', async () => {
+    await srv.close();
+    await startServer({}, { hosts: createHostPolicy({ bindHost: '127.0.0.1', extraHosts: ['abc-def.trycloudflare.com', 'other.trycloudflare.com'] }) });
+    expect(await upgradeStatus({ cookie, origin: 'https://abc-def.trycloudflare.com', host: 'abc-def.trycloudflare.com' })).toBe('open');
+    expect(await upgradeStatus({ cookie, origin: 'https://abc-def.trycloudflare.com', host: 'other.trycloudflare.com' })).toBe(403);
+  });
+
+  it('a Host that is not ours → 421 before anything else (DNS rebinding, SECURITY-REVIEW F10)', async () => {
+    for (const host of ['rebind.attacker.example', `rebind.attacker.example:${port}`, 'abc-def.trycloudflare.com']) {
+      expect(await upgradeStatus({ cookie, origin: `http://${host}`, host }), host).toBe(421);
+      expect(await upgradeStatus({ origin: `http://${host}`, host }), `${host} no cookie`).toBe(421);
+    }
+    // Rejected hosts never reach the rate limiter: our own client still gets a normal 401 for a wrong cookie.
+    for (let i = 0; i < 15; i++) await upgradeStatus({ cookie: 'ct_auth=00', origin: 'http://evil.example', host: 'evil.example' });
+    expect(await upgradeStatus({ cookie: 'ct_auth=00', origin: `http://127.0.0.1:${port}` })).toBe(401);
+  });
+
+  it('other paths are dropped', async () => {
+    expect(typeof (await upgradeStatus(goodHeaders(), '/other'))).toBe('string');
+  });
+
+  it('rate-limited IP: a valid cookie still connects; wrong cookies get 429; no cookie gets 401 (F5)', async () => {
+    for (let i = 0; i < 10; i++) await fetch(`http://127.0.0.1:${port}/auth?token=bad`);
+    expect(await upgradeStatus(goodHeaders())).toBe('open');
+    expect(await upgradeStatus({ cookie: 'ct_auth=00', origin: `http://127.0.0.1:${port}` })).toBe(429);
+    expect(await upgradeStatus({ origin: `http://127.0.0.1:${port}` })).toBe(401);
+  });
+
+  it('wrong cookies count toward the limit; missing cookies do not (F5)', async () => {
+    const origin = `http://127.0.0.1:${port}`;
+    for (let i = 0; i < 20; i++) expect(await upgradeStatus({ origin })).toBe(401);
+    for (let i = 0; i < 10; i++) expect(await upgradeStatus({ cookie: `ct_auth=bad${i}`, origin })).toBe(401);
+    expect(await upgradeStatus({ cookie: 'ct_auth=bad', origin })).toBe(429);
+  });
+});
+
+describe('originAllowed', () => {
+  it('normalizes default ports and case', () => {
+    expect(originAllowed('https://X.trycloudflare.com', 'x.trycloudflare.com')).toBe(true);
+    expect(originAllowed('https://x.trycloudflare.com', 'x.trycloudflare.com:443')).toBe(true);
+    expect(originAllowed('http://x.example:8080', 'x.example:8080')).toBe(true);
+    expect(originAllowed('http://x.example:8080', 'x.example:8081')).toBe(false);
+    expect(originAllowed('http://[::1]:5173', '127.0.0.1:7777')).toBe(false);
+    expect(originAllowed('http://localhost.evil.com', 'localhost:7777')).toBe(false);
+    expect(originAllowed('file://', '127.0.0.1:7777')).toBe(false);
+    expect(originAllowed(undefined, 'x')).toBe(false);
+    expect(originAllowed('http://x', undefined)).toBe(false);
+  });
+});
+
+describe('session', () => {
+  it('sends hello with the pane list', async () => {
+    const c = await client();
+    const hello = await c.next('hello');
+    expect(hello).toEqual({ t: 'hello', protocol: 1, serverVersion: '1.2.3', panes: PANES });
+  });
+
+  it('subscribe sets interest and sends the initial screen of newly added panes only', async () => {
+    const c = await client();
+    c.send({ t: 'subscribe', live: ['%0'], preview: [] });
+    const s = await c.next('screen', (m) => m.pane === '%0');
+    expect(s).toEqual({ t: 'screen', pane: '%0', seq: 7, lines: ['hello from %0'], cursor: { x: 1, y: 2 } });
+    const [id] = [...store.interest.keys()];
+    expect(store.interest.get(id!)).toEqual({ live: ['%0'], preview: [] });
+
+    c.send({ t: 'subscribe', live: ['%1'], preview: ['%0', '%77'] });
+    await c.next('screen', (m) => m.pane === '%1');
+    await c.sync();
+    expect(c.count((m) => m.t === 'screen' && m.pane === '%0')).toBe(1); // %0 was already subscribed
+    expect(store.interest.get(id!)).toEqual({ live: ['%1'], preview: ['%0', '%77'] });
+  });
+
+  it('rejects pane ids that are not %<digits> (tmux argv safety, F8)', async () => {
+    const c = await client();
+    for (const pane of ['%0;', '%0;run-shell', 'nope', '%', '%-1', '%0 ', '%12345678901', '0']) {
+      c.send({ t: 'keys', id: `k-${pane}`, pane, keys: ['Enter'] });
+      const ack = await c.next('ack', (m) => m.id === `k-${pane}`);
+      expect(ack.ok, pane).toBe(false);
+    }
+    c.send({ t: 'subscribe', live: ['%0;'], preview: [] });
+    expect((await c.next('error')).message).toMatch(/pane ids/);
+  });
+
+  it('routes store screens only to subscribed clients; panes and events to everyone', async () => {
+    const a = await client();
+    const b = await client();
+    a.send({ t: 'subscribe', live: ['%0'], preview: [] });
+    b.send({ t: 'subscribe', live: [], preview: ['%1'] });
+    await a.next('screen', (m) => m.pane === '%0');
+    await b.next('screen', (m) => m.pane === '%1');
+
+    store.emit('screen', { pane: '%0', seq: 8, lines: ['new'] });
+    store.emit('screen', { pane: '%1', seq: 4, lines: ['$ ls'] });
+    store.emit('screen', { pane: '%9', seq: 1, lines: ['nobody'] });
+    store.emit('panes', PANES.slice(0, 1));
+    store.emit('event', { pane: '%0', kind: 'needs_input', at: 42 });
+    await a.sync();
+    await b.sync();
+
+    expect(a.msgs.filter((m) => m.t === 'screen').map((m) => m.t === 'screen' && m.seq)).toEqual([7, 8]);
+    expect(b.msgs.filter((m) => m.t === 'screen').map((m) => m.t === 'screen' && m.seq)).toEqual([3, 4]);
+    for (const c of [a, b]) {
+      expect(await c.next('panes')).toEqual({ t: 'panes', panes: PANES.slice(0, 1) });
+      expect(await c.next('event')).toEqual({ t: 'event', pane: '%0', kind: 'needs_input', at: 42 });
+    }
+  });
+
+  it('removes interest when a client disconnects', async () => {
+    const c = await client();
+    c.send({ t: 'subscribe', live: ['%0'], preview: [] });
+    await c.next('screen');
+    const [id] = [...store.interest.keys()];
+    c.ws.close();
+    await c.closed;
+    await new Promise((r) => setTimeout(r, 20));
+    expect(store.removed).toContain(id);
+    expect(store.interest.size).toBe(0);
+  });
+
+  it('ping → pong', async () => {
+    const c = await client();
+    c.send({ t: 'ping' });
+    expect(await c.next('pong')).toEqual({ t: 'pong' });
+  });
+});
+
+describe('actions', () => {
+  it('input → actions.input + exactly one ack', async () => {
+    const c = await client();
+    c.send({ t: 'input', id: 'i1', pane: '%0', text: 'hello\nworld', submit: true });
+    expect(await c.ack('i1')).toEqual({ t: 'ack', id: 'i1', ok: true });
+    await c.sync();
+    expect(actions.calls).toEqual([['input', '%0', 'hello\nworld', true]]);
+    expect(c.count((m) => m.t === 'ack')).toBe(1);
+  });
+
+  it('keys → actions.keys + ack', async () => {
+    const c = await client();
+    c.send({ t: 'keys', id: 'k1', pane: '%1', keys: ['C-c', 'Enter'] });
+    expect(await c.ack('k1')).toEqual({ t: 'ack', id: 'k1', ok: true });
+    await c.sync();
+    expect(actions.calls).toEqual([['keys', '%1', ['C-c', 'Enter']]]);
+    expect(c.count((m) => m.t === 'ack')).toBe(1);
+  });
+
+  it('setMode → ack carries ok, mode and error', async () => {
+    const c = await client();
+    c.send({ t: 'setMode', id: 'm1', pane: '%0', mode: 'plan' });
+    expect(await c.ack('m1')).toEqual({ t: 'ack', id: 'm1', ok: true, mode: 'plan' });
+    actions.setModeResult = { ok: false, mode: 'acceptEdits' as ClaudeMode, error: 'mode not reachable' };
+    c.send({ t: 'setMode', id: 'm2', pane: '%0', mode: 'auto' });
+    expect(await c.ack('m2')).toEqual({ t: 'ack', id: 'm2', ok: false, mode: 'acceptEdits', error: 'mode not reachable' });
+    await c.sync();
+    expect(actions.calls).toEqual([['setMode', '%0', 'plan'], ['setMode', '%0', 'auto']]);
+    expect(c.count((m) => m.t === 'ack')).toBe(2);
+  });
+
+  it('history → history screen then ack; lines clamped', async () => {
+    const c = await client();
+    c.send({ t: 'history', id: 'h1', pane: '%0', lines: 999999 });
+    await c.ack('h1');
+    const iScreen = c.msgs.findIndex((m) => m.t === 'screen' && m.history === true);
+    const iAck = c.msgs.findIndex((m) => m.t === 'ack' && m.id === 'h1');
+    expect(iScreen).toBeGreaterThanOrEqual(0);
+    expect(iScreen).toBeLessThan(iAck);
+    expect(c.msgs[iScreen]).toEqual({ t: 'screen', pane: '%0', seq: 7, lines: ['old 1', 'old 2', 'visible'], history: true });
+
+    c.send({ t: 'history', id: 'h2', pane: '%0', lines: 0 });
+    c.send({ t: 'history', id: 'h3', pane: '%0', lines: 12.7 });
+    await c.ack('h2');
+    await c.ack('h3');
+    expect(actions.calls).toEqual([['history', '%0', 5000], ['history', '%0', 1], ['history', '%0', 12]]);
+  });
+
+  it('action errors → ack ok:false with the message', async () => {
+    const c = await client();
+    actions.failWith = new Error("can't find pane: %0");
+    c.send({ t: 'keys', id: 'k', pane: '%0', keys: ['Enter'] });
+    expect(await c.ack('k')).toEqual({ t: 'ack', id: 'k', ok: false, error: "can't find pane: %0" });
+    c.send({ t: 'history', id: 'h', pane: '%0', lines: 10 });
+    expect(await c.ack('h')).toEqual({ t: 'ack', id: 'h', ok: false, error: "can't find pane: %0" });
+    await c.sync();
+    expect(c.count((m) => m.t === 'screen')).toBe(0);
+    expect(c.count((m) => m.t === 'ack')).toBe(2);
+  });
+
+  it('unknown pane → ack ok:false "unknown pane" without calling actions', async () => {
+    const c = await client();
+    c.send({ t: 'input', id: 'u', pane: '%99', text: 'x', submit: false });
+    expect(await c.ack('u')).toEqual({ t: 'ack', id: 'u', ok: false, error: 'unknown pane' });
+    expect(actions.calls).toEqual([]);
+  });
+});
+
+describe('validation', () => {
+  it('invalid JSON and non-objects → error, socket stays open', async () => {
+    const c = await client();
+    c.send('{not json');
+    c.send('[1,2]');
+    c.send('null');
+    c.send({ t: 'bogus' });
+    c.send({ live: [] });
+    await c.sync();
+    const errors = c.msgs.filter((m) => m.t === 'error');
+    expect(errors).toHaveLength(5);
+    expect(errors[0]).toEqual({ t: 'error', message: 'invalid JSON' });
+    expect(c.ws.readyState).toBe(WebSocket.OPEN);
+  });
+
+  it('malformed message with an id → exactly one ack ok:false, no action', async () => {
+    const c = await client();
+    c.send({ t: 'keys', id: 'bad-key', pane: '%0', keys: ['rm -rf'] });
+    c.send({ t: 'keys', id: 'empty', pane: '%0', keys: [] });
+    c.send({ t: 'input', id: 'big', pane: '%0', text: 'é'.repeat(33 * 1024), submit: false }); // > 64 KiB in UTF-8
+    c.send({ t: 'input', id: 'nosubmit', pane: '%0', text: 'x' });
+    c.send({ t: 'setMode', id: 'mode', pane: '%0', mode: 'bypassPermissions' });
+    c.send({ t: 'history', id: 'hist', pane: '%0', lines: '10' });
+    c.send({ t: 'input', id: 'pane', pane: 3, text: 'x', submit: false });
+    for (const id of ['bad-key', 'empty', 'big', 'nosubmit', 'mode', 'hist', 'pane']) {
+      const a = await c.ack(id);
+      expect(a.ok, id).toBe(false);
+      expect(a.error, id).toBeTruthy();
+    }
+    await c.sync();
+    expect(c.count((m) => m.t === 'ack')).toBe(7);
+    expect(c.count((m) => m.t === 'error')).toBe(0);
+    expect(actions.calls).toEqual([]);
+  });
+
+  it('missing/invalid id → error', async () => {
+    const c = await client();
+    c.send({ t: 'input', pane: '%0', text: 'x', submit: false });
+    c.send({ t: 'keys', id: 5, pane: '%0', keys: ['Enter'] });
+    await c.sync();
+    expect(c.count((m) => m.t === 'error')).toBe(2);
+    expect(actions.calls).toEqual([]);
+  });
+
+  it('bad subscribe → error', async () => {
+    const c = await client();
+    c.send({ t: 'subscribe', live: '%0', preview: [] });
+    c.send({ t: 'subscribe', live: [1], preview: [] });
+    c.send({ t: 'subscribe', live: [] });
+    await c.sync();
+    expect(c.count((m) => m.t === 'error')).toBe(3);
+    expect(store.interest.size).toBe(0);
+  });
+
+  it('text at exactly MAX_INPUT_BYTES is accepted', () => {
+    const r = parseClientMessage(JSON.stringify({ t: 'input', id: 'a', pane: '%0', text: 'x'.repeat(64 * 1024), submit: false }));
+    expect(r.ok).toBe(true);
+    const r2 = parseClientMessage(JSON.stringify({ t: 'input', id: 'a', pane: '%0', text: 'x'.repeat(64 * 1024 + 1), submit: false }));
+    expect(r2).toMatchObject({ ok: false, id: 'a' });
+  });
+});
+
+describe('heartbeat', () => {
+  it('terminates a client that sends nothing within the idle timeout', async () => {
+    await srv.close();
+    await startServer({ idleTimeoutMs: 150, sweepIntervalMs: 25 });
+    const quiet = await client();
+    const chatty = await client();
+    const pinger = setInterval(() => chatty.send({ t: 'ping' }), 40);
+    try {
+      await quiet.closed;
+      expect(chatty.ws.readyState).toBe(WebSocket.OPEN);
+    } finally {
+      clearInterval(pinger);
+    }
+  });
+});
+
+describe('send buffer limit (SECURITY-REVIEW F13)', () => {
+  it('drops a client that stops reading instead of buffering replies without bound', async () => {
+    await srv.close();
+    await startServer({ maxBufferedBytes: 2 * 1024 * 1024 });
+    actions.history_ = { lines: Array.from({ length: 2000 }, (_, i) => `${i} ${'x'.repeat(250)}`) }; // ~0.5 MB a reply
+    const c = await client();
+    await c.next('hello');
+    const sock = (c.ws as unknown as { _socket: { pause(): void; resume(): void } })._socket;
+    sock.pause();
+    for (let i = 0; i < 60; i++) c.send({ t: 'history', id: `h${i}`, pane: '%1', lines: 2000 });
+    // The server can't drain to a paused reader; once its buffer passes 2 MiB it terminates the socket.
+    await new Promise((r) => setTimeout(r, 1000));
+    sock.resume();
+    const code = await Promise.race([c.closed, new Promise<string>((r) => setTimeout(() => r('still open'), 3000))]);
+    expect(code).toBe(1006);
+    expect(c.count((m) => m.t === 'screen' && m.history === true)).toBeLessThan(60);
+  });
+
+  it('a client that keeps reading gets every reply', async () => {
+    actions.history_ = { lines: Array.from({ length: 2000 }, (_, i) => `${i} ${'x'.repeat(250)}`) };
+    const c = await client();
+    for (let i = 0; i < 20; i++) c.send({ t: 'history', id: `h${i}`, pane: '%1', lines: 2000 });
+    for (let i = 0; i < 20; i++) expect((await c.ack(`h${i}`)).ok).toBe(true);
+  });
+});
+
+describe('sessions on the socket (SECURITY-REVIEW F6, PROTOCOL.md P3)', () => {
+  it('logout closes that session\'s sockets with 4401 and leaves other sessions open', async () => {
+    const other = auth.cookie(false).split(';')[0]!;
+    const a1 = await client();
+    const a2 = await client();
+    const b = await connect({ cookie: other, origin: `http://127.0.0.1:${port}` });
+    for (const c of [a1, a2, b]) await c.next('hello');
+    const r = await fetch(`http://127.0.0.1:${port}/api/logout`, { method: 'POST', headers: { cookie, origin: `http://127.0.0.1:${port}` } });
+    expect(r.status).toBe(204);
+    expect(await a1.closed).toBe(4401);
+    expect(await a2.closed).toBe(4401);
+    await b.sync(); // still open and answering
+    expect(await upgradeStatus(goodHeaders())).toBe(401); // the ended session can't reconnect
+  });
+
+  it('messages still in flight from a signed-out socket are not acted on', async () => {
+    const c = await client();
+    await c.next('hello');
+    auth.logout(cookie);
+    c.send({ t: 'input', id: 'late', pane: '%1', text: 'echo late', submit: true });
+    expect(await c.closed).toBe(4401);
+    expect(actions.calls.filter((x) => x[0] === 'input')).toHaveLength(0);
+  });
+
+  it('an idle-expired session closes its socket with 4401 on the next message', async () => {
+    await srv.close();
+    let t = Date.now();
+    const clockAuth = createAuth({ token: TOKEN, now: () => t, sessionIdleMs: 5 * 60_000 });
+    await startServer({}, { auth: clockAuth });
+    const c = await client();
+    await c.next('hello');
+    t += 10 * 60_000; // past the idle limit; the socket's next message notices
+    const realNow = Date.now;
+    Date.now = () => realNow() + 2 * 60_000; // make the server's touch throttle due
+    try {
+      c.send({ t: 'ping' });
+      expect(await c.closed).toBe(4401);
+    } finally {
+      Date.now = realNow;
+    }
+  });
+});
