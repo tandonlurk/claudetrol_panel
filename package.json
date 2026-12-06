@@ -2,6 +2,12 @@
   "name": "claudetrol-panel",
   "version": "0.1.0",
   "private": true,
+  "description": "Control Claude Code sessions in tmux from your phone",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tandonlurk/claudetrol_panel.git"
+  },
   "type": "module",
   "workspaces": [
     "shared",

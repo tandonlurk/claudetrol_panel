@@ -4,22 +4,22 @@ A phone control panel for Claude Code sessions (and shells) running in tmux pane
 
 Requires Node 22.12+ and tmux 3.0+ (the pane list uses tmux's regex `s///` format modifier); `--tunnel` also needs `cloudflared`.
 
-## Layout and ownership
-Two groups build in parallel. **Edit only the directories your group owns.**
+## Layout
+| Path | What |
+|---|---|
+| `shared/src/protocol.ts` | The WebSocket contract between `server/` and `web/`. A change needs both sides and a note in `docs/PROTOCOL.md`. |
+| `docs/PROTOCOL.md` | Protocol semantics the types can't express; append new sections at the end |
+| `server/` | tmux bridge, status parser, poller, HTTP/WS, auth, tunnel, actions, hook ingest |
+| `hooks/`, `scripts/` | Claude Code hook script, the `hooks:install` script |
+| `web/` | Vite + React + TS app (`ansi_up` for ANSI → HTML) |
 
-| Path | Owner | What |
-|---|---|---|
-| `shared/src/protocol.ts` | frozen | The WebSocket contract. Propose changes in `docs/PROTOCOL.md` → "Proposed changes". |
-| `docs/PROTOCOL.md` | both (append only) | Protocol semantics |
-| `server/` | Group A (backend) | tmux bridge, status parser, poller, HTTP/WS, auth, tunnel, actions, hook ingest |
-| `hooks/`, `scripts/` | Group A | Claude Code hook script, the `hooks:install` script |
-| `web/` | Group B (frontend) | Vite + React + TS app (`ansi_up` for ANSI → HTML) |
+When several agents work in this checkout at once, each one edits only the files its task names.
 
 The internal server interfaces are in `server/src/types.ts`, and the on-disk config helpers are in `server/src/config.ts`.
 
 ## Rules
 - **Never send input to the user's real tmux server in automated tests or verification.** The real server is the default socket, and one of its panes is a live Claude session. Typing into it corrupts that session. Always use an isolated tmux server: `tmux -L ct-test …`, with `--socket ct-test` on the Claudetrol server. Read-only `list-panes` and `capture-pane` on the real server are fine.
-- **Dependencies are already installed. Do not run `npm install`.** The two groups share one `node_modules` and lockfile, and installs running at the same time corrupt them. If you truly need a package, stop and ask the user.
+- **Dependencies are already installed. Do not run `npm install`.** Agents working here in parallel share one `node_modules` and lockfile, and installs running at the same time corrupt them. If you truly need a package, stop and ask the user.
 - Don't commit unless the user asks.
 - Ports: the server on `7777`, the Vite dev server on `5173`.
 - Server modules use `execFile` for tmux, never a shell string.
