@@ -6,3 +6,6 @@ dist/
 .DS_Store
 coverage/
 *.tsbuildinfo
+
+# Local multi-agent coordination notes
+docs/WORKBOARD.md

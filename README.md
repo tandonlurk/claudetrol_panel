@@ -1,0 +1,103 @@
+# Claudetrol Panel
+
+Control your [Claude Code](https://claude.com/claude-code) sessions, and the shells around them, from your phone.
+
+Claudetrol mirrors every pane of your tmux server to a mobile web app. You can see which Claude sessions are working, which ones are waiting for you, and which ones hit an error. Tap a pane to read its screen, answer a permission prompt, switch modes or type a reply. Your Mac stays the only place anything runs: the phone gets a view of the panes and a keyboard.
+
+<p align="center">
+  <img src="docs/images/dashboard.png" width="260" alt="Dashboard: one Claude pane needs input (yellow), one is working (green), plus two shells">
+  &nbsp;
+  <img src="docs/images/pane.png" width="260" alt="A Claude pane waiting on a permission prompt, with mode buttons, quick keys and a reply box">
+</p>
+<p align="center">
+  <img src="docs/images/layout.png" width="540" alt="Layout view: the tmux window's 2×2 pane arrangement as colored squares">
+</p>
+
+<sub>Screenshots are from the built-in demo mode (`?mock=1`), not a real session.</sub>
+
+## What you get
+- **A dashboard of every pane** with a live preview. Panes that need input come first.
+- **Status colors.** Green is working, yellow is waiting for you (a permission prompt or a question), red is an interrupted turn, a usage limit or an API error. The header counts each one.
+- **A full terminal view per pane**, updated about five times a second. Pull down at the top to load scrollback.
+- **Quick keys** for what Claude asks most: Esc, Shift+Tab, arrows, Enter, 1/2/3 and Ctrl+C.
+- **A mode switch**: Default, Accept edits, Plan and Auto.
+- **A reply box** for typing or dictating, with any phone keyboard. Sending several lines to a shell asks first, since a shell may run each line as it arrives.
+- **A layout view** that draws the tmux window's real pane arrangement as colored squares. You can give each pane its own symbol and border style.
+- **Attention signals** when a pane starts waiting: a screen flash, a count in the page title, and vibration and an app badge where the browser supports them.
+
+## How it works
+```
+phone ──https──▶ Cloudflare quick tunnel ──▶ Claudetrol server (127.0.0.1:7777) ──▶ tmux
+                                                     ▲
+                       Claude Code hooks (optional) ─┘ Unix socket, never TCP
+```
+A small Node server reads each pane with `tmux capture-pane` and types into it with `tmux send-keys`. Claude's state (working, needs input, mode) comes from reading the screen. If you install the optional hooks, Claude Code reports it directly. The phone app talks to the server over one WebSocket.
+
+## Requirements
+- macOS. It's built and tested there; Linux should work but hasn't been tried.
+- Node 22.12 or later
+- tmux 3.0 or later, with your Claude Code sessions running in its panes
+- [`cloudflared`](https://github.com/cloudflare/cloudflared) for phone access (`brew install cloudflared`). No Cloudflare account is needed.
+
+## Quick start
+```bash
+git clone https://github.com/tandonlurk/claudetrol_panel.git
+cd claudetrol_panel
+npm install
+npm run build
+npm run tunnel
+```
+Once the tunnel is up, the terminal shows a QR code. Scan it with your phone's camera. Each sign-in link works once, within 10 minutes. To print a fresh one, run `kill -USR1 <pid>` with the pid the server printed.
+
+The tunnel's address changes every time the server restarts, so scan a new code after each restart.
+
+**On this Mac only:** `npm start` serves the app on `http://127.0.0.1:7777` without a tunnel and prints a local sign-in link.
+
+**Just looking:** `npm run dev:web`, then open `http://localhost:5173/?mock=1`. That's the demo from the screenshots, with simulated panes and no tmux or server.
+
+## Options
+| Flag | What it does |
+|---|---|
+| `--tunnel` | Start a Cloudflare quick tunnel and print a QR code (`npm run tunnel`) |
+| `--local-link` | With `--tunnel`, also print a sign-in link for this Mac |
+| `--port <n>` | Port to listen on (default 7777) |
+| `--socket <name>` | Mirror an isolated tmux server (`tmux -L <name>`) instead of your default one |
+| `--rotate-token` | Make a new access token, which signs out every device |
+| `--host <addr>` | Address to bind (default `127.0.0.1`). Anything else exposes terminal control to your network. |
+
+Pass flags after `--`, for example `npm start -- --port 7800`.
+
+## Optional: Claude Code hooks
+```bash
+npm run hooks:install                   # add the hooks
+npm run hooks:install -- --dry-run      # print the resulting settings.json, change nothing
+npm run hooks:install -- --uninstall    # remove them
+```
+The installer adds a hook for `SessionStart`, `UserPromptSubmit`, `Notification`, `Stop` and `SessionEnd` to `~/.claude/settings.json`. It backs the file up first and keeps the five newest backups. Claude Code then reports when a turn starts and ends and when it's waiting for you, so the status is right even when the screen is ambiguous.
+
+The hook script only talks to a Unix socket in `~/.config/claudetrol/`, and only when Claudetrol is running. It never uses the network. It always exits successfully, so it can't block or break Claude. Re-run the installer after pulling changes to `hooks/`.
+
+## Security
+Signing in gives the phone the power to type into your terminals, which amounts to a shell on your Mac. Claudetrol is built around that:
+- The server listens on `127.0.0.1` only. The tunnel is the only way in from outside.
+- The tunnel URL is random, but treat it as public. Everything except the static app needs a session. Sessions come from a one-time sign-in code (the QR code) or the access token in `~/.config/claudetrol/token`.
+- Wrong codes, tokens and cookies are rate limited: 10 failures a minute per IP.
+- Cookies are HttpOnly and SameSite=Lax. WebSocket upgrades must come from the same origin. Requests for unknown hosts are refused, and every response carries a strict Content Security Policy.
+- Sign out from the app's footer. `--rotate-token` signs out every device.
+- Control characters are stripped from typed text, and terminal hyperlinks are shown as plain text.
+
+The design went through a security review, in [`docs/SECURITY-REVIEW.md`](docs/SECURITY-REVIEW.md). Known limitations and how to report a vulnerability are in [`SECURITY.md`](SECURITY.md).
+
+## Development
+```bash
+npm run dev:server     # server with reload (add `-- --socket ct-test` for an isolated tmux)
+npm run dev:web        # Vite on :5173, proxying to the server on :7777
+npm test               # server and web tests; integration tests use their own tmux server
+npm run typecheck
+```
+[`AGENTS.md`](AGENTS.md) has the repo layout, the safe end-to-end test recipe and the rules for coding agents working in this repo. [`docs/PROTOCOL.md`](docs/PROTOCOL.md) and [`shared/src/protocol.ts`](shared/src/protocol.ts) define the WebSocket protocol.
+
+## License
+[MIT](LICENSE)
+
+Claudetrol is an independent project. It isn't affiliated with or endorsed by Anthropic. Claude is a trademark of Anthropic.
