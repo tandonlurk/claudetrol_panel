@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { sanitizeDecor, sanitizeDecorMap, sanitizeSymbol } from '../src/lib/decor';
+import { adoptDecor, decorFor, sanitizeDecor, sanitizeDecorMap, sanitizeSymbol } from '../src/lib/decor';
 
 describe('sanitizeSymbol', () => {
   it('trims', () => expect(sanitizeSymbol('  ★ ')).toBe('★'));
@@ -18,6 +18,10 @@ describe('sanitizeSymbol', () => {
   it('keeps at most three graphemes', () => {
     expect(sanitizeSymbol('abcdef')).toBe('abc');
     expect(sanitizeSymbol('🔥🚀🧪🐛')).toBe('🔥🚀🧪');
+  });
+  it('drops bidi controls (F38)', () => {
+    expect(sanitizeSymbol('\u202Ea\u200Eb\u2066\u061C')).toBe('ab');
+    expect(sanitizeSymbol('\u202E\u2069')).toBe('');
   });
   it('keeps variation selectors', () => expect(sanitizeSymbol('✳️')).toBe('✳️'));
   it('caps UTF-16 units at 16', () => {
@@ -68,5 +72,51 @@ describe('sanitizeDecor', () => {
   it('is undefined when nothing is left', () => {
     expect(sanitizeDecor({ symbol: '', border: 'solid2' })).toBeUndefined();
     expect(sanitizeDecor({ border: 'solid' })).toEqual({ border: 'solid' });
+  });
+});
+
+describe('decor follows the pane, not just the target (F35)', () => {
+  const stored = () => sanitizeDecorMap({ '0:1.3': { symbol: '★', pane: '%5' } });
+
+  it('shows on the pane it was given to', () => {
+    expect(decorFor(stored(), { id: '%5', target: '0:1.3' })).toEqual({ symbol: '★', pane: '%5' });
+  });
+
+  it('does not show on another pane that takes the target', () => {
+    expect(decorFor(stored(), { id: '%6', target: '0:1.3' })).toBeUndefined();
+  });
+
+  it('does not show on the same pane at a new target, and comes back with it', () => {
+    expect(decorFor(stored(), { id: '%5', target: '0:1.2' })).toBeUndefined();
+    expect(decorFor(stored(), { id: '%5', target: '0:1.3' })?.symbol).toBe('★');
+  });
+
+  it('ignores targets that name Object properties', () => {
+    expect(decorFor({}, { id: '%1', target: 'constructor' })).toBeUndefined();
+    expect(adoptDecor({}, [{ id: '%1', target: 'constructor' }])).toEqual({});
+  });
+
+  it('keeps only a well-formed pane id, and only beside something to show', () => {
+    expect(sanitizeDecor({ symbol: 'x', pane: '%12' })).toEqual({ symbol: 'x', pane: '%12' });
+    for (const pane of [5, '12', '%x', '%1; ', null]) expect(sanitizeDecor({ symbol: 'x', pane })).toEqual({ symbol: 'x' });
+    expect(sanitizeDecor({ pane: '%12' })).toBeUndefined();
+  });
+
+  it('binds an entry stored without a pane id to the pane at its target, once', () => {
+    const old = sanitizeDecorMap({ '0:1.3': { symbol: '★' }, '9:0.0': { border: 'dashed' } });
+    expect(decorFor(old, { id: '%5', target: '0:1.3' })).toBeUndefined();
+    const bound = adoptDecor(old, [{ id: '%5', target: '0:1.3' }]);
+    expect(bound).toEqual({ '0:1.3': { symbol: '★', pane: '%5' }, '9:0.0': { border: 'dashed' } });
+    expect(old['0:1.3']).toEqual({ symbol: '★' });
+    // Another pane takes the target later: nothing is rebound.
+    expect(adoptDecor(bound, [{ id: '%6', target: '0:1.3' }])).toBe(bound);
+    // The entry whose target had no pane waits for one.
+    expect(adoptDecor(bound, [{ id: '%7', target: '9:0.0' }])['9:0.0']).toEqual({ border: 'dashed', pane: '%7' });
+  });
+
+  it('returns the same map when there is nothing to bind', () => {
+    const map = stored();
+    expect(adoptDecor(map, [])).toBe(map);
+    expect(adoptDecor(map, [{ id: '%9', target: '0:1.3' }])).toBe(map);
   });
 });

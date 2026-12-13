@@ -4,7 +4,7 @@ import { EventEmitter } from 'node:events';
 import { hostname } from 'node:os';
 import { basename } from 'node:path';
 import type { PaneEventKind } from '@claudetrol/shared';
-import { detectKind, parseStatus, stripAnsi, titleLooksLikeClaude } from './status.js';
+import { detectKind, isOtherAgent, parseStatus, stripAnsi, titleLooksLikeClaude } from './status.js';
 import type {
   ClaudeMode, ClaudeState, HookEvent, PaneEvent, PaneId, PaneInfo, PaneKind, PaneStore, PaneStoreOptions,
   RawPane, ScreenSnapshot, ScreenStatus, TmuxClient,
@@ -144,7 +144,8 @@ class PaneStoreImpl extends EventEmitter implements PaneStore {
       if (c.live.has(id)) rate = Math.min(rate, this.iv.live);
       else if (c.preview.has(id)) rate = Math.min(rate, this.iv.preview);
     }
-    if (rate === Infinity && (this.kindOf(rec) === 'claude' || titleLooksLikeClaude(rec.raw.title))) {
+    const claudeTitle = titleLooksLikeClaude(rec.raw.title) && !isOtherAgent(rec.raw.command);
+    if (rate === Infinity && (this.kindOf(rec) === 'claude' || claudeTitle)) {
       rate = this.iv.background;
     }
     return rate;
@@ -255,6 +256,8 @@ class PaneStoreImpl extends EventEmitter implements PaneStore {
   // ---------- status merge ----------
 
   private kindOf(rec: PaneRec): PaneKind {
+    // Keys go to the foreground program. A Claude it started (hooks) or text on its screen doesn't change that.
+    if (isOtherAgent(rec.raw.command)) return rec.baseKind;
     if (rec.baseKind === 'claude') return 'claude';
     if (this.hooks.get(rec.raw.id)?.active) return 'claude';
     if (rec.status?.looksLikeClaude) return 'claude';
@@ -432,8 +435,9 @@ class PaneStoreImpl extends EventEmitter implements PaneStore {
       cols: r.cols,
       rows: r.rows,
       active: r.active,
-      left: r.left,
-      top: r.top,
+      // In a zoomed window one pane covers the others, whose positions are still those of the hidden layout, so
+      // the rectangles would overlap. Without positions the web app draws the window's panes as a grid (F36).
+      ...(r.zoomed ? {} : { left: r.left, top: r.top }),
       windowActive: r.windowActive,
     };
     if (kind === 'claude') {

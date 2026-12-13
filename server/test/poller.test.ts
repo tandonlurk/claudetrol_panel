@@ -56,7 +56,7 @@ class FakeTmux implements TmuxClient {
 
 function raw(id: string, index: number, command: string, title: string, cwd = '/Users/x/project'): RawPane {
   return { id, session: '0', window: 1, index, title, cwd, command, pid: 100 + index, cols: 100, rows: 30, active: index === 1,
-    left: 0, top: index === 1 ? 0 : 15, windowActive: true };
+    left: 0, top: index === 1 ? 0 : 15, windowActive: true, zoomed: false };
 }
 
 // ---------- helpers ----------
@@ -448,6 +448,71 @@ describe('pane positions (P9)', () => {
     h.tmux.panes[0] = { ...h.tmux.panes[0], left: 0, windowActive: true };
     await waitFor(() => h.pane('%0')?.left === 0);
     expect(h.pane('%0')).toMatchObject({ left: 0, top: 12, windowActive: true });
+  });
+});
+
+describe('zoomed window (F36)', () => {
+  it('leaves out left and top for every pane of the zoomed window, and brings them back', async () => {
+    const h = await setup((t) => {
+      twoPanes(t);
+      const other = { ...raw('%3', 1, 'zsh', hostname()), window: 2 };
+      t.panes = [...t.panes.map((p) => ({ ...p, zoomed: true })), other];
+    });
+    for (const id of ['%0', '%2']) {
+      expect(h.pane(id)).not.toHaveProperty('left');
+      expect(h.pane(id)).not.toHaveProperty('top');
+      expect(h.pane(id)).toMatchObject({ cols: 100, rows: 30, windowActive: true });
+    }
+    expect(h.pane('%3')).toMatchObject({ left: 0, top: 0 });
+    h.tmux.panes = h.tmux.panes.map((p) => ({ ...p, zoomed: false }));
+    await waitFor(() => h.pane('%2')?.top === 15);
+    expect(h.pane('%0')).toMatchObject({ left: 0, top: 0 });
+  });
+});
+
+describe('Codex panes', () => {
+  const codex = ['  >_ OpenAI Codex', '', '› Type a message', '', '  ? for shortcuts'];
+
+  it('is never claude for a codex command: not by title, screen or hooks', async () => {
+    const h = await setup((t) => {
+      t.panes = [raw('%1', 1, 'codex', '⠐ demo')];
+      t.set('%1', idle()); // even a screen that reads as Claude
+    });
+    h.store.setInterest('c1', ['%1'], []);
+    await waitFor(() => h.store.getScreen('%1') !== undefined);
+    h.store.applyHook(hook('%1', 'SessionStart', { sessionId: 's1' }));
+    h.store.applyHook(hook('%1', 'Notification', { message: 'Claude needs your permission to use Bash' }));
+    await sleep(80);
+    expect(h.pane('%1')?.kind).toBe('other');
+    expect(h.pane('%1')).not.toHaveProperty('claude');
+    expect(h.events.filter((e) => e.kind === 'needs_input')).toEqual([]);
+  });
+
+  it('a Codex screen does not make a node pane claude', async () => {
+    const h = await setup((t) => {
+      t.panes = [raw('%1', 1, 'node', 'host')];
+      t.set('%1', codex);
+    });
+    h.store.setInterest('c1', ['%1'], []);
+    await waitFor(() => h.store.getScreen('%1') !== undefined);
+    await sleep(80);
+    expect(h.pane('%1')?.kind).toBe('other');
+  });
+
+  it('Claude in the same pane before and after codex is still claude', async () => {
+    const h = await setup((t) => {
+      t.panes = [raw('%1', 1, 'zsh', 'host')];
+      t.set('%1', idle());
+    });
+    h.store.setInterest('c1', ['%1'], []);
+    await waitFor(() => h.pane('%1')?.kind === 'claude'); // started inside a shell
+    h.tmux.panes[0] = { ...h.tmux.panes[0]!, command: 'codex' };
+    h.tmux.set('%1', codex);
+    await waitFor(() => h.pane('%1')?.kind === 'other');
+    h.tmux.panes[0] = { ...h.tmux.panes[0]!, command: '2_1_346' };
+    h.tmux.set('%1', idle());
+    await waitFor(() => h.pane('%1')?.claude?.mode === 'auto');
+    expect(h.pane('%1')?.kind).toBe('claude');
   });
 });
 

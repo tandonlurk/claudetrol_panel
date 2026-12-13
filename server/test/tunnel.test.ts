@@ -95,6 +95,75 @@ describe('startTunnel (fake cloudflared)', () => {
       .rejects.toThrow(/exited \(code 1\) before printing a tunnel URL:\n.*api\.trycloudflare\.com/);
   });
 
+  const alive = (pid: number): boolean => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  const gone = async (pid: number): Promise<boolean> => {
+    for (let i = 0; i < 200 && alive(pid); i++) await new Promise((r) => setTimeout(r, 20));
+    return !alive(pid);
+  };
+  /** A fake that writes its pid to `pidFile`, then runs `body`. */
+  const withPid = (name: string, body: string): { fake: string; pid: () => Promise<number> } => {
+    const pidFile = join(dir, `${name}.pid`);
+    const fake = script(`${name}.mjs`, `
+      import { writeFileSync } from 'node:fs';
+      ${body}
+      writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+    `);
+    return {
+      fake,
+      pid: async () => {
+        for (let i = 0; i < 500; i++) {
+          try { const n = Number(readFileSync(pidFile, 'utf8')); if (n > 0) return n; } catch { /* not yet */ }
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        throw new Error('the fake never started');
+      },
+    };
+  };
+
+  it('reports how cloudflared exited once the tunnel was up', async () => {
+    const { fake, pid } = withPid('dies', `
+      process.stderr.write('INF https://short-lived.trycloudflare.com\\nERR lost the edge\\n');
+      setInterval(() => {}, 1000);
+    `);
+    const listeners = process.listenerCount('exit');
+    const t = await startTunnel(1, { bin: process.execPath, binArgs: [fake], timeoutMs: 5000 });
+    process.kill(await pid(), 'SIGKILL');
+    const exit = await t.exited;
+    expect(exit.status).toBe('SIGKILL');
+    expect(exit.output).toContain('ERR lost the edge');
+    expect(process.listenerCount('exit')).toBe(listeners);
+  });
+
+  it('aborting while starting kills cloudflared and rejects', async () => {
+    const { fake, pid } = withPid('hang', 'setInterval(() => {}, 1000);');
+    const abort = new AbortController();
+    const started = startTunnel(1, { bin: process.execPath, binArgs: [fake], signal: abort.signal });
+    const failed = expect(started).rejects.toThrow(/cancelled/);
+    const child = await pid();
+    abort.abort();
+    await failed;
+    expect(await gone(child)).toBe(true);
+  });
+
+  it('does not run cloudflared at all if already aborted', async () => {
+    const abort = new AbortController();
+    abort.abort();
+    // A missing binary would reject with "not installed" if it were spawned.
+    await expect(startTunnel(1, { bin: join(dir, 'no-such-cloudflared'), signal: abort.signal }))
+      .rejects.toThrow(/cancelled/);
+  });
+
+  it('SIGKILLs a cloudflared that ignores SIGTERM after being given up on', async () => {
+    const { fake, pid } = withPid('stubborn', `process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);`);
+    const abort = new AbortController();
+    const started = startTunnel(1, { bin: process.execPath, binArgs: [fake], signal: abort.signal, killGraceMs: 100 });
+    const failed = expect(started).rejects.toThrow(/cancelled/);
+    const child = await pid();
+    abort.abort();
+    await failed;
+    expect(await gone(child)).toBe(true);
+  });
+
   it('rejects after the timeout', async () => {
     const fake = script('slow.mjs', `process.stderr.write('INF starting\\n'); setInterval(() => {}, 1000);`);
     await expect(startTunnel(1, { bin: process.execPath, binArgs: [fake], timeoutMs: 300 }))

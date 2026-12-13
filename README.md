@@ -49,7 +49,7 @@ npm run tunnel
 ```
 Once the tunnel is up, the terminal shows a QR code. Scan it with your phone's camera. Each sign-in link works once, within 10 minutes. To print a fresh one, run `kill -USR1 <pid>` with the pid the server printed.
 
-The tunnel's address changes every time the server restarts, so scan a new code after each restart.
+The tunnel's address changes every time the server restarts, so scan a new code after each restart. If `cloudflared` exits, Claudetrol restarts it and prints a new link and QR code in the Mac's terminal. That is a new address too, so your phone can't reconnect until you've seen it.
 
 **On this Mac only:** `npm start` serves the app on `http://127.0.0.1:7777` without a tunnel and prints a local sign-in link.
 

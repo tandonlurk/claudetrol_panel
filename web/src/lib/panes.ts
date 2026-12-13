@@ -49,6 +49,14 @@ const ALERT_LABELS: Record<ClaudeAlertKind, string> = {
 };
 
 /**
+ * `labels[key]` for the table's own keys only. The key is the server's: `__proto__` or `constructor`
+ * would find an object or a function on a plain object, and React can't render one (F37).
+ */
+export function labelFor(labels: Readonly<Record<string, string>>, key: string, fallback: string): string {
+  return Object.hasOwn(labels, key) ? labels[key] : fallback;
+}
+
+/**
  * The alert the UI shows (red), if any. A working pane's alert is stale. A pane that waits for input
  * shows that instead (F31): text above an ordinary permission dialog can read like a limit message,
  * and a dialog needs an answer whatever its alert says.
@@ -66,7 +74,7 @@ export function paneStatus(pane: Pick<PaneInfo, 'kind' | 'command' | 'claude'>):
   if (pane.kind === 'claude') {
     if (needsInput(pane)) return { tone: 'needs', label: 'needs input' };
     const alert = paneAlert(pane);
-    if (alert) return { tone: 'error', label: ALERT_LABELS[alert.kind] ?? 'error' };
+    if (alert) return { tone: 'error', label: labelFor(ALERT_LABELS, alert.kind, 'error') };
     switch (pane.claude?.state) {
       case 'working': return { tone: 'working', label: 'working' };
       case 'idle': return { tone: 'idle', label: 'idle' };
@@ -91,7 +99,7 @@ const MODE_LABELS: Record<ClaudeMode, string> = {
 
 /** Short chip label; '' for unknown. */
 export function modeLabel(mode: ClaudeMode | undefined): string {
-  return mode ? MODE_LABELS[mode] ?? '' : '';
+  return mode ? labelFor(MODE_LABELS, mode, '') : '';
 }
 
 /** needs input (yellow) first, then errors (red), then the rest in server order (stable). */

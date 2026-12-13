@@ -7,6 +7,7 @@ import {
 import type {
   AckEntry, CommandType, ConnState, PaneHistory, PaneScreen, Sent, Store, StoreState,
 } from '../contracts';
+import { cleanPane, stripBidi } from '../lib/bidi';
 import { defaultTransport, SOCKET_OPEN, type LogoutResult, type SocketLike, type Transport } from './transport';
 
 const PING_MS = 20_000;
@@ -141,7 +142,8 @@ export function createStore(): StoreImpl {
     if (conn !== state.conn) setState({ ...state, conn });
   }
 
-  function withPanes(s: StoreState, panes: PaneInfo[]): StoreState {
+  function withPanes(s: StoreState, received: PaneInfo[]): StoreState {
+    const panes = received.map(cleanPane);
     const ids = new Set(panes.map((p) => p.id));
     for (const id of [...lastSeq.keys()]) if (!ids.has(id)) lastSeq.delete(id);
     return { ...s, panes, screens: prune(s.screens, ids), history: prune(s.history, ids) };
@@ -391,12 +393,15 @@ export function createStore(): StoreImpl {
         if (Array.isArray(msg.panes)) setState(withPanes(state, msg.panes));
         return;
       case 'screen': return onScreen(msg);
-      case 'event':
+      case 'event': {
+        const ev = typeof msg.message === 'string' ? { ...msg, message: stripBidi(msg.message) } : msg;
         for (const l of [...eventListeners]) {
-          try { l(msg); } catch (err) { console.error('[claudetrol] event listener failed', err); }
+          try { l(ev); } catch (err) { console.error('[claudetrol] event listener failed', err); }
         }
         return;
-      case 'ack': return settle(msg.id, msg.ok === true, msg.error, msg.mode);
+      }
+      case 'ack':
+        return settle(msg.id, msg.ok === true, typeof msg.error === 'string' ? stripBidi(msg.error) : msg.error, msg.mode);
       case 'error':
         console.warn('[claudetrol] server error:', msg.message);
         return;

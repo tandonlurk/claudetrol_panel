@@ -1,8 +1,8 @@
 // Round 3: status tones (green working / yellow needs input / red error), header counts, dashboard order,
 // and the mock's alert scenario.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ClaudeAlert, ClaudeState, PaneInfo, ServerMsg } from '@claudetrol/shared';
-import { paneAlert, paneStatus, sortForDashboard, summarize } from '../src/lib/panes';
+import type { ClaudeAlert, ClaudeMode, ClaudeState, PaneInfo, ServerMsg } from '@claudetrol/shared';
+import { modeLabel, paneAlert, paneStatus, sortForDashboard, summarize } from '../src/lib/panes';
 import { MockServer, type MockConn, type Peer } from '../src/mock/server';
 
 const alert = (kind: ClaudeAlert['kind'] = 'limit'): ClaudeAlert => ({ kind, text: 'x' });
@@ -40,6 +40,14 @@ describe('paneStatus', () => {
     const p = claude('working', alert('limit'));
     expect(paneAlert(p)).toBeUndefined();
     expect(paneStatus(p)).toEqual({ tone: 'working', label: 'working' });
+  });
+
+  it('gives an alert kind or mode that names an Object property the fallback label (F37)', () => {
+    for (const name of ['__proto__', 'constructor', 'toString']) {
+      const bad = claude('idle', alert(name as ClaudeAlert['kind']));
+      expect(paneStatus(bad)).toEqual({ tone: 'error', label: 'error' });
+      expect(modeLabel(name as ClaudeMode)).toBe('');
+    }
   });
 
   it('keeps shells and other panes neutral', () => {

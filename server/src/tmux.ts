@@ -10,7 +10,7 @@ const SEP = '\x1f';
 /** tmux prints these as `%N`, numbers and flags, so nothing in a pane can choose their bytes. */
 const FIXED = [
   'pane_id', 'window_index', 'pane_index', 'pane_pid', 'pane_width', 'pane_height', 'pane_active',
-  'pane_left', 'pane_top', 'window_active',
+  'pane_left', 'pane_top', 'window_active', 'window_zoomed_flag',
 ];
 /**
  * Free text. A directory name can hold any byte but NUL, and tmux 3.7 passes a cwd through as is (it blanks
@@ -79,12 +79,12 @@ export function parsePaneList(out: string, nonce: string): RawPane[] {
   const ids = new Set<string>();
   for (const rec of out.split(`${SEP}${nonce}\n`)) {
     const f = rec.split(SEP);
-    const [head, id, window, index, pid, cols, rows, active, left, top, windowActive] = f;
-    if (head !== nonce || f.length < 15 || !PANE_ID_RE.test(id) || ids.has(id)) continue;
+    const [head, id, window, index, pid, cols, rows, active, left, top, windowActive, zoomed] = f;
+    if (head !== nonce || f.length < 16 || !PANE_ID_RE.test(id) || ids.has(id)) continue;
     if (![window, index, pid, cols, rows, left, top].every((n) => NUM_RE.test(n))) continue;
-    if (!/^[01]$/.test(active) || !/^[01]$/.test(windowActive)) continue;
+    if (![active, windowActive, zoomed].every((n) => /^[01]$/.test(n))) continue;
     ids.add(id);
-    const [session, title, command, cwd] = f.length === 15 ? f.slice(11) : ['', '', '', ''];
+    const [session, title, command, cwd] = f.length === 16 ? f.slice(12) : ['', '', '', ''];
     panes.push({
       id,
       session,
@@ -100,6 +100,7 @@ export function parsePaneList(out: string, nonce: string): RawPane[] {
       left: Number(left),
       top: Number(top),
       windowActive: windowActive === '1',
+      zoomed: zoomed === '1',
     });
   }
   return panes;

@@ -6,7 +6,7 @@ import type { CSSProperties, JSX } from 'react';
 import type { PaneInfo } from '@claudetrol/shared';
 import { useConn, usePanes } from '../data';
 import {
-  BORDER_STYLES, graphemes, sanitizeSymbol, usePaneDecor, useLayoutWindow, type PaneDecor,
+  BORDER_STYLES, decorFor, graphemes, sanitizeSymbol, usePaneDecor, useLayoutWindow, type PaneDecor,
 } from '../lib/decor';
 import { fitStage, groupWindows, pickWindow, urgentTone, windowGeometry, type PaneRect } from '../lib/layoutMap';
 import { isFocusLost } from '../lib/focus';
@@ -63,12 +63,12 @@ export function LayoutView({ onShowCards }: LayoutViewProps): JSX.Element {
   const summary = useMemo(() => summarize(panes), [panes]);
   const { rotate } = fitStage(area.w, area.h, geometry.aspect);
 
-  const selPane = selected ? current?.panes.find((p) => p.target === selected) : undefined;
+  const selPane = selected ? current?.panes.find((p) => p.id === selected) : undefined;
 
   const pick = useCallback((pane: PaneInfo, el: HTMLElement) => {
     if (editing) {
       lastSquare.current = el;
-      setSelected(pane.target);
+      setSelected(pane.id);
     } else openPane(pane.id);
   }, [editing]);
 
@@ -156,9 +156,9 @@ export function LayoutView({ onShowCards }: LayoutViewProps): JSX.Element {
                   <Square
                     key={r.pane.id}
                     rect={r}
-                    decor={decors[r.pane.target]}
+                    decor={decorFor(decors, r.pane)}
                     editing={editing}
-                    selected={editing && r.pane.target === selected}
+                    selected={editing && r.pane.id === selected}
                     onPick={pick}
                   />
                 ))}
@@ -168,8 +168,8 @@ export function LayoutView({ onShowCards }: LayoutViewProps): JSX.Element {
             {selPane && (
               <Editor
                 pane={selPane}
-                decor={decors[selPane.target]}
-                onChange={(d) => setDecor(selPane.target, d)}
+                decor={decorFor(decors, selPane)}
+                onChange={(d) => setDecor(selPane, d)}
                 onDone={closeEditor}
               />
             )}

@@ -82,6 +82,16 @@
   white-space: nowrap;
   text-overflow: ellipsis;
 }
+/* The user's layout-view symbol (lib/decor.ts). */
+.tab-sym,
+.tile-sym {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.tile-sym {
+  font: 600 13px/1 var(--font-sans, system-ui, sans-serif);
+  color: var(--text, #e6e6e6);
+}
 .tab-target {
   flex-shrink: 0;
   font: 400 11px/1 var(--font-mono, ui-monospace, monospace);

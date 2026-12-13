@@ -3,6 +3,7 @@ import type { JSX } from 'react';
 import type { PaneId } from '@claudetrol/shared';
 import { ConnectionBanner, useAttention } from './controls';
 import { commands, usePanes } from './data';
+import { useAdoptDecor } from './lib/decor';
 import { sameIds } from './lib/panes';
 import { Dashboard } from './views/Dashboard';
 import { FocusView } from './views/FocusView';
@@ -16,6 +17,7 @@ export default function App(): JSX.Element {
   useAttention();
   const route = useRoute();
   const panes = usePanes();
+  useAdoptDecor(panes);
   const tileCount = useTileCount();
   const focusId = route.view === 'pane' ? route.id : undefined;
   // Panes displayed in the focus view: the focused one, plus neighbours on wide screens.

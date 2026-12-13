@@ -3,6 +3,7 @@ import type { ReactNode, TouchEvent as ReactTouchEvent } from 'react';
 import type { PaneId, PaneInfo } from '@claudetrol/shared';
 import { PaneControls } from '../controls';
 import { useConn, usePanes } from '../data';
+import { decorFor, usePaneDecor } from '../lib/decor';
 import { displayTitle, needsInput } from '../lib/panes';
 import { ModeChip, StatusDot, StatusPill } from './PaneBadges';
 import { PaneTerminal } from './PaneTerminal';
@@ -72,6 +73,7 @@ export function FocusView({ activeId, tileIds }: FocusViewProps) {
 function TabStrip({ panes, activeId, tileIds }: { panes: PaneInfo[]; activeId: PaneId; tileIds: PaneId[] }) {
   const ref = useRef<HTMLDivElement>(null);
   const first = useRef(true);
+  const [decors] = usePaneDecor();
 
   // Keep the active tab in view (centered when possible).
   useEffect(() => {
@@ -87,14 +89,20 @@ function TabStrip({ panes, activeId, tileIds }: { panes: PaneInfo[]; activeId: P
   return (
     <div className="tabs" ref={ref} role="tablist" aria-label="Panes">
       {panes.map((p) => (
-        <Tab key={p.id} pane={p} active={p.id === activeId} shown={tileIds.length > 1 && tileIds.includes(p.id)} />
+        <Tab
+          key={p.id}
+          pane={p}
+          symbol={decorFor(decors, p)?.symbol}
+          active={p.id === activeId}
+          shown={tileIds.length > 1 && tileIds.includes(p.id)}
+        />
       ))}
     </div>
   );
 }
 
 const Tab = memo(
-  function Tab({ pane, active, shown }: { pane: PaneInfo; active: boolean; shown: boolean }) {
+  function Tab({ pane, symbol, active, shown }: { pane: PaneInfo; symbol?: string; active: boolean; shown: boolean }) {
     return (
       <button
         type="button"
@@ -108,6 +116,7 @@ const Tab = memo(
       >
         <span className="tab-chip">
           <StatusDot pane={pane} />
+          {symbol && <span className="tab-sym">{symbol}</span>}
           <span className="tab-title">{displayTitle(pane)}</span>
           {/* Titles are the program's to set; the target says which pane this really is. */}
           {active && <span className="tab-target">{pane.target}</span>}
@@ -118,6 +127,7 @@ const Tab = memo(
   (a, b) =>
     a.active === b.active &&
     a.shown === b.shown &&
+    a.symbol === b.symbol &&
     (a.pane === b.pane ||
       (a.pane.title === b.pane.title &&
         a.pane.target === b.pane.target &&
@@ -249,18 +259,19 @@ function SwipeArea({ panes, activeId, children }: { panes: PaneInfo[]; activeId:
 
 function TileGrid({ panes, tileIds, activeId }: { panes: PaneInfo[]; tileIds: PaneId[]; activeId: PaneId }) {
   const byId = new Map(panes.map((p) => [p.id, p]));
+  const [decors] = usePaneDecor();
   return (
     <div className="tiles" data-count={tileIds.length}>
       {tileIds.map((id) => {
         const p = byId.get(id);
-        return p ? <Tile key={id} pane={p} active={id === activeId} /> : null;
+        return p ? <Tile key={id} pane={p} symbol={decorFor(decors, p)?.symbol} active={id === activeId} /> : null;
       })}
     </div>
   );
 }
 
 const Tile = memo(
-  function Tile({ pane, active }: { pane: PaneInfo; active: boolean }) {
+  function Tile({ pane, symbol, active }: { pane: PaneInfo; symbol?: string; active: boolean }) {
     return (
       <section
         className={active ? 'tile is-active' : 'tile'}
@@ -269,6 +280,7 @@ const Tile = memo(
         onClick={active ? undefined : () => switchPane(pane.id)}
       >
         <header className="tile-head">
+          {symbol && <span className="tile-sym">{symbol}</span>}
           <span className="tile-title">{displayTitle(pane)}</span>
           <span className="tile-target">{pane.target}</span>
           <span className="tile-badges">
@@ -282,6 +294,7 @@ const Tile = memo(
   },
   (a, b) =>
     a.active === b.active &&
+    a.symbol === b.symbol &&
     (a.pane === b.pane ||
       (a.pane.id === b.pane.id &&
         a.pane.title === b.pane.title &&

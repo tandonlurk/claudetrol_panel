@@ -25,6 +25,13 @@ export function stripAnsi(s: string): string {
 
 const CLAUDE_CMD_RE = /^(claude|\d+[._]\d+[._]\d+)$/i;
 const SHELL_CMD_RE = /^-?(zsh|bash|fish|sh|dash|ksh|mksh|tcsh|csh|nu|ash|xonsh|elvish|pwsh)$/i;
+// Other coding agents, whose screens and titles can pass for Claude's. Also the platform builds ("codex-aarch64-a").
+const OTHER_AGENT_CMD_RE = /^codex(-[\w.-]*)?$/i;
+
+/** The foreground command is another agent: the pane is not Claude, whatever its screen, title or hooks say. */
+export function isOtherAgent(command: string): boolean {
+  return OTHER_AGENT_CMD_RE.test(command.trim());
+}
 
 /** Claude sets its terminal title to "✳ <topic>"; while working a braille spinner glyph replaces the ✳. */
 export function titleLooksLikeClaude(title: string): boolean {
@@ -41,6 +48,7 @@ export function detectKind(raw: RawPane): PaneKind {
   const cmd = raw.command.trim();
   if (CLAUDE_CMD_RE.test(cmd)) return 'claude';
   if (SHELL_CMD_RE.test(cmd)) return 'shell';
+  if (isOtherAgent(cmd)) return 'other';
   if (titleLooksLikeClaude(raw.title)) return 'claude';
   return 'other';
 }
@@ -60,6 +68,10 @@ const isPromptLine = (l: string): boolean => /^[❯>!#](\s|$)/.test(l);
 const SPINNER_RE = /^\s*[·✢✳✶✻✽*]\s+\S[^…]*…\s*\((\d|esc)/i;
 const INTERRUPT_RE = /esc to interrupt/i;
 const CLAUDE_HINT_RE = /shift\+tab to cycle|\? for shortcuts/i;
+// Codex CLI's input line. Its footer has the same hints as Claude's ("? for shortcuts"), but it draws no ruled
+// box, and Claude's prompt is "❯" or ">". This catches a Codex that tmux only knows as "node" (an npm install).
+const CODEX_PROMPT_RE = /^›(\s|$)/;
+const CODEX_LINES = 12;       // non-empty lines from the bottom searched for it (the input can be several lines)
 
 function modeFrom(lines: string[]): ClaudeMode | undefined {
   for (const l of lines) {
@@ -214,8 +226,9 @@ export function parseStatus(plainLines: string[]): ScreenStatus {
     return withAlert({ state: working ? 'working' : 'idle', mode: modeFrom(status) ?? 'default', looksLikeClaude: true }, alert);
   }
 
-  const hinted = tail.some((l) => CLAUDE_HINT_RE.test(l));
-  const tailMode = modeFrom(tail);
+  const codex = lastNonEmpty(lines, CODEX_LINES).some((l) => CODEX_PROMPT_RE.test(l));
+  const hinted = !codex && tail.some((l) => CLAUDE_HINT_RE.test(l));
+  const tailMode = codex ? undefined : modeFrom(tail);
   const state: ClaudeState = tail.some((l) => INTERRUPT_RE.test(l)) ? 'working' : 'idle';
   const mode: ClaudeMode = tailMode ?? (hinted ? 'default' : 'unknown');
   return withAlert({ state, mode, looksLikeClaude: hinted || tailMode !== undefined }, state === 'working' ? undefined : findAlert(tail));

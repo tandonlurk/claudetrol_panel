@@ -1,0 +1,9 @@
+  >_ OpenAI Codex (v0.0.0)
+     ~/demo
+
+
+
+› Type a message for the example agent
+
+  example-model default · ~/demo
+  ← for agents · ? for shortcuts

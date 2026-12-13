@@ -61,6 +61,21 @@ describe('createHostPolicy', () => {
     expect(createHostPolicy({ bindHost: '::' }).allows('10.0.0.5')).toBe(true);
   });
 
+  it('removeHost drops an added name (a dead tunnel), never the server\'s own', () => {
+    const p = createHostPolicy({ bindHost: '192.168.1.20' });
+    p.addHost('old-one.trycloudflare.com');
+    p.addHost('new-one.trycloudflare.com');
+    p.removeHost('Old-One.trycloudflare.com');
+    expect(p.allows('old-one.trycloudflare.com')).toBe(false);
+    expect(p.allows('new-one.trycloudflare.com')).toBe(true);
+    for (const own of ['localhost', '127.0.0.1', '::1', '192.168.1.20']) p.removeHost(own);
+    for (const h of ['localhost:1', '127.0.0.1:1', '[::1]:1', '192.168.1.20:1']) expect(p.allows(h), h).toBe(true);
+    // Adding and removing one of the server's own names leaves it allowed.
+    p.addHost('localhost');
+    p.removeHost('localhost');
+    expect(p.allows('localhost')).toBe(true);
+  });
+
   it('addHost allows one exact name (the tunnel), not its siblings', () => {
     const p = createHostPolicy({ bindHost: '127.0.0.1' });
     p.addHost('Abc-Def.trycloudflare.com');

@@ -40,6 +40,7 @@ export interface RawPane {
   left: number;        // #{pane_left}
   top: number;         // #{pane_top}
   windowActive: boolean; // #{window_active}
+  zoomed: boolean;     // #{window_zoomed_flag}: true for every pane of a zoomed window
 }
 
 export interface CaptureOptions {
@@ -124,7 +125,7 @@ export interface PaneEvent {
 /**
  * Status merge rules (A1 implements in applyHook + the poller):
  *  - kind: 'claude' if detectKind(raw) says so, OR any hook event has arrived for that pane
- *    (until SessionEnd), OR the screen looksLikeClaude.
+ *    (until SessionEnd), OR the screen looksLikeClaude. Never while another agent (Codex) is the foreground command.
  *  - state: if the screen says 'working' or 'needs_input' -> use the screen.
  *    Otherwise a Notification hook whose message mentions permission/approval -> 'needs_input' until the
  *    next UserPromptSubmit/Stop hook or a screen change to working. UserPromptSubmit -> 'working' until Stop.

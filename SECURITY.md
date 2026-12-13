@@ -17,10 +17,9 @@ The [README](README.md#security) summarizes the defenses. The full review is in 
 ## Known limitations
 None of these lets a remote attacker in without a sign-in.
 - **The cookie from a sign-in on this Mac** reaches every local port, because cookies ignore ports. A program listening on another local port could replay it. Sessions signed in on the Mac end after 1 hour idle or 12 hours, and with `--tunnel` the Mac's sign-in link is printed only with `--local-link`. Phones aren't affected. (F18)
-- **Bidirectional-text control characters** in pane titles, directory names, tmux session names or terminal output can make text display in a misleading order. (F28, F38)
+- **Bidirectional-text control characters** are removed, or shown as `<U+202E>` in session names. Right-to-left letters themselves can still reorder the text around them. (F28, F38)
 - **Red alerts are read from the screen.** Text that a tool or Claude prints on an idle Claude pane, such as `API Error: 503`, can turn its card red. Open the pane before acting on one. (F33)
 - **The layout view keeps a few things in the browser after sign-out:** which view you picked, the symbols and border styles you gave panes, and the tmux targets they're attached to, which include session names. (F34)
-- **Pane symbols follow the tmux position** (`session:window.pane`), not the pane itself, so after panes are closed, moved or renumbered, a symbol can show up on a different pane. (F35)
-- **In a zoomed tmux window** the layout view draws the panes' squares on top of each other. A tap opens the pane drawn on top. (F36)
+- **Pane symbols can move after a tmux server restart.** A symbol is tied to the pane's position and id, and ids start over when tmux restarts. (F35)
 - **Very long scrollback** can be cut short without saying so, and a single very large screen isn't capped. (F20)
 - **tmux older than 3.0** isn't refused at startup, though it isn't supported. (§7.1)

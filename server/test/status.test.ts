@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { detectKind, parseStatus, stripAnsi } from '../src/status.js';
+import { detectKind, isOtherAgent, parseStatus, stripAnsi } from '../src/status.js';
 import type { RawPane, ScreenStatus } from '../src/types.js';
 
 const FIXTURES = fileURLToPath(new URL('./fixtures/', import.meta.url));
@@ -45,6 +45,9 @@ const EXPECTED: Record<string, ScreenStatus> = {
   'interrupted-then-working.txt': { state: 'working', mode: 'auto', looksLikeClaude: true },
   'limit-prose-idle.txt': { state: 'idle', mode: 'default', looksLikeClaude: true },
   'limit-dialog.txt': { state: 'needs_input', mode: 'unknown', looksLikeClaude: true, alert: { kind: 'limit', text: "You've hit your limit · resets 5pm" } },
+  // Codex CLI has the same "? for shortcuts" hint as Claude.
+  'codex-idle.txt': { state: 'idle', mode: 'unknown', looksLikeClaude: false },
+  'codex-long-input.txt': { state: 'idle', mode: 'unknown', looksLikeClaude: false },
   'zsh.txt': { state: 'idle', mode: 'unknown', looksLikeClaude: false },
   'zsh-numbered-output.txt': { state: 'idle', mode: 'unknown', looksLikeClaude: false },
 };
@@ -88,6 +91,12 @@ describe('parseStatus fixtures', () => {
   it('a plain permission dialog has no alert, and a limit alert needs the key to be absent, not undefined', () => {
     expect(parseStatus(load('permission-dialog.txt'))).not.toHaveProperty('alert');
     expect(parseStatus(load('default-idle.txt'))).not.toHaveProperty('alert');
+  });
+
+  it('a Codex input line does not hide a Claude prompt box or dialog', () => {
+    const R = '─'.repeat(40);
+    expect(parseStatus(['› quoted in a reply', R, '❯ ', R, '  ? for shortcuts']).looksLikeClaude).toBe(true);
+    expect(parseStatus(['› quoted in a reply', ' Proceed?', ' ❯ 1. Yes', '   2. No']).looksLikeClaude).toBe(true);
   });
 
   it('empty screen', () => {
@@ -210,7 +219,7 @@ describe('stripAnsi', () => {
 describe('detectKind', () => {
   const raw = (command: string, title = 'MacBook-Pro.local'): RawPane => ({
     id: '%1', session: '0', window: 1, index: 1, title, cwd: '/tmp', command,
-    pid: 1, cols: 80, rows: 24, active: false, left: 0, top: 0, windowActive: true,
+    pid: 1, cols: 80, rows: 24, active: false, left: 0, top: 0, windowActive: true, zoomed: false,
   });
 
   it.each([
@@ -235,7 +244,20 @@ describe('detectKind', () => {
     ['vim', 'host', 'other'],
     ['agy', 'MacBook-Pro.local', 'other'],
     ['2_1', 'host', 'other'],
+    // Codex sets a braille spinner title too.
+    ['codex', 'host', 'other'],
+    ['codex', '⠐ demo', 'other'],
+    ['codex-aarch64-a', '✳ demo', 'other'],
   ])('%s / %s -> %s', (command, title, kind) => {
     expect(detectKind(raw(command, title))).toBe(kind);
+  });
+});
+
+describe('isOtherAgent', () => {
+  it('knows Codex, and nothing that could be Claude or run it', () => {
+    for (const cmd of ['codex', 'Codex', 'codex-aarch64-a']) expect(isOtherAgent(cmd)).toBe(true);
+    for (const cmd of ['claude', '2_1_346', '2.1.346', 'node', 'zsh', 'bash', 'codexical', 'my-codex']) {
+      expect(isOtherAgent(cmd)).toBe(false);
+    }
   });
 });
