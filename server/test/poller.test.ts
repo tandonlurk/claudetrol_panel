@@ -406,6 +406,34 @@ describe('alerts (P9)', () => {
     expect(h.pane('%0')?.claude?.state).toBe('working');
     expect(h.pane('%0')?.claude).not.toHaveProperty('alert');
   });
+
+  it('a limit-like command line in a permission dialog is not an alert (F30)', async () => {
+    const h = await setup((t) => {
+      t.panes = [raw('%0', 1, '2_1_336', '✳ x')];
+      t.set('%0', idle());
+    });
+    h.store.setInterest('c1', ['%0'], []);
+    const perm = dialog();
+    perm.splice(4, 0, '   Usage limit reached'); // a second command line, chosen by the model
+    h.tmux.set('%0', perm);
+    await waitFor(() => h.pane('%0')?.claude?.state === 'needs_input');
+    expect(h.pane('%0')?.claude).not.toHaveProperty('alert');
+    expect(h.events.map((e) => e.kind)).toContain('needs_input');
+    expect(h.panes.flat().some((p) => p.claude?.alert)).toBe(false);
+  });
+
+  it('a hook-reported permission prompt hides the alert the screen still shows (F30)', async () => {
+    const h = await setup((t) => {
+      t.panes = [raw('%0', 1, '2_1_336', '✳ x')];
+      t.set('%0', interrupted());
+    });
+    h.store.setInterest('c1', ['%0'], []);
+    expect(h.pane('%0')?.claude?.alert).toEqual(INTERRUPTED);
+    h.store.applyHook(hook('%0', 'Notification', { message: 'Claude needs your permission to use Bash' }));
+    expect(h.pane('%0')?.claude?.state).toBe('needs_input');
+    expect(h.pane('%0')?.claude).not.toHaveProperty('alert');
+    expect(h.events.map((e) => e.kind)).toContain('needs_input');
+  });
 });
 
 describe('pane positions (P9)', () => {

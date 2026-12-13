@@ -18,7 +18,7 @@
     "node": ">=22.12"
   },
   "scripts": {
-    "dev:server": "npm run dev -w server",
+    "dev:server": "tsx watch server/src/index.ts",
     "dev:web": "npm run dev -w web",
     "build": "npm run build -w web",
     "start": "tsx server/src/index.ts",

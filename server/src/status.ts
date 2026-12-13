@@ -139,6 +139,16 @@ const withAlert = (s: ScreenStatus, alert: ClaudeAlert | undefined): ScreenStatu
 
 // Option line of a numbered dialog, optionally inside a "│ ... │" box: "❯ 1. Yes", "  2. No (esc)".
 const OPTION_RE = /^(\s*(?:│\s*)?)(❯\s*)?(\d{1,2})[.)]\s+\S/;
+// Option 1 of the usage-limit dialog: "❯ 1. Stop and wait for limit to reset". Permission and plan dialogs start
+// with a fixed "1. Yes…" instead.
+const LIMIT_OPTION_RE = /^Stop and wait\b/i;
+
+/** Whether `line`, the option-1 line of a dialog, is the limit dialog's "Stop and wait for limit to reset". */
+function isLimitOption(line: string): boolean {
+  const m = OPTION_RE.exec(line);
+  // The match ends with the first character of the option's text.
+  return !!m && LIMIT_OPTION_RE.test(line.slice(m[0].length - 1));
+}
 
 interface Option { line: number; n: number; col: number; selected: boolean }
 
@@ -174,7 +184,9 @@ function lastNonEmpty(lines: string[], n: number): string[] {
 
 /** Parse Claude's state and mode from a plain-text screen (one entry per screen line). */
 export function parseStatus(plainLines: string[]): ScreenStatus {
-  const lines = plainLines.map((l) => l.replace(/\s+$/, ''));
+  // Not /\s+$/: that regex is quadratic on a long run of spaces followed by a non-space, and capture-pane -J
+  // joins a wrapped line into one string of up to cols x rows cells (F29). trimEnd() strips the same characters.
+  const lines = plainLines.map((l) => l.trimEnd());
   while (lines.length && !lines[lines.length - 1]) lines.pop();
 
   const box = findPromptBox(lines);
@@ -185,8 +197,12 @@ export function parseStatus(plainLines: string[]): ScreenStatus {
   if (dialog >= 0) {
     // The status line is hidden while a dialog is open, so the mode usually can't be read.
     // A limit dialog ("You've hit your limit · resets 5pm" over "1. Stop and wait for limit to reset") keeps
-    // needs_input and adds the alert; other dialogs have none.
-    const alert = findAlert(lines.slice(Math.max(0, dialog - DIALOG_WINDOW), dialog), 'limit');
+    // needs_input and adds the alert; other dialogs have none. The option decides, not the text above it: a
+    // permission dialog shows the command, its description and file contents there, which the model and the
+    // files it reads choose, so a limit-like line there must not make the prompt look like a usage limit (F30).
+    const alert = isLimitOption(lines[dialog])
+      ? findAlert(lines.slice(Math.max(0, dialog - DIALOG_WINDOW), dialog), 'limit')
+      : undefined;
     return withAlert({ state: 'needs_input', mode: modeFrom(tail) ?? 'unknown', looksLikeClaude: true }, alert);
   }
 

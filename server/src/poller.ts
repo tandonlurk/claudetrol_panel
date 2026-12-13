@@ -440,8 +440,10 @@ class PaneStoreImpl extends EventEmitter implements PaneStore {
       const h = this.hooks.get(r.id);
       const state = this.mergedState(rec);
       info.claude = { state, mode: this.mergedMode(rec) };
-      // Hooks can say a turn is active while the screen still shows the last turn's alert.
-      if (state !== 'working' && rec.status?.alert) info.claude.alert = rec.status.alert;
+      // The screen's alert only goes out with the state it was read with (idle, or needs_input on the limit
+      // dialog). Hooks can say a turn is active, or that a permission prompt is open, while the screen still
+      // shows the last turn's alert; then it is stale, and a prompt must not look like an error (F30).
+      if (rec.status?.alert && state === rec.status.state) info.claude.alert = rec.status.alert;
       if (h?.active && h.sessionId) info.claude.sessionId = h.sessionId;
       if (h?.lastEventAt !== undefined) info.claude.lastEventAt = h.lastEventAt;
     }

@@ -19,11 +19,21 @@ describe('paneStatus', () => {
     expect(paneStatus({ kind: 'claude', command: 'x' }).tone).toBe('unknown');
   });
 
-  it('shows an alert as the red error tone, winning over idle and needs input', () => {
+  it('shows an alert on an idle pane as the red error tone', () => {
     expect(paneStatus(claude('idle', alert('interrupted')))).toEqual({ tone: 'error', label: 'interrupted' });
     expect(paneStatus(claude('idle', alert('limit')))).toEqual({ tone: 'error', label: 'usage limit' });
     expect(paneStatus(claude('idle', alert('api_error')))).toEqual({ tone: 'error', label: 'API error' });
-    expect(paneStatus(claude('needs_input', alert('limit'))).tone).toBe('error');
+    expect(paneStatus({ kind: 'claude', command: 'x', claude: { state: 'unknown', mode: 'unknown', alert: alert() } }).tone).toBe('error');
+  });
+
+  it('keeps a pane that needs input yellow, whatever alert it carries (F31)', () => {
+    // The server put a limit alert on an ordinary permission dialog whose command text has a line
+    // "Usage limit reached": the phone must not show red "usage limit" over a "1. Yes" prompt.
+    for (const kind of ['limit', 'interrupted', 'api_error'] as const) {
+      const p = claude('needs_input', alert(kind));
+      expect(paneStatus(p)).toEqual({ tone: 'needs', label: 'needs input' });
+      expect(paneAlert(p)).toBeUndefined();
+    }
   });
 
   it('ignores a stale alert while Claude is working', () => {
@@ -39,7 +49,7 @@ describe('paneStatus', () => {
 });
 
 describe('summarize', () => {
-  it('counts working, needs input and errors; an alert counts only as an error', () => {
+  it('counts working, needs input and errors; needs input outranks an alert (F31)', () => {
     const panes = [
       claude('working'),
       claude('working', alert()),
@@ -49,7 +59,19 @@ describe('summarize', () => {
       claude('idle'),
       { kind: 'shell' as const, command: 'zsh', claude: undefined },
     ];
-    expect(summarize(panes)).toEqual({ total: 7, working: 2, needs: 1, errors: 2 });
+    expect(summarize(panes)).toEqual({ total: 7, working: 2, needs: 2, errors: 1 });
+  });
+
+  it('counts needs input exactly as the title, badge and buzz do (F31)', () => {
+    // useAttention counts panes whose state is needs_input; the header must agree with it.
+    const states: ClaudeState[] = ['working', 'needs_input', 'idle', 'unknown'];
+    const alerts = [undefined, alert('limit'), alert('interrupted'), alert('api_error')];
+    const panes = states.flatMap((s) => alerts.map((a) => claude(s, a)));
+    const waiting = panes.filter((p) => p.claude.state === 'needs_input').length;
+    expect(summarize(panes).needs).toBe(waiting);
+    for (const p of panes) {
+      expect(paneStatus(p).tone === 'needs').toBe(p.claude.state === 'needs_input');
+    }
   });
 
   it('is all zero for no panes', () => {
@@ -70,6 +92,17 @@ describe('sortForDashboard', () => {
       mk('g', claude('idle', alert('interrupted')).claude),
     ];
     expect(sortForDashboard(panes).map((p) => p.id)).toEqual(['d', 'f', 'b', 'g', 'a', 'c', 'e']);
+  });
+
+  it('sorts a pane that needs input with the others that do, even with an alert (F31)', () => {
+    const mk = (id: string, c?: ReturnType<typeof claude>['claude']) => ({ id, claude: c });
+    const panes = [
+      mk('a', claude('idle', alert('interrupted')).claude),
+      mk('b', claude('needs_input', alert('limit')).claude),
+      mk('c', claude('working').claude),
+      mk('d', claude('needs_input').claude),
+    ];
+    expect(sortForDashboard(panes).map((p) => p.id)).toEqual(['b', 'd', 'a', 'c']);
   });
 
   it('returns server order when nothing is urgent', () => {

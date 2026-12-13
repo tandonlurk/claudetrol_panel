@@ -14,8 +14,9 @@ export const PENDING_HOLD_MS = 2000;
 
 export interface SendGuard {
   /**
-   * The composer is about to change height under the finger. With `ack` (a send): hold the pane's
-   * controls while it's pending (at most PENDING_HOLD_MS) and SETTLE_MS after it settles. Without: SETTLE_MS.
+   * The composer is about to change height under the finger, or the pane was just opened (F32). With
+   * `ack` (a send): hold the pane's controls while it's pending (at most PENDING_HOLD_MS) and SETTLE_MS
+   * after it settles. Without: SETTLE_MS.
    */
   hold(pane: PaneId, ack?: Promise<AckEntry>): void;
   /** ms epoch when the hold on `pane` ends; 0 if it never had one. */
@@ -51,7 +52,7 @@ export function createSendGuard(now: () => number = Date.now): SendGuard {
   };
 }
 
-/** The Composer holds; QuickKeys, ModeControl and the Composer's own Send check. */
+/** The Composer and openPane (F32) hold; QuickKeys, ModeControl and the Composer's own Send check. */
 export const sendGuard = createSendGuard();
 
 /** Whether `pane`'s controls are held now; re-renders when that changes. */

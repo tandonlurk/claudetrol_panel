@@ -48,20 +48,27 @@ const ALERT_LABELS: Record<ClaudeAlertKind, string> = {
   api_error: 'API error',
 };
 
-/** The pane's alert, unless Claude is working again (then it's stale). */
+/**
+ * The alert the UI shows (red), if any. A working pane's alert is stale. A pane that waits for input
+ * shows that instead (F31): text above an ordinary permission dialog can read like a limit message,
+ * and a dialog needs an answer whatever its alert says.
+ */
 export function paneAlert(pane: Pick<PaneInfo, 'claude'>): ClaudeAlert | undefined {
   const c = pane.claude;
-  return c && c.state !== 'working' ? c.alert : undefined;
+  return c && c.state !== 'working' && c.state !== 'needs_input' ? c.alert : undefined;
 }
 
-/** Claude panes: their state, with an alert winning over idle and needs input. Shells and others: the running command. */
+/**
+ * Claude panes: their state, with an alert winning over idle (not over needs input: see paneAlert).
+ * Shells and others: the running command.
+ */
 export function paneStatus(pane: Pick<PaneInfo, 'kind' | 'command' | 'claude'>): PaneStatus {
   if (pane.kind === 'claude') {
+    if (needsInput(pane)) return { tone: 'needs', label: 'needs input' };
     const alert = paneAlert(pane);
     if (alert) return { tone: 'error', label: ALERT_LABELS[alert.kind] ?? 'error' };
     switch (pane.claude?.state) {
       case 'working': return { tone: 'working', label: 'working' };
-      case 'needs_input': return { tone: 'needs', label: 'needs input' };
       case 'idle': return { tone: 'idle', label: 'idle' };
       default: return { tone: 'unknown', label: '—' };
     }
@@ -93,9 +100,9 @@ export function sortForDashboard<T extends Pick<PaneInfo, 'claude'>>(panes: read
   const errors: T[] = [];
   const rest: T[] = [];
   for (const p of panes) {
-    // Same precedence as paneStatus: an alert shows red even when Claude also waits for input.
-    if (paneAlert(p)) errors.push(p);
-    else if (needsInput(p)) needs.push(p);
+    // Same precedence as paneStatus: a pane waiting for input is yellow even with an alert (F31).
+    if (needsInput(p)) needs.push(p);
+    else if (paneAlert(p)) errors.push(p);
     else rest.push(p);
   }
   return needs.length || errors.length ? needs.concat(errors, rest) : rest;
@@ -103,9 +110,10 @@ export function sortForDashboard<T extends Pick<PaneInfo, 'claude'>>(panes: read
 
 export interface Summary {
   total: number;
+  /** Every needs_input pane, with or without an alert: the same count as the title and badge (F31). */
   needs: number;
   working: number;
-  /** Panes with an alert (red). Counted here instead of in `needs`, as paneStatus shows them. */
+  /** Panes showing an alert (red): idle or unknown ones, as paneStatus shows them. */
   errors: number;
 }
 
@@ -115,8 +123,8 @@ export function summarize(panes: readonly Pick<PaneInfo, 'claude'>[]): Summary {
   let errors = 0;
   for (const p of panes) {
     if (p.claude?.state === 'working') working++;
+    else if (needsInput(p)) needs++;
     else if (paneAlert(p)) errors++;
-    else if (p.claude?.state === 'needs_input') needs++;
   }
   return { total: panes.length, needs, working, errors };
 }

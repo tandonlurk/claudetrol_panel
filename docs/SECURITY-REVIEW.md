@@ -1,16 +1,18 @@
 # Claudetrol security review
 
-- **Date:** 2026-12-04 (server review, F1–F13); 2026-12-05 (`web/` review, F14–F17; re-verification of F1–F17 against the fixes, and new findings F18–F21; in round 2, an independent review of B-front's round-1 `web/` changes, F22–F24; then a re-verification of F14–F24 against round 2's fixes, and a review of the new round-2 work, F25–F28)
+- **Date:** 2026-12-04 (server review, F1–F13); 2026-12-05 (`web/` review, F14–F17; re-verification of F1–F17 against the fixes, and new findings F18–F21; in round 2, an independent review of B-front's round-1 `web/` changes, F22–F24; then a re-verification of F14–F24 against round 2's fixes, and a review of the new round-2 work, F25–F28); 2026-12-08 (round 3: a review of `692075c`, the status colours and the layout view, F29–F39, §8)
 - **Scope:**
   - Server review: `server/src/*.ts`, `hooks/claudetrol-hook.sh`, `scripts/install-hooks.ts`. Also read for context: `AGENTS.md`, `docs/PROTOCOL.md`, `shared/src/protocol.ts`, `server/src/types.ts`, `web/vite.config.ts`, `web/src/lib/ansi.ts`, `web/src/views/TerminalView.tsx`, `web/index.html`.
   - `web/` review: everything under `web/src`, plus `web/index.html`, `web/public/manifest.webmanifest`, `web/vite.config.ts` and the production build in `web/dist`.
   - Round 2's re-verification: the round-2 changes in `server/`, `scripts/` and `web/` (`git diff 1d522bb 5b5de33`), and P6–P8 in `docs/PROTOCOL.md`.
+  - Round 3's review: `git show 692075c`, and the code it newly exposes (§8.1).
 - **Code state:** the server review used the working tree at 18:30 on 2026-12-04 (newest source change 18:14). The `web/` review used the tree at 06:30 on 2026-12-05, before any B-front change. Other groups were still editing, so line numbers may drift.
   - The re-verification (2026-12-05) used server files last changed at 06:28 (`hooks/claudetrol-hook.sh` 06:13, `scripts/install-hooks.ts` 06:25), and the `web/` tree with B-front's changes as of 07:10.
   - The round-2 independent review (§3.6) used commit `1d522bb`. Its links point at the working tree, where the cited lines hadn't moved.
-  - Round 2's re-verification (§3.7) used commit `5b5de33`. Its notes, and F25–F28, give line numbers at that commit. Round 3 (status colours and the layout view) began changing `server/` and `web/` after that commit, so some of those lines have since moved. Round 3 isn't covered by this review.
+  - Round 2's re-verification (§3.7) used commit `5b5de33`. Its notes, and F25–F28, give line numbers at that commit. Round 3 (status colours and the layout view) began changing `server/` and `web/` after that commit, so some of those lines have since moved. Round 3 is reviewed in §8.
+  - Round 3's review (§8) used commit `53f7274`, whose code is `692075c`'s. Its links point at the working tree after its fixes, and it gives the lines before a fix at `53f7274`.
   - The "Where" lines in each original finding point at the code as it was reviewed. The re-verification notes point at the fixed code.
-- **Independence.** No agent was running B-front, so the reviewer took that role too, after the `web/` review. Any `web/` change made after 06:30 on 2026-12-05 was written by the reviewer, and someone else should review it. That includes F16's client half and the multi-line confirm for F9. In round 2, a separate reviewer agent did that review (§3.6, F22–F24). It wrote no code: R2-server-core, R2-server-ws and R2-web made round 2's fixes, and the reviewer re-verified them (§3.7).
+- **Independence.** No agent was running B-front, so the reviewer took that role too, after the `web/` review. Any `web/` change made after 06:30 on 2026-12-05 was written by the reviewer, and someone else should review it. That includes F16's client half and the multi-line confirm for F9. In round 2, a separate reviewer agent did that review (§3.6, F22–F24). It wrote no code: R2-server-core, R2-server-ws and R2-web made round 2's fixes, and the reviewer re-verified them (§3.7). In round 3, sec-server reviewed the server and the shared protocol, and sec-web reviewed `web/`; each fixed its own findings. sec-server then checked sec-web's fixes, but nobody else checked F29 and F30 (§8.1).
 - **Method:** a read-only code review, the existing test suite, and live tests against an isolated tmux server (`tmux -L ct-sec`) with a temporary `CLAUDETROL_CONFIG_DIR`. During the review:
   - no existing file was modified;
   - cloudflared was never launched;
@@ -18,6 +20,7 @@
   - The re-verification used `tmux -L ct-rev`, port 7790, and temporary `CLAUDETROL_CONFIG_DIR`, `HOME` and `CLAUDETROL_SETTINGS_PATH` directories (§3.5).
   - The round-2 review used `tmux -L ct-rev2`, port 7791, and a temporary `CLAUDETROL_CONFIG_DIR` (§3.6).
   - Round 2's re-verification used the same tmux server and port, temporary `CLAUDETROL_CONFIG_DIR`, `HOME` and `CLAUDETROL_SETTINGS_PATH` directories, and headless Chrome with a temporary profile (§3.7). Apart from this document, the only thing it changed in the repo was the build output in `web/dist`, rebuilt with `npm run build` as the coordinator allowed.
+  - Round 3's review used `tmux -L ct-night-srv`, port 7796, a temporary `CLAUDETROL_CONFIG_DIR`, and headless Chrome against the in-browser mock (§8.1). Apart from this document, it changed only the code and tests of its fixes, P10 in `docs/PROTOCOL.md`, `SECURITY.md`, and the build output in `web/dist`.
 - **Threat model.**
   - **Primary:** a remote attacker who knows the `*.trycloudflare.com` URL but not the token.
   - **Secondary (local):**
@@ -28,14 +31,21 @@
 ## 1. Bottom line
 
 > [!IMPORTANT]
-> **After round 2 (re-verified 2026-12-05, commit `5b5de33`).** Every finding is fixed, except F18, which is partly fixed, and the new F28, which is open. A few parts were deferred on purpose; they are listed in §7.1. Nothing needs fixing before a test on a real phone. The suite passes (server: 17 files, 386 tests; `web/`: 7 files, 60 tests), the typecheck is clean, and the production build has no mock code (§3.7).
+> **After round 3 (reviewed 2026-12-08, commit `692075c`).** Round 3 gives a remote attacker no way past sign-in: it adds no message type, input path or endpoint. Its four Low findings are fixed, each with tests that fail before the fix (§8):
+> - **F29:** a long run of spaces on one screen line stalled the whole server. The code was older than round 3.
+> - **F30 and F31:** a permission prompt could show as a red "usage limit".
+> - **F32:** a double tap on a card or a layout square could press a quick key in the pane it opened.
 >
-> Still open, none of it blocking:
-> - **F18 (Low), partly fixed.** Sessions signed in on this Mac now end after 1 hour idle or 12 hours, and with `--tunnel` the "Open on this Mac" link is printed only on request. Within that window, a program listening on another loopback port can still harvest the cookie and replay it. The complete fix is deferred.
-> - **F28 (new, Info), open.** Unicode bidi controls in pane titles, directory names and terminal output can reorder the text the phone shows, as in Trojan Source.
-> - **Deferred** (§7.1): F20's edge cases, four F21 items, tying "Checking…" to the real check, tmux older than 3.0, and two checks that need a real iPhone: sign-out under WebKit, and the home-screen app's cookies. §7.1 also lists an optional wording change (F25) and a server test that's sensitive to timing.
->
-> New in round 2, and fixed: **F27 (Low before the fix):** a directory name could forge records in the pane list, for example a fake Claude pane that types into a shell. **F25 and F26 (Info):** slow history pulls; and held screens, subscribe bursts, cancelled history and long titles in `ws.ts`.
+> Seven Info findings are open (F33–F39), and two of them need a decision from the owner (§7.1, items 10 and 11). F18 and F28 are still open, as after round 2. Nothing needs fixing before a test on a real phone. The suite passes (server: 17 files, 428 tests; `web/`: 11 files, 109 tests), the typecheck is clean, and the production build has no mock code (§8.5).
+
+**After round 2 (re-verified 2026-12-05, commit `5b5de33`).** Every finding is fixed, except F18, which is partly fixed, and the new F28, which is open. A few parts were deferred on purpose; they are listed in §7.1. Nothing needs fixing before a test on a real phone. The suite passes (server: 17 files, 386 tests; `web/`: 7 files, 60 tests), the typecheck is clean, and the production build has no mock code (§3.7).
+
+Still open then, none of it blocking:
+- **F18 (Low), partly fixed.** Sessions signed in on this Mac now end after 1 hour idle or 12 hours, and with `--tunnel` the "Open on this Mac" link is printed only on request. Within that window, a program listening on another loopback port can still harvest the cookie and replay it. The complete fix is deferred.
+- **F28 (new, Info), open.** Unicode bidi controls in pane titles, directory names and terminal output can reorder the text the phone shows, as in Trojan Source.
+- **Deferred** (§7.1): F20's edge cases, four F21 items, tying "Checking…" to the real check, tmux older than 3.0, and two checks that need a real iPhone: sign-out under WebKit, and the home-screen app's cookies. §7.1 also lists an optional wording change (F25) and a server test that's sensitive to timing.
+
+New in round 2, and fixed: **F27 (Low before the fix):** a directory name could forge records in the pane list, for example a fake Claude pane that types into a shell. **F25 and F26 (Info):** slow history pulls; and held screens, subscribe bursts, cancelled history and long titles in `ws.ts`.
 
 **After round 1's fixes (re-verified 2026-12-05, before round 2).** F1–F13 were fixed, and the suite passed (15 files, 340 tests; §3.5). Still open then: F18; F19 and F20, availability regressions introduced by the fixes; F14, F15 and F17 in `web/`; F16's server half; the F21 items; and F22–F24, from the independent review of round 1's `web/` changes (§3.6). Round 2 closed or narrowed all of them.
 
@@ -61,7 +71,7 @@ The four `web/` findings (F14–F17) are about whether the phone shows the truth
 - **F14:** a production `?mock=1` link shows fake permission prompts on the real origin.
 - **F15:** terminal output can plant live links with fake text, or hide text from the phone.
 
-Status is as of round 2's re-verification on 2026-12-05 (§3.7). The "Where" column gives the lines at review time; for F25–F28, the lines at commit `5b5de33`.
+Status is as of round 2's re-verification on 2026-12-05 (§3.7), and for F29–F39 as of round 3's review on 2026-12-08 (§8). The "Where" column gives the lines at review time; for F25–F28, the lines at commit `5b5de33`; for F29–F39, the lines in the working tree after round 3's fixes.
 
 | # | Severity | Status | Finding | Where |
 |---|---|---|---|---|
@@ -93,10 +103,21 @@ Status is as of round 2's re-verification on 2026-12-05 (§3.7). The "Where" col
 | F26 | Info | Fixed | Round 2: held-back screens were never resent, subscribe bursts weren't held back, queued history ran for closed sockets, and titles had no length cap | [ws.ts:261-285](../server/src/ws.ts#L261-L285), [:370-382](../server/src/ws.ts#L370-L382), [:401-407](../server/src/ws.ts#L401-L407), [tmux.ts:51-57](../server/src/tmux.ts#L51-L57) |
 | F27 | Low | Fixed | Round 2: a directory name holding `\x1f` or a newline could forge or rewrite records in the pane list, for example a fake Claude pane that types into a shell | [tmux.ts:12-20](../server/src/tmux.ts#L12-L20), [:63-99](../server/src/tmux.ts#L63-L99), [:118-128](../server/src/tmux.ts#L118-L128) |
 | F28 | Info | Open | Unicode bidi controls in pane titles, directory names and terminal output can reorder the text the phone shows (Trojan Source) | [PaneCard.tsx:60](../web/src/views/PaneCard.tsx#L60), [:65](../web/src/views/PaneCard.tsx#L65), [FocusView.tsx:111](../web/src/views/FocusView.tsx#L111), [:272](../web/src/views/FocusView.tsx#L272), [ansi.ts:110](../web/src/lib/ansi.ts#L110) |
+| F29 | Low | Fixed | Round 3: a long run of spaces in one screen line stalled the whole server for seconds per capture (a quadratic trim, in the code since `1d522bb`) | [status.ts:189](../server/src/status.ts#L189), [poller.ts:195-198](../server/src/poller.ts#L195-L198) |
+| F30 | Low | Fixed | Round 3: a limit-like line above a permission dialog, which the model can choose, made the prompt look like a usage limit; and a prompt reported by the hooks carried the last turn's alert | [status.ts:144-151](../server/src/status.ts#L144-L151), [:197-206](../server/src/status.ts#L197-L206), [poller.ts:443-446](../server/src/poller.ts#L443-L446) |
+| F31 | Low | Fixed | Round 3: in the web app an alert outranked "needs input": a waiting prompt showed red and the header didn't count it, while the title, badge and buzz did | [panes.ts:51-77](../web/src/lib/panes.ts#L51-L77), [:97-130](../web/src/lib/panes.ts#L97-L130), [layoutMap.ts:103-110](../web/src/lib/layoutMap.ts#L103-L110) |
+| F32 | Low | Fixed | Round 3: the second tap of a double tap on a card or a layout square pressed a quick key in the pane the first tap opened | [nav.ts:28-36](../web/src/views/nav.ts#L28-L36), [guards.ts:37-47](../web/src/controls/guards.ts#L37-L47) |
+| F33 | Info | Open (accepted) | Round 3: text on the screen can show a false alert on an idle pane, keep an old one, or hold back a status change | [status.ts:92-136](../server/src/status.ts#L92-L136), [poller.ts:51-53](../server/src/poller.ts#L51-L53) |
+| F34 | Info | Open (owner decision) | Round 3: the layout view keeps three localStorage keys, with session names and the user's symbols, after sign-out; the review said there was no web storage | [decor.ts:76-170](../web/src/lib/decor.ts#L76-L170), [dashView.ts:6-27](../web/src/views/dashView.ts#L6-L27) |
+| F35 | Info | Open | Round 3: decor is keyed by tmux target, not by pane, so a symbol can move to another pane | [decor.ts:1-2](../web/src/lib/decor.ts#L1-L2), [LayoutView.tsx:159](../web/src/views/LayoutView.tsx#L159), [:171](../web/src/views/LayoutView.tsx#L171) |
+| F36 | Info | Open | Round 3: in a zoomed tmux window the squares overlap | [layoutMap.ts:53-79](../web/src/lib/layoutMap.ts#L53-L79), [tmux.ts:11-14](../server/src/tmux.ts#L11-L14) |
+| F37 | Info | Open | Round 3: label lookups on plain objects; an alert kind of `__proto__` would blank the app (the server can't send one) | [panes.ts:69](../web/src/lib/panes.ts#L69), [:94](../web/src/lib/panes.ts#L94) |
+| F38 | Info | Open (with F28) | Round 3: new surfaces for F28's bidi controls: session names in the layout view, the squares' labels, the user's symbols and `alert.text` | [LayoutView.tsx:132](../web/src/views/LayoutView.tsx#L132), [:240](../web/src/views/LayoutView.tsx#L240), [status.ts:116](../server/src/status.ts#L116) |
+| F39 | Info | Open | Round 3: smaller notes: an unused field, status shown by colour alone on the squares, no Sign out in the layout view, and no answer buttons on cards (keep it so) | see [F39](#f39--smaller-notes-round-3) |
 
 ## 2. Focus areas at a glance
 
-| Focus area | Status | After the fixes (2026-12-05) | Verdict (2026-12-04) | Findings |
+| Focus area | Status | After the fixes (2026-12-05; round 3: 2026-12-08) | Verdict (2026-12-04) | Findings |
 |---|---|---|---|---|
 | Auth bypass: the `/auth` token flow, the cookie, timing-safe compares | Fixed | Random per-login sessions bound to the Host, with logout, idle expiry and, since round 2, an absolute lifetime: 30 days, or 12 hours (1 hour idle) for sessions signed in on this Mac. A request without a Host matches no session. Links carry one-time 10-minute codes, never the token. Deferred: a link-preview-safe `/auth` (F21). | No bypass: 256-bit token, constant-time compares, HMAC cookie. The weak spots are how long credentials live and where they get exposed. | F6, F7, F18, F21 |
 | Rate-limit evasion via `cf-connecting-ip` / `x-forwarded-for` | Fixed | Valid credentials skip the limiter and wrong cookies count. The table is bounded, IPv6 is keyed by /64, and `cf-connecting-ip` is trusted only from loopback peers. Since round 2 a bare `/auth` isn't counted, and a 401 or 429 to a request with a wrong `ct_auth` clears it, so a stale cookie counts once (F16, F21). | Can't be spoofed through Cloudflare, and XFF is ignored. IPv6 address rotation evades the per-IP limit, which doesn't matter for brute force. But the limiter is itself a DoS vector and a lockout tool. | F4, F5, F16 |
@@ -104,16 +125,18 @@ Status is as of round 2's re-verification on 2026-12-05 (§3.7). The "Where" col
 | `/api/hook` reachable through the tunnel | Fixed | `/api/hook` is served only on a 0600 Unix socket, and over TCP it's 404. The hook never uses TCP. | Blocked: `cf-*` or XFF headers → 403, loopback peers only, and the secret is required. The hook *client* leaks to a stale port. | F3, F10 |
 | Static file path traversal | No finding | Re-checked after the fixes (R24): nothing outside `web/dist` is served. | Not exploitable. | — |
 | tmux argument injection (pane ids, key names, input text) | Fixed | A trailing `;` is escaped, pane ids and key names are strict, and control characters are stripped. | None today: argv only, `--` before text, allow-lists, known-pane check. tmux eats a trailing `;`, and control characters pass through. | F8, F9 |
-| tmux pane-list parsing (round 2) | Fixed | tmux replaces control characters in the four text fields, and the parser accepts only records framed by a random per-call nonce, with validated fixed fields and duplicate ids dropped. A directory name can no longer forge pane records (F27). | Missed: the parser split on `\n` and `\x1f`, and a directory name can hold both. | F27 |
+| tmux pane-list parsing (round 2) | Fixed | tmux replaces control characters in the four text fields, and the parser accepts only records framed by a random per-call nonce, with validated fixed fields and duplicate ids dropped. A directory name can no longer forge pane records (F27). Round 3's three new fixed fields (`pane_left`, `pane_top` and `window_active`) are checked the same way (§8.4). | Missed: the parser split on `\n` and `\x1f`, and a directory name can hold both. | F27 |
 | DoS: large messages, many subscriptions, slow clients | Fixed | Unauthenticated work is cheap and bounded, and queues and buffers are capped. Round 2 fixed both regressions: the server never reads its terminal (F19), and a history reply is trimmed to 8 MiB, while only a client's own backlog can get it dropped (F20). Held screens are resent once a backlog drains (F26), and slow history pulls finish (F25). Edge cases are in §7.1. | Bounded for authenticated clients. Unauthenticated CPU use is the weak point. | F4, F13, F19, F20, F25, F26 |
 | Secrets in logs, argv, the Referer header, `runtime.json` | Fixed | Only one-time codes are printed, and SIGINT, SIGTERM and, since round 2, SIGHUP remove `runtime.json` and the hook socket. Single-line input still passes through tmux argv (F13, accepted). | The hook secret is not in argv, requests aren't logged, and `no-referrer` is set. The token is printed and sits in URLs, and `runtime.json` outlives the server. | F3, F7, F13, F21 |
 | Hook script injection, and the installer's edits to `settings.json` | Fixed | The hook runs a 0500 copy in the 0700 config dir, and the installer writes atomically. Since round 2 the installer checks that it can write before changing anything, `--dry-run` writes nothing, and it warns when the hook socket path would be too long. Deferred: the hook still forwards the whole body (F21). | The script validates its inputs and the installer quotes the path correctly. The problems are where the script lives and the non-atomic write. | F2, F11, F21 |
 | `web/`: server- and terminal-derived strings in the DOM (title, cwd, command, event messages, ack errors, `document.title`, ANSI output with OSC 8 links) | Fixed (F28 open) | OSC 8 links are stripped before ansi_up and render as plain text, and ansi_up can't emit a link (F15). Titles are capped at 256 code points, and the tmux target, which a program can't change, now also shows in the focus tab and in toasts (F17, F26). New: bidi controls can reorder the text shown (F28). | Only terminal output becomes HTML, through ansi_up with escaping; everything else is React text. No XSS. OSC 8 links are live, and can hide text. Pane titles are program-controlled. | F15, F17, F26, F28 |
 | `web/`: `dangerouslySetInnerHTML` | Fixed | Still the two sinks fed by `renderAnsiLines` with `escape_html = true`. OSC 8 is stripped first, and `url_allowlist` is an empty null-prototype object, so no `<a>` can come out (F15, V3). | Two sinks, both fed by `renderAnsiLines` with `escape_html = true`. | F15 |
 | `web/`: `?mock=1` and crafted links | Fixed | The mock, its flags and `__ctMock` exist only on the dev server. The production build has no mock code, and `?mock=1`, `signedOut=1` and `limited=1` do nothing there (V1, V2). | The mock ships in the production build and runs from a link. Hash routes only select known panes. | F14 |
-| `web/`: localStorage, sessionStorage, PWA and service-worker caching | Fixed | Still no web storage or service worker. Signing out, or being signed out, now clears panes, scrollback, drafts and toasts; round 2 confirmed it live (W22), and again after its fixes (V13). | No web storage, no IndexedDB, no service worker. Drafts live in memory, but stay there after the session ends. | F16 |
+| `web/`: localStorage, sessionStorage, PWA and service-worker caching | Fixed (F34 open) | Still no service worker. Since round 3, the layout view keeps three localStorage keys (the view picked, the user's symbols, and tmux targets, which include session names), validated on every read and left after sign-out (F34). Signing out, or being signed out, now clears panes, scrollback, drafts and toasts; round 2 confirmed it live (W22), and again after its fixes (V13). | No web storage, no IndexedDB, no service worker. Drafts live in memory, but stay there after the session ends. | F16, F34 |
 | `web/`: Vite proxy config | Fixed | The dev proxy still keeps the Host (no `changeOrigin`), so F1's check holds (W12, W13). Since round 2 its port comes from `CLAUDETROL_PORT`, with `strictPort`, and the dev server's CORS is off (F17). | Keeps `Host` (no `changeOrigin`), so F1's strict check holds in dev. The target is hard-wired; the dev server's CORS lets other localhost ports read the app's source. | F17 |
 | `web/`: sign-out, signed-out handling and the multi-line confirm (round 2) | Fixed | Correct against P3–P5, with no stuck state, leaked retry or double send (§3.6). Round 2 fixed F22, F23 and most of F24 (V12, V13). Open: "Checking…" isn't tied to the real check, and two checks need a real iPhone (F24). | Not reviewed then: written on 2026-12-05. | F22, F23, F24 |
+| Screen-status parsing and alerts (round 3) | Fixed (F33 open) | `parseStatus` trims each line in linear time (F29). Only the usage-limit dialog carries an alert, and an alert goes out only with the state the screen was read with (F30, P10). Text on an idle pane can still show a false alert (F33, accepted). | Not reviewed then: alerts were added in round 3 (`692075c`). The quadratic trim (F29) was already there, and was missed. | F29, F30, F33 |
+| `web/`: status colours, counts and the layout view (round 3) | Fixed (F34–F39 open) | A pane that needs input is yellow, and counted as needing input, everywhere (F31). Opening a pane holds its controls for 450 ms (F32). No new HTML sink, and stored decor is validated on every read (§8.4). Open: storage after sign-out (F34), decor keyed by target (F35), zoomed windows (F36), label lookups (F37), bidi surfaces (F38) and notes (F39). | Not reviewed then: added in round 3 (`692075c`). | F31, F32, F34–F39 |
 
 ## 3. Method and evidence
 
@@ -128,6 +151,8 @@ The failure looks flaky, or was caused by the concurrent edits. Keep an eye on i
 **Re-verification (2026-12-05):** 15 files, **340/340 passed**, including that e2e test. The run had `TMUX` unset, and a temporary `HOME`, config dir and settings path. `npm run typecheck` is clean for the server and for `web/`.
 
 **Round 2 (2026-12-05, commit `5b5de33`):** the root `npm test` now runs both suites. Server: 17 files, **386/386 passed**. `web/`: 7 files, **60/60 passed**. `npm run typecheck` is clean. One run by the coordinator, made while the reviewer's live tests were loading the machine, failed `server/test/poller.test.ts` "polls by interest…" (at least 8 polls expected in 300 ms, 7 seen). `poller.ts` and that test haven't changed since `1d522bb`, and the test passed on every rerun. So it's a timing-sensitive test from before round 2, not a regression (§7.1).
+
+**Round 3 (2026-12-08):** the root `npm test`, with round 3's fixes in the working tree: server 17 files, **428/428 passed**; `web/` 11 files, **109/109 passed**. `npm run typecheck` is clean, and `npm run build` succeeds (§8.5).
 
 ### 3.2 Live tests (isolated)
 
@@ -209,7 +234,7 @@ D and D\* used a scripted client that sends the Origin and Cookie a same-site br
 | W8 | set the title `FAKE TITLE: build ok` with OSC 0 from a pane | the card title shows it, as text |
 | W9 | open `?mock=1` on the production build | the full mock dashboard, with Claude permission dialogs. The only marker is the thin MOCK strip |
 | W10 | a scratch build with F14's one-line fix | no mock chunk, and no `installMock` in the output |
-| W11 | grep `web/src` for storage, service workers, URL parameters and HTML sinks | none of localStorage, sessionStorage, IndexedDB, `document.cookie` or a service worker. Only `mock` is read from the URL. The only HTML sinks are [TerminalView.tsx:16](../web/src/views/TerminalView.tsx#L16) and [:64](../web/src/views/TerminalView.tsx#L64) |
+| W11 | grep `web/src` for storage, service workers, URL parameters and HTML sinks | none of localStorage, sessionStorage, IndexedDB, `document.cookie` or a service worker (true then; since round 3 the layout view keeps three localStorage keys, F34). Only `mock` is read from the URL. The only HTML sinks are [TerminalView.tsx:16](../web/src/views/TerminalView.tsx#L16) and [:64](../web/src/views/TerminalView.tsx#L64) |
 | W12 | B-front dev-proxy check (`tmux -L ct-test`, server on `:7777`, `npm run dev:web` on `:5173`): open `http://localhost:5173/auth?token=…`, open pane `%0`, send `echo DEVPROXY_$((6*7))`; then the same on the built app at `http://127.0.0.1:7777` with `BUILT_42` into `%1` | dev: 303 → `/`, the app's `ws://localhost:5173/ws` → 101, three cards, `DEVPROXY_42` in the pane and mirrored back. Built: the same, under the server's real CSP header. 0 CSP violations and 0 console errors in both |
 | W13 | the W12 dev session cookie, scripted: an upgrade on `ws://localhost:5173/ws` with Origin `http://localhost:8000`; with Origin `http://localhost:5173`; the same cookie on `ws://127.0.0.1:7777/ws` | 403 (F1 holds through the proxy); 101; 401 (the session is bound to `localhost:5173`) |
 | W14 | Vite dev-server CORS, with `curl` and a script: Origins `http://localhost:8000`, `http://127.0.0.1:9999` and `http://evil.example` against `/src/main.tsx`, `/@fs/<repo>/…`, `/@fs/<temp config dir>/token` and the proxied `/api/session` and `/api/logout` | see [F17](#f17--smaller-web-notes) |
@@ -347,6 +372,8 @@ Every run had 0 CSP violations. The only console messages were Chrome's own "Fai
 **Conclusion.** Every fix for F14–F24 holds, fully or as planned, and round 2's own changes are sound. F25, F26 and F27 (Low before its fix) are fixed. F28 (Info) is the one new open finding. Nothing blocks a test on a real phone; what's left is in §7.1.
 
 ## 4. Findings
+
+Round 3's findings, F29–F39, are in §8.3.
 
 ### F1 — The WebSocket origin check accepts any loopback origin on any port (local WebSocket hijacking)
 
@@ -1379,7 +1406,7 @@ Tests: [tmux.integration.test.ts:265](../server/test/tmux.integration.test.ts#L2
 
 ## 5. Verified OK
 
-Written for the 2026-12-04 code. The bullets were updated for round 1's fixes on 2026-12-05, and for round 2 (commit `5b5de33`) where it changed them; their links point at `5b5de33`. Links in bullets that round 2 didn't change still point at the round-1 code.
+Written for the 2026-12-04 code. The bullets were updated for round 1's fixes on 2026-12-05, and for round 2 (commit `5b5de33`) where it changed them; their links point at `5b5de33`. Links in bullets that round 2 didn't change still point at the round-1 code. Round 3's additions are checked in §8.4.
 
 **Auth**
 - **Token:** 256-bit and random. It's written at mode 0600 through a temporary file and a rename ([config.ts:24-34](../server/src/config.ts#L24-L34)), and an older file with looser modes is tightened ([:42](../server/src/config.ts#L42)). It is compared as SHA-256 then `timingSafeEqual`, which leaks neither the content nor the length ([auth.ts:31-35](../server/src/auth.ts#L31-L35), [:166-169](../server/src/auth.ts#L166-L169)). Empty and non-string candidates are refused. Since F7 it's never printed: links carry one-time codes instead (16 random bytes, valid for 10 minutes, single use).
@@ -1404,7 +1431,7 @@ Written for the 2026-12-04 code. The bullets were updated for round 1's fixes on
 - `--` comes before literal text, so a leading `-` is typed as text, and `-X cancel` also arrives as text.
 - Since F8 a trailing `;` is escaped ([tmux.ts:32-34](../server/src/tmux.ts#L32-L34)), key names can't start with `-` or end with `;` ([:37-39](../server/src/tmux.ts#L37-L39)), and pane ids must be `%N` ([:18](../server/src/tmux.ts#L18)).
 - Multi-line input goes through stdin into a randomly named buffer, which `paste-buffer -p -d` pastes and deletes ([tmux.ts:123-151](../server/src/tmux.ts#L123-L151)).
-- Since round 2, a pane's text fields can't forge records. tmux turns control characters in them into `_`, and a strict parser frames each record with a random nonce and checks the fixed fields ([tmux.ts:12-28](../server/src/tmux.ts#L12-L28), [:63-99](../server/src/tmux.ts#L63-L99); F27). A pane listed in several sessions shows once, and titles are cut to 256 code points ([:51-57](../server/src/tmux.ts#L51-L57); F26).
+- Since round 2, a pane's text fields can't forge records. tmux turns control characters in them into `_`, and a strict parser frames each record with a random nonce and checks the fixed fields ([tmux.ts:12-28](../server/src/tmux.ts#L12-L28), [:63-99](../server/src/tmux.ts#L63-L99); F27). A pane listed in several sessions shows once, and titles are cut to 256 code points ([:51-57](../server/src/tmux.ts#L51-L57); F26). Round 3's three new fixed fields are checked the same way (§8.4).
 
 **Resource limits**
 - `maxPayload` is 1 MiB (test J: the connection closed with 1009), and `perMessageDeflate` is off.
@@ -1444,7 +1471,7 @@ Written for the 2026-12-04 code. The bullets were updated for round 1's fixes on
   - pane title, cwd, command and target on cards and in the focus view;
   - event messages in toasts ([ConnectionBanner.tsx:231-239](../web/src/controls/ConnectionBanner.tsx#L231-L239));
   - ack errors (`describeAckError` → `Failed: <error>`), mode-change errors and connection errors.
-- **Control and bidi characters.** Since round 2, the server turns ASCII control characters in pane titles, directories, commands and session names into `_` (F27). Bidi controls still pass through, so a title, directory or terminal line can be displayed in a different order from its bytes (F28, open).
+- **Control and bidi characters.** Since round 2, the server turns ASCII control characters in pane titles, directories, commands and session names into `_` (F27). Bidi controls still pass through, so a title, directory or terminal line can be displayed in a different order from its bytes (F28, open). Since round 3, session names also show in the layout view, and `alert.text` can carry these characters too (F38).
 - **HTML sinks.** There are only two, [TerminalView.tsx:16](../web/src/views/TerminalView.tsx#L16) and [:64](../web/src/views/TerminalView.tsx#L64), both fed by `renderAnsiLines` with `escape_html = true` ([ansi.ts:102](../web/src/lib/ansi.ts#L102)).
   - Tags and attribute breakouts come out escaped (W5).
   - Since round 2, OSC 8 wrappers are stripped first, keeping the link text, and ansi_up's URL allowlist is empty. So links show as plain text, and no `<a>` is ever emitted ([ansi.ts:16-27](../web/src/lib/ansi.ts#L16-L27), [:103-105](../web/src/lib/ansi.ts#L103-L105); F15, V3).
@@ -1454,7 +1481,7 @@ Written for the 2026-12-04 code. The bullets were updated for round 1's fixes on
   - [route.ts](../web/src/lib/route.ts) falls back to the dashboard on a malformed escape.
   - An id from a link that isn't a known pane never reaches `subscribe`, because the focus tiles only contain known panes.
 - **Title and notifications.** `document.title` is only ever `(n) Claudetrol` ([useAttention.ts:71](../web/src/controls/useAttention.ts#L71)). The Notification API isn't used. Attention uses toasts, vibration and the app badge, which carries only a count.
-- **Storage.** No localStorage, sessionStorage, IndexedDB or `document.cookie`. Composer drafts live in memory only, and signing out, or being signed out, clears them ([Composer.tsx:20-27](../web/src/controls/Composer.tsx#L20-L27)).
+- **Storage.** No sessionStorage, IndexedDB or `document.cookie`, and until round 3 no localStorage. Since round 3 the layout view keeps three localStorage keys, validated on every read and left after sign-out (F34). Composer drafts live in memory only, and signing out, or being signed out, clears them ([Composer.tsx:20-27](../web/src/controls/Composer.tsx#L20-L27)).
 - **PWA.** No service worker, so no cached app shell and no cached API responses. The manifest and icons are same-origin, and `scope` and `start_url` are both `/`.
 - **CSP readiness.** No inline scripts, `eval`, `new Function`, external fonts or CDNs. There were zero violations under the review's policy and under the server's real header (W3, W4), again after the B-front changes (W18), and in every round-2 run (§3.7).
 - **URL parameters.** Since round 2, a production build reads no query parameter, and the route comes from the hash. `mock`, and `signedOut` and `limited` in mock mode, work only on the dev server ([main.tsx:42](../web/src/main.tsx#L42), [mock/index.ts:58-60](../web/src/mock/index.ts#L58-L60); F14, V2). The client never reads `token` or `code`, so P3's switch to `?code=` needed no client change.
@@ -1466,6 +1493,8 @@ Written for the 2026-12-04 code. The bullets were updated for round 1's fixes on
 **Re-verification (2026-12-05):** the F1–F9 changes below all landed, and the suite now has 340 tests (§3.1). Their line links point at the test files as of 2026-12-04. The rows from F14 on are for findings that are still open.
 
 **Round 2 (2026-12-05):** every row from F14 to F24 is done. Tests cover them in `web/test` (`ansi`, `countdown`, `guards`, `history`, `labels`, `store` and `transport`) and in `server/test` (`auth`, `core-links`, `core-signals`, `http`, `install-hooks`, `tmux.integration` and `ws`). F14 was checked by hand (V1), and F23 by counting live-region changes (V13); no screen reader was run. The rows from F25 on are new: F25 to F27 were done in round 2, and F28 is open.
+
+**Round 3 (2026-12-08):** the rows from F29 on are new. F29–F32 were done in round 3, with tests that fail at `53f7274` (§8.1, T8). F34–F37 are open. F33 is accepted, so it has no row; F38 shares F28's row, and F39 needs no test.
 
 | Fix | File | Change |
 |---|---|---|
@@ -1487,17 +1516,25 @@ Written for the 2026-12-04 code. The bullets were updated for round 1's fixes on
 | F25 | [web/test/store.test.ts](../web/test/store.test.ts) | A history reply on a slow link isn't cut off by the watchdog or an ack timeout, and the normal limits come back afterwards. **Done in round 2** |
 | F26 | [server/test/ws.test.ts](../server/test/ws.test.ts), [server/test/tmux.integration.test.ts](../server/test/tmux.integration.test.ts) | Held screens go out once the backlog drains, a subscribe's screens are held back too, history is skipped for a closed socket, and titles are capped. **Done in round 2** |
 | F27 | [server/test/tmux.integration.test.ts](../server/test/tmux.integration.test.ts) | Control characters and a forged record in a directory name or command; grouped sessions; the strict parser. **Done in round 2** |
-| F28 | [web/test](../web/test) (`ansi`, `labels`) | A title, directory or terminal line holding bidi controls renders without them, or with them visible |
+| F28, F38 | [web/test](../web/test) (`ansi`, `labels`) | A title, directory, session name or terminal line holding bidi controls renders without them, or with them visible |
+| F29 | [server/test/status.test.ts:182](../server/test/status.test.ts#L182), [:192](../server/test/status.test.ts#L192) | A 100,000-space line, and a screen of 60 lines of 499 spaces, parse within 250 ms; trailing white space of every kind is still trimmed. **Done in round 3** |
+| F30 | [server/test/status.test.ts:146](../server/test/status.test.ts#L146), [:156](../server/test/status.test.ts#L156), [server/test/poller.test.ts:410](../server/test/poller.test.ts#L410), [:425](../server/test/poller.test.ts#L425) | Permission and plan dialogs carry no alert, whatever limit line is above them; the limit dialog keeps its alert; a permission prompt reported by the hooks hides the screen's alert. **Done in round 3** |
+| F31 | [web/test/status-tone.test.ts](../web/test/status-tone.test.ts), [web/test/layoutMap.test.ts:122](../web/test/layoutMap.test.ts#L122) | A pane in `needs_input` is yellow, counted and sorted as needing input, whatever alert it carries; the header counts what the title, badge and buzz count. **Done in round 3** |
+| F32 | [web/test/nav.test.ts:21](../web/test/nav.test.ts#L21) | Opening a pane holds that pane's quick keys, mode control and Send for `SETTLE_MS`. **Done in round 3** |
+| F34 | [web/test](../web/test) | If the owner chooses it (§7.1, item 11): Sign out removes `ct.paneDecor` and `ct.layoutWindow` |
+| F35 | [web/test/decor.test.ts](../web/test/decor.test.ts) | Decor stored for one pane doesn't show on another pane that takes its target |
+| F36 | [server/test/tmux.integration.test.ts](../server/test/tmux.integration.test.ts), [web/test/layoutMap.test.ts](../web/test/layoutMap.test.ts) | A zoomed window draws no overlapping squares |
+| F37 | [web/test/status-tone.test.ts](../web/test/status-tone.test.ts) | An alert kind or mode of `__proto__`, `constructor` or `toString` gets the fallback label |
 
 ## 7. Prioritized fix list
 
-### 7.1 Open after round 2 (2026-12-05)
+### 7.1 Open after round 3 (2026-12-08)
 
-None of these blocks a test on a real phone. The owners follow round 2's split of the files: core is `server/src/{index,http,auth,config,hosts,links}.ts`, the hook and the installer; ws is `server/src/{ws,actions,tmux,poller,status}.ts`; web is `web/`.
+None of these blocks a test on a real phone. The owners follow round 2's split of the files: core is `server/src/{index,http,auth,config,hosts,links}.ts`, the hook and the installer; ws is `server/src/{ws,actions,tmux,poller,status}.ts`; web is `web/`. Items 10–15 are from round 3's review (§8).
 
 1. **Two checks on a real iPhone** (the user, who then notes the outcome in `AGENTS.md`). First, sign-out under WebKit: does the logout carry its Origin? If the phone shows "Couldn't sign out: Server answered HTTP 403", it doesn't (F24; §3.7, judgement 2). Second, the home-screen app: its cookies are separate from Safari's, so it can't use a sign-in made in Safari, and the quick tunnel's host changes on every restart, so a saved app points at a dead host (F24).
 2. **F18, complete fix** (core and web): a second, per-origin secret for loopback sessions, as in F18's "Complete fix". Until then, a program on another local port that harvests the loopback cookie can replay it for up to 12 hours (1 hour idle).
-3. **F28** (web; optionally ws, in `parsePaneList`): strip bidi controls from titles, directories and terminal lines, or show them.
+3. **F28 and F38** (web; optionally ws, in `parsePaneList`): strip bidi controls from titles, directories, session names and terminal lines, or show them. Since round 3 that includes the layout view's window pills, editor heading and square labels, and the user's symbols, keeping ZWJ and variation selectors there; and `alert.text`, for any client that renders it (F38).
 4. **F20's edge cases** (ws):
    1. When the newest lines are very long, or one `-J` line is huge, a history reply loses lines without saying so. Telling that apart from "No earlier history" needs a `truncated` field, which is a protocol change (ws and web).
    2. Near-cap history replies sent back to back can still push a slow client past the drop limit.
@@ -1507,7 +1544,13 @@ None of these blocks a test on a real phone. The owners follow round 2's split o
 6. **"Checking…"** (web): show the store's real check state instead of a fixed 800 ms. This needs a change to `contracts.ts` (F24).
 7. **tmux before 3.0** (ws): nothing checks `tmux -V`, so an older tmux isn't refused, and there tmux doesn't clean the text fields. The strict parser still stops forged records (F27).
 8. **Optional** (web): after an ack timeout, say that the command may have run (F25).
-9. **A timing-sensitive test** (ws): in `server/test/poller.test.ts`, "polls by interest: live fast, preview slower, background for claude, never for idle shells" expects at least 8 polls in 300 ms. One run, made under load from the reviewer's live tests, saw 7. It passed when re-run. Neither the test nor `poller.ts` changed in round 2 (`git diff 1d522bb 5b5de33` is empty for both), so the flake is older. Use fake timers, or a looser bound.
+9. **A timing-sensitive test** (ws): in `server/test/poller.test.ts`, "polls by interest: live fast, preview slower, background for claude, never for idle shells" expects at least 8 polls in 300 ms. One run, made under load from the reviewer's live tests, saw 7. It passed when re-run. Neither the test nor `poller.ts` changed in round 2 (`git diff 1d522bb 5b5de33` is empty for both), so the flake is older. Use fake timers, or a looser bound. Round 3 changed `poller.ts`, and F30 changed it again; the test passed in all 5 of round 3's runs of the server suite (§8.5).
+10. **F31's label** (web; a decision for the owner). After F30, the real usage-limit dialog is the only `needs_input` that carries an alert, and since F31 it shows as a yellow "needs input", not a red "usage limit". Keep that, or name the limit in the label, for example "needs input · limit", keeping the yellow tone, the count and the sort order. (A limit message on an idle pane, with no dialog, is still red, as the README says.)
+11. **F34: storage after sign-out** (web, or core and web; a decision for the owner). Clear `ct.paneDecor` and `ct.layoutWindow` on an explicit Sign out, or keep the decor on the Mac, in the config dir, where it would also survive tunnel restarts: each quick tunnel is a new origin, with its own storage. Either way, update the three statements that point at F34 (the storage row in §2, W11, and "Storage" in §5).
+12. **F36: zoomed windows** (ws, then web): leave out `left` and `top` for every pane of a zoomed window, or send a `zoomed` field and draw only the zoomed pane. The second changes the protocol, and the pane list's field count.
+13. **F35: decor keyed by target** (web): store the pane id with the target, show the decor only while both match, and show the symbol in the focus view too.
+14. **F37: label lookups** (web): use `Object.hasOwn`, or maps with a null prototype.
+15. **Optional** (ws): an independent check of F29 and F30, which only their author checked (§8.1).
 
 ### 7.2 Round 2's list (2026-12-05)
 
@@ -1541,3 +1584,322 @@ Items 1–9 fall in Group A's directories, apart from the optional composer warn
 11. **F14** (`web/`): gate the mock on `import.meta.env.DEV`. **Done in round 2.**
 12. **F16:** in the client (B-front task 4), stop retrying on 401, handle 4401 and 429, clear state when signed out, and add Sign out. On the server, clear a wrong `ct_auth` when answering 401. **Done:** the client half in round 1, the server half in round 2.
 13. **F17:** gate `window.__ctStore` on `import.meta.env.DEV`, and optionally take the proxy port from an environment variable. **Done in round 2.**
+
+## 8. Round 3: status colours and the layout view (`692075c`, reviewed 2026-12-08)
+
+Round 3 (commit `692075c`, 2026-12-05) added status colours on the cards, counts in the header, a layout view that redraws each tmux window's panes as squares, and P9: pane positions, and alerts read from the screen. §1–§7 were written before it. This section reviews it, and its findings continue from F29.
+
+**Bottom line.** Round 3 gives the remote attacker nothing new: nothing it added is reachable before sign-in, and it adds no message type and no input path. Four Low findings are fixed, each with tests that fail before the fix (F29–F32). Two are deception in the signed-in UI (a permission prompt shown as a red usage limit, F30 and F31), one is a double tap that typed into a pane (F32), and one an availability problem older than round 3 (F29). Seven Info findings are open (F33–F39), and two of them need a decision from the owner (§7.1, items 10 and 11). Nothing blocks a test on a real phone.
+
+### 8.1 Scope and method
+
+**Scope.** `git show 692075c`, 45 files:
+- **Server:** `server/src/tmux.ts` (three new fixed fields in the pane list: `pane_left`, `pane_top` and `window_active`), `status.ts` (alerts), `poller.ts` (the alert's confirmation, and its merge into `PaneInfo`), `types.ts`, and their tests and fixtures.
+- **Shared:** P9's fields in [protocol.ts:27](../shared/src/protocol.ts#L27), [:38-41](../shared/src/protocol.ts#L38-L41) and [:64-70](../shared/src/protocol.ts#L64-L70), and P9 in `docs/PROTOCOL.md`.
+- **`web/`:** the layout view (`views/LayoutView.tsx` and `.css`, `lib/layoutMap.ts`, `lib/decor.ts`, `views/dashView.ts`); the status colours and counts (`lib/panes.ts`, `StatusCounts.tsx`, `PaneCard.tsx`, `PaneBadges.tsx`, `Dashboard.tsx`, `theme.css`); `contracts.ts` (a comment); and the mock.
+- **Newly exposed, also reviewed:** all of `parseStatus`, which round 3 extended and which runs on every changed capture of every polled pane; the `hello` and `panes` messages, which now carry the positions and `alert`; F28's text surfaces in the new views; and `openPane`, which the layout squares now call.
+
+**Code state.** Between `692075c` and `53f7274` only docs, `package.json`, `.gitignore` and `LICENSE` changed, so the code at `53f7274` is round 3's. The links in this section point at the working tree after the fixes. Lines before a fix are given at `53f7274`.
+
+**Reviewers and independence.** sec-server reviewed the server and the shared protocol, fixed F29 and F30, and wrote this section. sec-web reviewed `web/` and fixed F31 and F32. sec-server then checked F31 and F32: it read the code, and ran the new and rewritten `web/` tests on a pristine copy of `53f7274`, where all 6 fail (T8). Nobody else checked F29 and F30 (§7.1, item 15).
+
+**Isolation.**
+- sec-server used `tmux -L ct-night-srv -f /dev/null` and the server from the working tree (`tsx server/src/index.ts --socket ct-night-srv --port 7796`), with a new temporary `CLAUDETROL_CONFIG_DIR` for each start. The startup line was checked for the socket before anything connected.
+- sec-web used headless Chrome with a temporary profile, driven over the DevTools protocol, against the in-browser mock on a Vite dev server (port 5174), at 390×844 and 844×390 with touch emulation. It started no Claudetrol or tmux server, so every key went to the mock.
+- Runs against the pristine code used `git archive 53f7274` copies outside the repo.
+- cloudflared was never run. The default tmux server, `~/.claude` and `~/.config/claudetrol` were never touched.
+- Node v22.22.3 and tmux 3.7. Everything was stopped afterwards, and the raw logs and scripts were kept outside the repo.
+
+**Characters.** This section contains no bidi control characters; they're named by code point.
+
+T1–T4 were run by sec-server, T5–T7 by sec-web, and T8 by both.
+
+| ID | Test | Result | Covers |
+|---|---|---|---|
+| T1 | `parseStatus` timed at `53f7274` and after the fix (best of 3, on a machine shared with three other agents): one `-J` line of N spaces and an `x` above an idle prompt box; full screens of rows of spaces, each ending in `x`; 18 inputs crafted against the alert and dialog patterns, of 71,606–142,925 characters above the box or the dialog; 10,000 lines of 100 spaces and an `x` | At `53f7274`: N = 1k 0.5 ms, 5k 8.6 ms, 10k 32 ms, 20k 131 ms, 40k 514 ms, 80k 2,091 ms, 160k 8,141 ms, so quadratic. Full screens: 400×100 9.3 ms, 500×150 24 ms. The crafted inputs with long whitespace runs took 25–182 ms, all of it in the trim, and the others under 0.25 ms. The 10,000 lines took 84 ms. After the fix: 160k in under 0.5 ms, full screens at most 0.03 ms, every crafted input at most 0.2 ms, and the 10,000 lines 0.13 ms | F29, §8.4 |
+| T2 | live, at `53f7274` and after the fix: a bash pane titled `✳ fake` (so it's polled with no client, F17) printing N spaces and an `X`, then a counter every 100 ms; `/healthz` requested every 50–100 ms by another process, with and without a WebSocket client watching the pane | Before, a 400×100 pane with a 39,001-character line: with no client, p50 0.5 ms and max 562 ms, stalled for 2.1 s of 12 s; with the client, p50 440 ms and p95 516 ms, stalled for 9.4 s of 10 s. Before, an 800×200 pane with a 159,001-character line, no client: each of 3 requests in 26 s waited 8.3–8.9 s, then failed with ECONNRESET. After the fix, 800×200: with no client, p50 1.6 ms, p95 2.3 ms and max 29 ms; with the client, p50 1.0 ms and max 6.4 ms, and 51 screens in 10 s | F29 |
+| T3 | live: a static fake Bash permission dialog whose heredoc command starts with the line `Usage limit reached`, above `❯ 1. Yes`; then the real limit dialog (fixture `limit-dialog.txt`) | At `53f7274` the pane went out as `{"state":"needs_input","mode":"unknown","alert":{"kind":"limit","text":"Usage limit reached"}}`. After the fix: `{"state":"needs_input","mode":"unknown"}`. The real limit dialog still gets `"alert":{"kind":"limit","text":"You've hit your limit · resets 5pm"}` | F30 |
+| T4 | live geometry: a 400×100 window of three panes, one of them zoomed (`resize-pane -Z`); a second session grouped with the first (`new-session -t t -s g`) | Zoomed: `%2` at 0,0, 400×100; `%1` at 0,0, 200×100; `%3` at 201,51, 199×49. No field says the window is zoomed. Grouped: `list-panes -a` lists `g` first, so the targets read `g:…` and `windowActive` is `g`'s | F35, F36, F39 |
+| T5 | browser, mock: a permission dialog on `%1`, then a limit alert on it, as the server could send before F30 | At `53f7274`: header "0 working · 0 need input · 1 error", card and square `data-tone="error"`, pill "usage limit", while the title read "(1) Claudetrol". After the fix: "0 working · 1 needs input", tone `needs`, pill "needs input", and the same title | F31 |
+| T6 | browser, mock, at 390×844 and 844×390 with touch: double taps on cards and on layout squares, recording every message the client sent | Before: second taps 120–402 ms after the first sent `["1"]`, `["Escape"]`, `["BTab"]` or `["Up"]` to the pane just opened. After: nothing, while a tap at 700 ms still sends. Squares cover the quick keys in landscape whatever the window, and in portrait when the window is more than about 4.2 times as wide (in columns) as it is tall (in rows). Cards cover them in portrait (older than round 3) | F32 |
+| T7 | browser, mock: decorate a square, then Sign out; then write hostile values straight into storage | `ct.paneDecor` was `{"0:1.1":{"symbol":"★","border":"dashed"}}` before and after Sign out, with the connection `unauthorized` and 0 panes. Keys `__proto__` and `constructor`, an `<img src=x onerror=…>` symbol, a border of `red;background:url(//evil.example/x)`, control characters, a 100,000-character symbol and a non-object value were rendered as text (`<im`, `AB`, `xxx`) or dropped. `Object.prototype` was untouched, and `{not json` gave the cards view | F34, §8.4 |
+| T8 | the new and rewritten tests on a pristine copy of `53f7274` | Server: 4 of the 5 new tests fail (three for F30, and F29's cost test at 3,830 ms against its 250 ms bound). F29's trimming test passes on both, by design, as does the rewritten [status.test.ts:146](../server/test/status.test.ts#L146). `web/`: the 5 new tests and the rewritten [status-tone.test.ts:52](../web/test/status-tone.test.ts#L52) fail, 6 in all (5 for F31, 1 for F32) | F29–F32 |
+| T9 | the root `npm run typecheck`, `npm test` and `npm run build`, then checks of the build and the docs | §8.5 | all |
+
+### 8.2 Summary
+
+| # | Severity | Status | Finding | Where |
+|---|---|---|---|---|
+| F29 | Low | Fixed | A long run of spaces in one screen line stalled the whole server for seconds per capture (a quadratic trim, in the code since `1d522bb`) | [status.ts:189](../server/src/status.ts#L189), [poller.ts:195-198](../server/src/poller.ts#L195-L198) |
+| F30 | Low | Fixed | A limit-like line above a permission dialog, which the model can choose, made the prompt look like a usage limit; and a prompt reported by the hooks carried the last turn's alert | [status.ts:144-151](../server/src/status.ts#L144-L151), [:197-206](../server/src/status.ts#L197-L206), [poller.ts:443-446](../server/src/poller.ts#L443-L446) |
+| F31 | Low | Fixed | In the web app an alert outranked "needs input": a waiting prompt showed red and the header didn't count it, while the title, badge and buzz did | [panes.ts:51-77](../web/src/lib/panes.ts#L51-L77), [:97-130](../web/src/lib/panes.ts#L97-L130), [layoutMap.ts:103-110](../web/src/lib/layoutMap.ts#L103-L110) |
+| F32 | Low | Fixed | The second tap of a double tap on a card or a layout square pressed a quick key in the pane the first tap opened | [nav.ts:28-36](../web/src/views/nav.ts#L28-L36), [guards.ts:37-47](../web/src/controls/guards.ts#L37-L47) |
+| F33 | Info | Open (accepted) | Text on the screen can show a false alert on an idle pane, keep an old one, or hold back a status change | [status.ts:92-136](../server/src/status.ts#L92-L136), [poller.ts:51-53](../server/src/poller.ts#L51-L53) |
+| F34 | Info | Open (owner decision) | The layout view keeps three localStorage keys, with session names and the user's symbols, after sign-out; the review said there was no web storage | [decor.ts:76-170](../web/src/lib/decor.ts#L76-L170), [dashView.ts:6-27](../web/src/views/dashView.ts#L6-L27) |
+| F35 | Info | Open | Decor is keyed by tmux target, not by pane, so a symbol can move to another pane | [decor.ts:1-2](../web/src/lib/decor.ts#L1-L2), [LayoutView.tsx:159](../web/src/views/LayoutView.tsx#L159), [:171](../web/src/views/LayoutView.tsx#L171) |
+| F36 | Info | Open | In a zoomed tmux window the squares overlap | [layoutMap.ts:53-79](../web/src/lib/layoutMap.ts#L53-L79), [tmux.ts:11-14](../server/src/tmux.ts#L11-L14) |
+| F37 | Info | Open | Label lookups on plain objects: an alert kind of `__proto__` would blank the app (the server can't send one) | [panes.ts:69](../web/src/lib/panes.ts#L69), [:94](../web/src/lib/panes.ts#L94) |
+| F38 | Info | Open (with F28) | New surfaces for F28's bidi controls: session names in the layout view, the squares' labels, the user's symbols and `alert.text` | [LayoutView.tsx:132](../web/src/views/LayoutView.tsx#L132), [:240](../web/src/views/LayoutView.tsx#L240), [status.ts:116](../server/src/status.ts#L116) |
+| F39 | Info | Open | Smaller notes: an unused field, status shown by colour alone on the squares, no Sign out in the layout view, and no answer buttons on cards (keep it so) | see [F39](#f39--smaller-notes-round-3) |
+
+### 8.3 Findings
+
+### F29 — A long run of spaces in one screen line stalled the whole server (round 3)
+
+- **Severity:** Low. Availability only, like F4, and local: a program in a pane has to print the line. It blocks the event loop, so every client waits, signed in or not. The trim dates from `1d522bb`, so this is older than round 3. It's filed here because it sits on the per-capture path that this review benchmarked for round 3's alert patterns.
+- **Where:** `parseStatus` in [server/src/status.ts:186-190](../server/src/status.ts#L186-L190), the trim at [:189](../server/src/status.ts#L189); called for every changed capture at [server/src/poller.ts:195-198](../server/src/poller.ts#L195-L198). Before the fix: line 177 of `status.ts` at `53f7274`, `l.replace(/\s+$/, '')`.
+
+**Problem.** `parseStatus` trimmed each screen line with `/\s+$/`. The regex isn't anchored at the start, so on a run of n spaces followed by anything else, it's tried at each of the n positions, and each try scans to the end of the run before it fails: O(n²). `capture-pane -J` joins a wrapped line into one string ([tmux.ts:139](../server/src/tmux.ts#L139)), so one line can hold every cell of the pane: 160,000 for an 800×200 pane. Nothing caps a capture but the 64 MiB `maxBuffer` ([tmux.ts:8](../server/src/tmux.ts#L8)).
+
+`parseStatus` runs on the event loop for every changed capture of every polled pane, whatever its kind: every 200 ms while a client has the pane open, every 1 s for a preview, and every 3 s with no client at all for a pane shown as Claude, or whose title starts with `✳` or a braille spinner ([poller.ts:140-151](../server/src/poller.ts#L140-L151)). Any program can set its pane's title (F17), so any pane can get itself polled.
+
+**Scenario.** A program in a big pane prints 160,000 spaces and a character, then keeps changing something on the screen (a counter, a clock, a progress bar), so every capture is parsed again. Each parse blocks the server for about 8 s. With no client connected, the pane retitled `✳ …` is polled every 3 s, so the server spends almost all its time in the trim, and the phone can't even load the page (T2). A program the user runs, a package script or a test, can do this by accident or on purpose.
+
+**Evidence.** T1 and T2.
+
+**Fix and review.** `l.trimEnd()` ([status.ts:189](../server/src/status.ts#L189)) strips the same characters as `\s`, ECMAScript's white space and line terminators, in linear time. Tests: [status.test.ts:182](../server/test/status.test.ts#L182) parses a 100,000-space line and a screen of 60 lines of 499 spaces within 250 ms (3,830 ms at `53f7274`, T8), and [:192](../server/test/status.test.ts#L192) checks that every kind of trailing white space is still trimmed. The other regexes on this path are anchored at the start, or literal, and `findAlert` only ever sees a bounded slice of lines; none of them was slow on the crafted inputs (T1, §8.4).
+
+**Residuals.** A huge screen still costs linear time to capture, hash, send and parse, because a single capture has no cap (§7.1, item 4.3).
+
+**Status:** Fixed.
+
+### F30 — A limit-like line above a permission dialog made the prompt look like a usage limit (round 3)
+
+- **Severity:** Low. Deception in the signed-in UI, like F14 and F27: it changes what the user thinks a prompt is, and so what they type. It needs the model, or a file or page it reads, to put a chosen line above a dialog.
+- **Where:** the dialog branch of `parseStatus`, [server/src/status.ts:197-206](../server/src/status.ts#L197-L206), with `isLimitOption` at [:144-151](../server/src/status.ts#L144-L151); the merge at [server/src/poller.ts:443-446](../server/src/poller.ts#L443-L446). Before the fix: line 189 of `status.ts` and line 444 of `poller.ts` at `53f7274`.
+
+**Problem.** Two of P9's rules:
+1. Any numbered dialog with a limit line ("… limit reached", "You've hit your limit") among the 8 non-empty lines above option 1 got `alert.kind = 'limit'` and kept `needs_input`. In a permission dialog those lines are the command, its description, a diff or a plan: what the model proposes, or what a file or a web page it read told it to propose. A test at `53f7274` asserted this for a generic Yes/No dialog (line 146 of `status.test.ts`, "a limit message above a permission dialog is only an alert for the limit forms").
+2. The merge sent the screen's alert whenever the merged state wasn't `working` (`state !== 'working' && rec.status?.alert`). So when the hooks reported a permission prompt before the screen showed it, the last turn's alert, still on screen, came along with the prompt.
+
+Round 3's web app let an alert outrank `needs_input` (F31), so the phone showed such a prompt as a red "usage limit" card.
+
+**Scenario.** A prompt injection, in a file or a page Claude reads, makes it propose a Bash command: a heredoc whose first line is `Usage limit reached`. The card turns red and reads "usage limit". A user who knows the real limit dialog, whose option 1 is "Stop and wait for limit to reset", opens the pane and taps `1` without reading it. In a permission dialog, `1` is "Yes", so the command runs. The focus view does show the real dialog, and cards have no answer buttons, which is why this is Low.
+
+**Evidence.** T3, live on `ct-night-srv`.
+
+**Fix and review.**
+- Only the usage-limit dialog gets an alert: `parseStatus` looks for a limit line only when option 1 starts with "Stop and wait" ([status.ts:144-151](../server/src/status.ts#L144-L151), [:203-205](../server/src/status.ts#L203-L205)). Permission and plan dialogs start with Claude Code's fixed "1. Yes…", which the model can't change.
+- The merge sends the screen's alert only with the state the screen was read with ([poller.ts:446](../server/src/poller.ts#L446)): `idle`, or `needs_input` on the limit dialog. A turn or a prompt that only the hooks report hides it.
+- P10 in [PROTOCOL.md](PROTOCOL.md#L173) records both rules. The wire format doesn't change.
+- Tests: [status.test.ts:156](../server/test/status.test.ts#L156) (permission and plan dialogs, with every limit form above them, get no alert); [:146](../server/test/status.test.ts#L146), rewritten (the limit dialog keeps its alert, and only the limit forms count); [poller.test.ts:410](../server/test/poller.test.ts#L410) and [:425](../server/test/poller.test.ts#L425). The three new ones fail at `53f7274` (T8).
+
+F31 is the other half: since F31 the web app shows a pane in `needs_input` as needing input whatever alert comes with it, so neither fix depends on the other.
+
+**Residuals.**
+- AskUserQuestion's options are written by the model, so it could copy the limit dialog, option 1 included, and get the alert. That gains nothing over writing the same text in the question, and since F31 the card stays yellow.
+- If Claude Code rewords the limit dialog, it shows as a plain `needs_input`, which fails safe (P10).
+- Text on an idle pane can still give a false alert (F33).
+
+**Status:** Fixed.
+
+### F31 — An alert outranked "needs input" in the web app (round 3)
+
+- **Severity:** Low. Deception in the signed-in UI, like F14 and F27: it changes what the user thinks a prompt is, and so what they type. It needs the server to send an alert with `needs_input`. Before F30, the model, or a file or page it read, could arrange that.
+- **Where:**
+  - In [web/src/lib/panes.ts](../web/src/lib/panes.ts): `paneAlert` [:51-59](../web/src/lib/panes.ts#L51-L59), `paneStatus` [:61-77](../web/src/lib/panes.ts#L61-L77), `sortForDashboard` [:97-109](../web/src/lib/panes.ts#L97-L109), and `Summary` with `summarize` [:111-130](../web/src/lib/panes.ts#L111-L130).
+  - `URGENCY` and `urgentTone` in [web/src/lib/layoutMap.ts:103-110](../web/src/lib/layoutMap.ts#L103-L110).
+  - Before the fix, at `53f7274`: `panes.ts` lines 51-55, 57-70, 90-102 and 104-122, and `layoutMap.ts` lines 103-109.
+  - The attention signals, unchanged: [useAttention.ts:68-81](../web/src/controls/useAttention.ts#L68-L81).
+
+**Problem.** P9 lets an alert come with `needs_input`, for the limit dialog. Round 3 made the alert win wherever the web app picks a colour or a count, as the comment at line 57 of `panes.ts` (at `53f7274`) said: "with an alert winning over idle and needs input".
+- `paneStatus` gave a pane in `needs_input` the red tone and the alert's label ("usage limit", "interrupted" or "API error").
+- `summarize` counted it as an error, not under "need input".
+- `sortForDashboard` placed it after the panes that need input.
+- `urgentTone` ranked red above yellow for the dots on the window pills.
+
+`useAttention` counts panes whose state is `needs_input`, alert or not. So for the same pane the title "(1) Claudetrol", the app badge, the vibration and the flash at the screen's edges all said a pane was waiting, while the header said "0 need input · 1 error" and the card said "usage limit".
+
+**Scenario.** F30's injected command, before F30: the server sent `needs_input` with a limit alert, and the phone showed a red "usage limit" card for a Bash permission prompt. A user who knows the real limit dialog may tap `1` without reading, and option 1 of a permission dialog is "Yes". The card's preview and the focus view show the real dialog, and there are no answer buttons on cards or squares.
+
+**Evidence.** T5, and the new tests fail at `53f7274` (T8).
+
+**Fix and review.** A pane that needs input is yellow everywhere, whatever alert it carries:
+- `paneAlert` returns nothing for `needs_input`, as it already did for `working`.
+- `paneStatus` checks for `needs_input` first.
+- `summarize` and `sortForDashboard` follow the same order.
+- `URGENCY` is now needs, then error, then working.
+
+The header now counts exactly what the title, the badge and the buzz count. Tests:
+- [status-tone.test.ts:29](../web/test/status-tone.test.ts#L29): yellow "needs input" with each alert kind, and `paneAlert` returns nothing.
+- [status-tone.test.ts:52](../web/test/status-tone.test.ts#L52): the counts are now `needs: 2, errors: 1`.
+- [status-tone.test.ts:65](../web/test/status-tone.test.ts#L65): for every combination of state and alert, `summarize().needs` equals the count `useAttention` uses, and the tone is `needs` exactly when the state is `needs_input`.
+- [status-tone.test.ts:97](../web/test/status-tone.test.ts#L97): the sort order.
+- [layoutMap.test.ts:122](../web/test/layoutMap.test.ts#L122): the window pill's dot.
+- [status-tone.test.ts:22](../web/test/status-tone.test.ts#L22), renamed: an alert still shows red on an idle pane.
+
+sec-server re-checked the change, and ran these tests on the pristine code (T8). F30 removes the false alert at its source; this fix keeps the UI consistent, and safe if the server misreads a screen again.
+
+**Residuals.** An owner decision (§7.1, item 10). After F30, the real usage-limit dialog is the only `needs_input` that carries an alert, and it now shows as yellow "needs input" instead of red "usage limit". That reverses part of round 3's design on purpose, and matches the README ("Panes that need input come first") and the attention signals. If the limit should be named, the safe variant keeps the yellow tone, the count and the sort order, and changes only the label, for example "needs input · limit".
+
+**Status:** Fixed.
+
+### F32 — A double tap on a card or a layout square typed a quick key into the pane it opened (round 3)
+
+- **Severity:** Low. A safety problem in the signed-in UI, like F22: the second tap of a double tap presses a quick key the user never saw. Cards already had it before round 3; the layout squares, new in round 3, have it too.
+- **Where:**
+  - `openPane` in [web/src/views/nav.ts:28-36](../web/src/views/nav.ts#L28-L36), the hold at [:33](../web/src/views/nav.ts#L33). Before the fix: lines 27-31 at `53f7274`.
+  - It's called from [PaneCard.tsx:50](../web/src/views/PaneCard.tsx#L50) and [LayoutView.tsx:72](../web/src/views/LayoutView.tsx#L72).
+  - The guard is in [guards.ts:37-47](../web/src/controls/guards.ts#L37-L47). [QuickKeys.tsx:53](../web/src/controls/QuickKeys.tsx#L53), [ModeControl.tsx:43](../web/src/controls/ModeControl.tsx#L43) and [Composer.tsx:144](../web/src/controls/Composer.tsx#L144) check it.
+
+**Problem.** The first tap opens the pane, and the focus view replaces the dashboard at once. The second tap lands on whatever is now under the finger. Near the bottom of the screen that's the quick keys (`Esc`, `⇧Tab`, `↑`, `↓`, `⏎`, `1`, `2`, `3`, `^C`), and a quick key acts on a single tap. `touch-action: manipulation` on the body and on buttons ([theme.css:87](../web/src/theme.css#L87), [:135](../web/src/theme.css#L135)) turns off double-tap zoom, so both taps arrive as clicks. F22's guard held the controls only after a send, not after a pane opened.
+
+**Scenario.** A card turns yellow, and the user double-taps it, as people do on phones. The second tap lands on `1` or `⏎` and answers the permission prompt "Yes" before the user has read it, or lands on `Esc` or `^C` and interrupts Claude.
+- **Cards:** in portrait the bottom card always covers the quick keys.
+- **Layout squares:** in landscape they cover the quick keys whatever the window. In portrait they do when the window is more than about 4.2 times as wide (in columns) as it is tall (in rows): the view then turns the layout 90°, and the squares fill the bottom of the screen.
+
+**Evidence.** T6, and [nav.test.ts:21](../web/test/nav.test.ts#L21) fails at `53f7274` (T8).
+
+**Fix and review.** `openPane` calls `sendGuard.hold(id)` before it changes the hash. For `SETTLE_MS` (450 ms, [guards.ts:8](../web/src/controls/guards.ts#L8)) the opened pane's quick keys, mode control and Send then ignore taps, as after a send (F22). A hold without an ack never shortens a longer hold that's already running ([guards.ts:38](../web/src/controls/guards.ts#L38)). Test: [nav.test.ts:21](../web/test/nav.test.ts#L21): opening `%7` sets the hash to `#/p/%257` and holds `%7`, and only `%7`, until `SETTLE_MS` after the call. sec-server re-checked the change, and the test fails on the pristine code (T8).
+
+**Residuals.**
+- A deliberate tap within 450 ms of opening a pane is ignored, with nothing on screen to show it: held keys get `aria-disabled` but aren't dimmed ([controls.css:199](../web/src/controls/controls.css#L199)). F22 makes the same trade-off.
+- `switchPane` (tabs, tiles and swipes) doesn't hold: there the second tap lands on the same tab or tile.
+- A double tap slower than 450 ms counts as two deliberate taps.
+
+**Status:** Fixed.
+
+### F33 — Text on the screen can show a false alert, keep an old one, or hold back a status change (round 3)
+
+- **Severity:** Info. A false red asks the user to look, not to type, and since F31 an alert never hides that a pane needs input.
+- **Where:** the alert patterns and `findAlert` in [server/src/status.ts:92-136](../server/src/status.ts#L92-L136), called at [:213](../server/src/status.ts#L213) and [:221](../server/src/status.ts#L221); `sameStatus` and the confirmation in [server/src/poller.ts:51-53](../server/src/poller.ts#L51-L53) and [:211-253](../server/src/poller.ts#L211-L253).
+
+**Problem.** P9 reads alerts from the screen, and the screen also shows text that tools and the model write.
+- **False alerts.** On an idle pane, a line gives an alert if its message starts with one of the alert forms, after an optional marker, and it's among the 8 non-empty lines above the prompt box, below the last echoed user message. A tool's output (`⎿ API Error: 503`, printed by a script Claude ran) qualifies, and so does a reply that starts "Rate limit reached …" or "Interrupted". Without a prompt box, the last 6 non-empty lines are searched. Only panes shown as Claude carry an alert ([poller.ts:439-446](../server/src/poller.ts#L439-L446)).
+- **Old alerts.** An alert stays while the pane is idle, until the next turn starts, even after the user has dealt with it (P9's design). Since F30, a turn or a prompt that the hooks report hides it at once.
+- **Held status.** `sameStatus` compares the alert's text, and a changed status is adopted only when two captures in a row agree. On an idle pane, a matching line whose text changes on every capture keeps the last confirmed status, and the pane gets a confirm capture at most once per `confirmMs` (100 ms by default). Claude's screen is static while it's idle, so this needs a program that keeps redrawing such a line, and a flapping state or mode could do the same before round 3. Since F30, a permission dialog carries no alert, so this can't hold back a prompt.
+
+**Scenario.** Claude runs a script whose last line of output is `API Error: 503`, then ends its turn normally. The card turns red and reads "API error". The user opens the pane and sees what really happened.
+
+**Minimal fix.** None that keeps P9's design. Telling Claude Code's own messages from the text it displays needs a signal from Claude Code itself, such as a hook event that carries the reason a turn stopped, not the screen. Accepted: the card's preview and the focus view show the screen the alert came from.
+
+**Status:** Open (accepted).
+
+### F34 — The layout view keeps three localStorage keys after sign-out, though the review said there was no web storage (round 3)
+
+- **Severity:** Info. Low-sensitivity metadata, which only the app's own origin can read. But it contradicts the earlier "no web storage", and it isn't cleared on sign-out, which F16's account of sign-out implies.
+- **Where:** [web/src/lib/decor.ts:76-170](../web/src/lib/decor.ts#L76-L170), the keys at [:76-77](../web/src/lib/decor.ts#L76-L77), and [web/src/views/dashView.ts:6-27](../web/src/views/dashView.ts#L6-L27). The three earlier statements that the app keeps no web storage (the storage row in §2, W11 and "Storage" in §5) now point here.
+
+**Problem.** Three keys are stored for each origin:
+
+| Key | Value | What it reveals |
+|---|---|---|
+| `ct.dashView` | `cards` or `layout` | the view picked last |
+| `ct.paneDecor` | a JSON map from tmux target (`session:window.pane`) to `{symbol?, border?}` | session names, in the keys, and the user's symbols |
+| `ct.layoutWindow` | `session:window` | a session name |
+
+No pane titles, directories, screen text, tokens or cookies are stored. Nothing clears these keys: they survive the explicit Sign out, and being signed out by the server (4401, 401). The data isn't shown while signed out; the layout view then shows only "Signed out" (T7).
+
+Each quick tunnel has a new origin, so the decor is lost every time `npm run tunnel` restarts, and each old origin keeps its own copy until the browser evicts it.
+
+**Reading back is safe.**
+- Every read goes through `sanitizeDecorMap` ([decor.ts:58](../web/src/lib/decor.ts#L58)), including reads triggered by another tab's `storage` event: at most 200 entries; keys of at most 64 characters, with `__proto__` skipped ([:64](../web/src/lib/decor.ts#L64)); each symbol trimmed and cut to 3 graphemes and 16 UTF-16 units, with Cc, U+2028 and U+2029 dropped; and the border one of four allowed values.
+- JSON errors and storage errors (quota full, storage blocked or missing) are caught, and the view falls back to `cards`.
+- The size is bounded, at about 25 kB.
+- Hostile values written straight into storage were rendered as text or dropped (T7).
+
+**Minimal fix.** An owner decision (§7.1, item 11): clear `ct.paneDecor` and `ct.layoutWindow` on an explicit sign-out (one call where `signOut()` succeeds), or keep the decor on the Mac, in the config dir, where it would also survive tunnel restarts. Either way, update the three statements above. Nits, if this code is touched:
+- At 200 entries, new decor is silently refused, and entries for targets that no longer exist are never pruned.
+- A target longer than 64 characters can't be decorated.
+- The in-memory cache isn't refreshed while the layout view is unmounted, because the `storage` listener is detached then. A change made meanwhile in another tab can be overwritten by this tab's next edit.
+- A hand-edited huge symbol costs one O(n) grapheme segmentation per read.
+
+**Status:** Open (owner decision).
+
+### F35 — Decor is keyed by tmux target, so a symbol can move to another pane (round 3)
+
+- **Severity:** Info. The user's own label can end up on another pane. Nothing is typed because of it, and the focus view shows the real pane.
+- **Where:** the choice of key in [web/src/lib/decor.ts:1-2](../web/src/lib/decor.ts#L1-L2), and the lookups `decors[r.pane.target]` at [LayoutView.tsx:159](../web/src/views/LayoutView.tsx#L159) and [:171](../web/src/views/LayoutView.tsx#L171).
+
+**Problem.** Decor is keyed by `session:window.pane`, which can point at a different pane later:
+- tmux renumbers pane indices when a pane closes;
+- `swap-pane`, `move-pane`, `break-pane` and `join-pane` change them;
+- a window index can be reused.
+
+A symbol given to one pane then shows up on another. A renamed session loses its decor. With grouped sessions, a pane's target is that of the session `list-panes -a` lists first (P6 keeps the first record), so creating a grouped session can change every target in the group (T4).
+
+**Scenario.** The user marks their production shell, `0:1.3`, with a symbol, then closes pane 1. The shell becomes `0:1.2`, and whatever becomes `0:1.3`, a Claude pane or a new shell, now carries the symbol. The user taps it and types into the wrong pane. The focus view shows the real title and screen, and doesn't show the decor.
+
+**Minimal fix.** Store the pane id with the target, and show the decor only while both match. Show the symbol in the focus view's header too.
+
+**Status:** Open.
+
+### F36 — In a zoomed tmux window the squares overlap (round 3)
+
+- **Severity:** Info. A tap always opens the pane drawn under the finger.
+- **Where:** `windowGeometry` in [web/src/lib/layoutMap.ts:53-79](../web/src/lib/layoutMap.ts#L53-L79), fed by the positions in [server/src/tmux.ts:11-14](../server/src/tmux.ts#L11-L14).
+
+**Problem.** In a zoomed window, the zoomed pane reports the whole window, and the other panes keep their old rectangles, with nothing to say the window is zoomed (T4). All the values are valid, so the view doesn't fall back to its grid. The zoomed pane's square covers another pane's completely, and a third square is drawn over a corner of it. Each square is its own button, labelled by its own pane, and the one on top gets the tap, so a tap never opens a pane other than the one drawn there. The covered pane can still be opened from the cards view or the tabs.
+
+**Minimal fix.** Either the server leaves out `left` and `top` for every pane of a zoomed window (`#{window_zoomed_flag}`), which puts that window on the grid, or it sends a `zoomed` field and the view draws only the zoomed pane. The second is a protocol change, and the strict parser's field count goes from 15 to 16 (§7.1, item 12).
+
+**Status:** Open.
+
+### F37 — Label lookups on plain objects trust the server's enum values (round 3)
+
+- **Severity:** Info. Unreachable: the server sends only its own constants (`ClaudeAlertKind`, [protocol.ts:27](../shared/src/protocol.ts#L27)).
+- **Where:** `ALERT_LABELS[alert.kind] ?? 'error'` at [web/src/lib/panes.ts:69](../web/src/lib/panes.ts#L69), and `MODE_LABELS[mode] ?? ''` at [:94](../web/src/lib/panes.ts#L94).
+
+**Problem.** An unknown alert kind shows as a red "error", which is right. But the lookup is on a plain object. A kind of `__proto__` returns `Object.prototype`, an object, as a React child: React throws, and the app goes blank. `constructor` or `toString` returns a function as the label. The mode chip has the same pattern.
+
+**Minimal fix.** `Object.hasOwn(ALERT_LABELS, kind) ? ALERT_LABELS[kind] : 'error'`, or maps with a null prototype.
+
+**Status:** Open.
+
+### F38 — New surfaces for F28's bidi controls (round 3)
+
+- **Severity:** Info, as part of F28.
+- **Where:** in [web/src/views/LayoutView.tsx](../web/src/views/LayoutView.tsx): the window pills' text, `g.key` ([:132](../web/src/views/LayoutView.tsx#L132)); the editor's heading, `pane.target` ([:240](../web/src/views/LayoutView.tsx#L240)), and its `aria-label` ([:237](../web/src/views/LayoutView.tsx#L237)); each square's `aria-label`, built from the pane's title ([:204](../web/src/views/LayoutView.tsx#L204), [:212](../web/src/views/LayoutView.tsx#L212)); and the user's symbol ([:217-219](../web/src/views/LayoutView.tsx#L217-L219)). On the server, `alert.text` ([status.ts:116](../server/src/status.ts#L116)).
+
+**Problem.**
+- **Session names.** The session name in the pills and in the editor's heading is set by programs: any pane can run `tmux rename-session`. The server replaces only ASCII control characters (F27), so U+202A to U+202E, U+2066 to U+2069, U+200E, U+200F and U+061C reach these surfaces. Described in words: a session named `a`, then U+202E, then `2:dorp`, shows a pill for its window 1 that reads `a1:prod:2`.
+- **Square labels.** Each square's `aria-label` carries the pane's title, for screen readers.
+- **The user's symbol** keeps format characters, bidi controls included. Only Cc, U+2028 and U+2029 are dropped, so that ZWJ and variation selectors keep working for emoji. Whatever is there, the user typed.
+- **`alert.text`** is at most 200 code points, cut with `Array.from`, so it never ends in a lone surrogate, but it can hold bidi controls. It goes out in `hello` and `panes`. The web app never renders it.
+
+**Containment.** Each of these surfaces is its own bidi paragraph, so an override can't reorder anything outside it: the pills are `inline-flex` buttons in a flex row, `.lv-ed-name` is a flex item, and in a square `.lv-sym` is a grid item and `.lv-idx` is absolutely positioned.
+
+**Minimal fix.** F28's: strip or mark these characters in `displayTitle`, the session name and the target, or on the server. Drop them in `sanitizeSymbol` too, keeping ZWJ (U+200D) and variation selectors. A client that renders `alert.text` should do the same.
+
+**Status:** Open, with F28 (§7.1, item 3).
+
+### F39 — Smaller notes (round 3)
+
+- **Severity:** Info.
+- `windowActive` is in the protocol, but the web app doesn't use it. With grouped sessions it's the current window of the session listed first (T4).
+- The squares show status by colour alone. The accessible name carries it, and squares that need input pulse.
+- Sign out isn't in the layout view; it's one tap away, through "Cards".
+- Cards and squares have no answer buttons. That keeps F30 to F32 down to a key in the focus view. Good; keep it that way.
+
+**Status:** Open (notes).
+
+### 8.4 Verified OK
+
+**Server and protocol**
+- **The new pane-list fields can't be forged.** `pane_left`, `pane_top` and `window_active` ([tmux.ts:11-14](../server/src/tmux.ts#L11-L14)) are fixed fields, covered by all of F27's defences: each record is framed by a per-call nonce ([:67-69](../server/src/tmux.ts#L67-L69), [:126](../server/src/tmux.ts#L126)); a record is dropped unless the numbers match `NUM_RE` and `window_active` and `active` are 0 or 1 ([:84-85](../server/src/tmux.ts#L84-L85)); a record needs at least 15 fields, and its text fields are read only if it has exactly 15 ([:83](../server/src/tmux.ts#L83), [:87](../server/src/tmux.ts#L87)); and the four text fields are still cleaned at the source ([:22-23](../server/src/tmux.ts#L22-L23)). So a pane title, session name or directory name can neither forge nor shift a position. Tests: [tmux.integration.test.ts:95](../server/test/tmux.integration.test.ts#L95) (the positions match `display-message`), [:295](../server/test/tmux.integration.test.ts#L295) and [:320](../server/test/tmux.integration.test.ts#L320) (forging), [:342](../server/test/tmux.integration.test.ts#L342) (grouped sessions), and `parsePaneList` from [:365](../server/test/tmux.integration.test.ts#L365).
+- **The alert patterns are linear.** Every other regex on the capture path is anchored at the start or literal, and `findAlert` only ever sees a bounded slice: the 25 lines above a dialog, the 28 above a prompt box, or the last 6 non-empty lines. The crafted inputs of T1 each took at most 0.2 ms after F29. `Array.from` on a matched line ([status.ts:116](../server/src/status.ts#L116)) is linear too.
+- **Alert kinds are a closed set.** The server only ever sets one of the three constants of `ClaudeAlertKind` ([protocol.ts:27](../shared/src/protocol.ts#L27)).
+- **No new way in.** No new message type, input path or endpoint: the positions and alerts ride on the existing `hello` and `panes` messages, from the same `list-panes` call with three more fields. An alert goes out only for a pane shown as Claude, only while it isn't working, and, since F30, only with the state the screen was read with.
+
+**`web/`**
+- **Injection.** Every pane-derived string in the new code is a React text child or a React-escaped attribute: the symbol, title, target, `g.key` and `pane.index`, including the `aria-label`s, the `PaneBadges` `title` and `data-mode` and `data-kind`. `data-tone` takes only fixed values. Every style value is a number: the squares' position and size ([LayoutView.tsx:198-203](../web/src/views/LayoutView.tsx#L198-L203)), `--aspect` ([:154](../web/src/views/LayoutView.tsx#L154)) and the rotation ([:110-112](../web/src/views/LayoutView.tsx#L110-L112)). `data-border` takes only the four allowed values, and the CSS matches only those ([LayoutView.css:153-155](../web/src/views/LayoutView.css#L153-L155)). There's no new `dangerouslySetInnerHTML`, `innerHTML`, `setAttribute` or `url(`: the only HTML sinks are still [TerminalView.tsx:16](../web/src/views/TerminalView.tsx#L16) and [:64](../web/src/views/TerminalView.tsx#L64).
+- **Bad or huge geometry.** The server accepts only non-negative integers of up to 10 digits. `hasPos` ([layoutMap.ts:50-51](../web/src/lib/layoutMap.ts#L50-L51)) requires a finite `left` and `top`, and `cols` and `rows` above 0, for every pane, or the whole window uses the grid, so there's no division by zero. `fitStage` checks `aspect > 0` ([:95-101](../web/src/lib/layoutMap.ts#L95-L101)). Huge values make tiny squares without throwing, everything is O(n) in panes, and the window pills scroll, so Edit and Cards stay reachable with hundreds of windows.
+- **Stored data** is validated on every read, including reads from other tabs, and quota and blocked storage are handled (F34, T7).
+- **Optional P9 fields.** An older server, with no `left` and `top`, gets the grid. No `alert` means no red; an alert while working is ignored; an unknown alert kind shows a red "error", and an unknown state "—". `PaneCard`'s memo comparison includes `alert.kind`, so a card re-renders when its alert changes.
+- **The colours agree after F31.** The card and its pill, the header counts (in both views), the layout square, the window pill's dot, the tab's dot, the title, the badge and the buzz agree for every combination of state and alert ([status-tone.test.ts:65](../web/test/status-tone.test.ts#L65), T5).
+- **The mock stays dev-only (F14).** [main.tsx:42](../web/src/main.tsx#L42) loads it only under `import.meta.env.DEV` and `?mock=1`, and the production build has one script and no mock code (§8.5).
+- **Sign-out** still clears the panes: after Sign out the connection was `unauthorized` with 0 panes (F16). Only the localStorage keys remain (F34).
+
+### 8.5 Commands and results
+
+| Command | Result |
+|---|---|
+| `npm run typecheck` | exit 0 |
+| `npm test` | server: 17 files, **428/428 passed**; `web/`: 11 files, **109/109 passed**. That's the 527 tests at `53f7274`, plus 5 new server tests and 5 new `web/` tests |
+| `npm run build` | exit 0: one script, `index-akbvpwwH.js` (296.52 kB), and `index-DfiP8-V7.css` (44.13 kB) |
+| `grep -rlE "installMock\|__ctMock\|__ctStore\|signedOut\|limited=\|MockSocket\|ClaudeSim" web/dist` | no match |
+| a scan of the 14 docs, source and test files this review changed, for U+202A–U+202E, U+2066–U+2069, U+200E, U+200F and U+061C | none |
+| a check of the 177 links on new or edited lines in this document, `SECURITY.md` and `docs/PROTOCOL.md` | every file and heading exists, and every linked line is in the file |
+| the new and rewritten tests on a pristine copy of `53f7274` | they fail without the fixes (T8) |
+
+The timing-sensitive test of §7.1, item 9, passed in all 5 of this round's runs of the server suite. What's left is in §7.1, items 10–15.

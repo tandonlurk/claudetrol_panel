@@ -53,7 +53,7 @@ The tunnel's address changes every time the server restarts, so scan a new code 
 
 **On this Mac only:** `npm start` serves the app on `http://127.0.0.1:7777` without a tunnel and prints a local sign-in link.
 
-**Just looking:** `npm run dev:web`, then open `http://localhost:5173/?mock=1`. That's the demo from the screenshots, with simulated panes and no tmux or server.
+**Just looking:** after `npm install`, run `npm run dev:web` and open `http://localhost:5173/?mock=1`. That's the demo from the screenshots, with simulated panes and no tmux or server.
 
 ## Options
 | Flag | What it does |

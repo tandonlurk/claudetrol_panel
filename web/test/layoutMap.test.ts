@@ -112,11 +112,17 @@ describe('pickWindow', () => {
 });
 
 describe('urgentTone', () => {
-  const claude = (state: 'working' | 'needs_input' | 'idle'): PaneInfo =>
-    pane({ kind: 'claude', claude: { state } as PaneInfo['claude'] });
+  const claude = (state: 'working' | 'needs_input' | 'idle', alert?: 'limit' | 'interrupted'): PaneInfo =>
+    pane({ kind: 'claude', claude: { state, mode: 'default', ...(alert ? { alert: { kind: alert, text: 'x' } } : {}) } });
   it('ranks needs above working and nothing for neutral panes', () => {
     expect(urgentTone([claude('working'), claude('needs_input')])).toBe('needs');
     expect(urgentTone([claude('working')])).toBe('working');
     expect(urgentTone([claude('idle'), pane()])).toBeUndefined();
+  });
+  it('ranks needs above an alert, as the dashboard does (F31)', () => {
+    // A window with one pane waiting on a prompt and another showing "interrupted" gets a yellow dot.
+    expect(urgentTone([claude('idle', 'interrupted'), claude('needs_input')])).toBe('needs');
+    expect(urgentTone([claude('needs_input', 'limit')])).toBe('needs');
+    expect(urgentTone([claude('working'), claude('idle', 'limit')])).toBe('error');
   });
 });

@@ -100,9 +100,10 @@ export function fitStage(availW: number, availH: number, aspect: number): Stage 
   return { rotate, width, height: aspect > 0 ? width / aspect : 0 };
 }
 
-const URGENCY: StatusTone[] = ['error', 'needs', 'working'];
+// Same order as the dashboard: a pane waiting for input outranks a red alert (F31).
+const URGENCY: StatusTone[] = ['needs', 'error', 'working'];
 
-/** The most urgent tone among the panes (error > needs > working); undefined when all are neutral. */
+/** The most urgent tone among the panes (needs > error > working); undefined when all are neutral. */
 export function urgentTone(panes: readonly PaneInfo[]): 'error' | 'needs' | 'working' | undefined {
   const tones = new Set(panes.map((p) => paneStatus(p).tone));
   return URGENCY.find((t) => tones.has(t)) as 'error' | 'needs' | 'working' | undefined;
