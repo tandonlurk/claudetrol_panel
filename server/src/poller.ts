@@ -4,7 +4,7 @@ import { EventEmitter } from 'node:events';
 import { hostname } from 'node:os';
 import { basename } from 'node:path';
 import type { PaneEventKind } from '@claudetrol/shared';
-import { detectKind, isOtherAgent, parseStatus, stripAnsi, titleLooksLikeClaude } from './status.js';
+import { detectKind, agentBusy, isOtherAgent, otherAgent, parseStatus, stripAnsi, titleLooksLikeClaude } from './status.js';
 import type {
   ClaudeMode, ClaudeState, HookEvent, PaneEvent, PaneId, PaneInfo, PaneKind, PaneStore, PaneStoreOptions,
   RawPane, ScreenSnapshot, ScreenStatus, TmuxClient,
@@ -32,6 +32,8 @@ interface PaneRec {
   state?: ClaudeState;          // last merged state, for transition events
   inFlight?: Promise<ScreenSnapshot | undefined>;
   lastPollAt: number;           // start time of the last capture
+  busy?: boolean;               // P13: codex/agy turn running
+  idleSeen?: boolean;           // P13: one idle capture since busy
   confirmTimer?: NodeJS.Timeout;
 }
 
@@ -145,7 +147,7 @@ class PaneStoreImpl extends EventEmitter implements PaneStore {
       else if (c.preview.has(id)) rate = Math.min(rate, this.iv.preview);
     }
     const claudeTitle = titleLooksLikeClaude(rec.raw.title) && !isOtherAgent(rec.raw.command);
-    if (rate === Infinity && (this.kindOf(rec) === 'claude' || claudeTitle)) {
+    if (rate === Infinity && (this.kindOf(rec) === 'claude' || claudeTitle || otherAgent(rec.raw.command))) {
       rate = this.iv.background;
     }
     return rate;
@@ -201,6 +203,7 @@ class PaneStoreImpl extends EventEmitter implements PaneStore {
       rec.snapshot = { pane: id, seq: rec.seq, lines };
       this.emit('screen', rec.snapshot);
     }
+    this.acceptBusy(rec, lines);
     this.acceptStatus(rec, rec.parsed, startedAt);
     return rec.snapshot;
   }
@@ -243,6 +246,22 @@ class PaneStoreImpl extends EventEmitter implements PaneStore {
     }
     this.updateState(rec);
     this.emitPanesIfChanged();
+  }
+
+  /** P13. Busy shows at once; idle needs a second capture, so a half-drawn frame can't end the turn. */
+  private acceptBusy(rec: PaneRec, lines: string[]): void {
+    const agent = otherAgent(rec.raw.command);
+    if (!agent) {
+      rec.busy = rec.idleSeen = undefined;
+    } else if (agentBusy(agent, lines.map(stripAnsi))) {
+      rec.busy = true;
+      rec.idleSeen = false;
+    } else if (rec.busy && !rec.idleSeen) {
+      rec.idleSeen = true;
+      this.scheduleConfirm(rec);
+    } else {
+      rec.busy = false;
+    }
   }
 
   private scheduleConfirm(rec: PaneRec): void {
@@ -440,6 +459,11 @@ class PaneStoreImpl extends EventEmitter implements PaneStore {
       ...(r.zoomed ? {} : { left: r.left, top: r.top }),
       windowActive: r.windowActive,
     };
+    const other = otherAgent(r.command);
+    if (other) {
+      info.agent = other;
+      info.busy = rec.busy ?? false;
+    }
     if (kind === 'claude') {
       const h = this.hooks.get(r.id);
       const state = this.mergedState(rec);

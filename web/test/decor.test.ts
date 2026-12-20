@@ -52,7 +52,7 @@ describe('sanitizeDecorMap', () => {
         d: {},
         e: { symbol: 5, border: 'wavy' },
         f: { symbol: '   ', border: 'groove' },
-        ['k'.repeat(65)]: { symbol: 'x' },
+        ['k'.repeat(101)]: { symbol: 'x' },
         g: { symbol: 'ok', border: 'wavy', extra: 1 },
       }),
     ).toEqual({ g: { symbol: 'ok' } });
@@ -118,5 +118,16 @@ describe('decor follows the pane, not just the target (F35)', () => {
     const map = stored();
     expect(adoptDecor(map, [])).toBe(map);
     expect(adoptDecor(map, [{ id: '%9', target: '0:1.3' }])).toBe(map);
+  });
+});
+
+describe('pane icons', () => {
+  it('keeps an agent logo or a sticker name and drops anything else', () => {
+    expect(sanitizeDecor({ icon: 'agent:codex' })).toEqual({ icon: 'agent:codex' });
+    expect(sanitizeDecor({ icon: 'sticker:cat dance.gif' })).toEqual({ icon: 'sticker:cat dance.gif' });
+    expect(sanitizeDecor({ icon: 'agent:evil' })).toBeUndefined();
+    expect(sanitizeDecor({ icon: 'sticker:../x.png' })).toBeUndefined();
+    expect(sanitizeDecor({ icon: 'sticker:a\nb.png' })).toBeUndefined();
+    expect(sanitizeDecor({ icon: 'https://x.test/a.png' })).toBeUndefined();
   });
 });

@@ -125,12 +125,12 @@ export interface Summary {
   errors: number;
 }
 
-export function summarize(panes: readonly Pick<PaneInfo, 'claude'>[]): Summary {
+export function summarize(panes: readonly Pick<PaneInfo, 'claude' | 'busy'>[]): Summary {
   let needs = 0;
   let working = 0;
   let errors = 0;
   for (const p of panes) {
-    if (p.claude?.state === 'working') working++;
+    if (p.claude?.state === 'working' || p.busy) working++;
     else if (needsInput(p)) needs++;
     else if (paneAlert(p)) errors++;
   }
@@ -270,4 +270,39 @@ export function sameIds(a: readonly PaneId[], b: readonly PaneId[]): boolean {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
   return true;
+}
+
+// Folders people keep projects in. Under the home directory the folder after one of these is the project.
+const PROJECT_HOMES: ReadonlySet<string> = new Set([
+  'documents', 'desktop', 'downloads', 'dev', 'developer', 'projects', 'project', 'code', 'src', 'repos',
+  'repo', 'work', 'workspace', 'workspaces', 'github', 'git', 'sites', 'sandbox', 'school', 'courses',
+]);
+
+/** Ids, timestamps and hashes ("949307943487", "3f9a1c0be2d4"): they say nothing about where you are. */
+const NOISE = /^(?:\d{5,}|[0-9a-f]{8,}|[0-9a-f]{8}-[0-9a-f-]{27})$/i;
+
+function lastSteps(rest: readonly string[]): string[] {
+  return rest.length > 2 ? ['…', ...rest.slice(-2)] : [...rest];
+}
+
+/**
+ * A pane's directory as a small label that says what it is: under the home directory the big folder
+ * ("dev", "Documents"), then the project folder inside it, then the last steps below that
+ * ("dev/claudetrol_panel/web/src"). A first folder that isn't a project holder is itself the project
+ * ("irontrack/app/api"). Elsewhere the top folder, then the last steps ("tmp/…/scratchpad/sim"), with
+ * macOS's /private dropped. Id-like folders are skipped everywhere. Empty for no cwd.
+ */
+export function shortPath(cwd: string | undefined): string {
+  if (!cwd) return '';
+  const home = /^\/(?:Users|home)\/[^/]+(?=\/|$)/.exec(cwd);
+  if (home) {
+    const parts = cwd.slice(home[0].length).split('/').filter((p) => p && !NOISE.test(p));
+    if (!parts.length) return '~';
+    const holder = PROJECT_HOMES.has(parts[0]!.toLowerCase());
+    const head = holder ? parts.slice(0, 2) : parts.slice(0, 1);
+    return [...head, ...lastSteps(parts.slice(head.length))].join('/');
+  }
+  const parts = cwd.replace(/^\/private(?=\/)/, '').split('/').filter((p) => p && !NOISE.test(p));
+  if (!parts.length) return '/';
+  return [parts[0]!, ...lastSteps(parts.slice(1))].join('/');
 }

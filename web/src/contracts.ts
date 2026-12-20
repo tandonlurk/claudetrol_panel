@@ -15,7 +15,7 @@
 //   --safe-top --safe-right --safe-bottom --safe-left   (env(safe-area-inset-*))
 //   --app-height  (visual viewport height in px, kept up to date by B1; fallback 100dvh)
 import type {
-  ClaudeMode, Cursor, EventMsg, Key, PaneId, PaneInfo, SettableMode,
+  ClaudeMode, Cursor, EventMsg, HostInfo, Key, PaneId, PaneInfo, SettableMode,
 } from '@claudetrol/shared';
 
 // ---------- connection ----------
@@ -98,6 +98,8 @@ export interface StoreState {
   conn: ConnState;
   /** Full list in server order, replaced on every hello/panes. */
   panes: PaneInfo[];
+  /** P15. The Macs behind the pane list, this one first; empty with a server that has no peers. */
+  hosts: HostInfo[];
   screens: Readonly<Record<PaneId, PaneScreen>>;
   history: Readonly<Record<PaneId, PaneHistory>>;
   /** Most recent ~100 acks by id. */

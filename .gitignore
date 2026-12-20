@@ -9,3 +9,11 @@ coverage/
 
 # Local multi-agent coordination notes
 docs/WORKBOARD.md
+
+# Your own party-mode images and sounds
+memes/*
+!memes/README.md
+
+# Files you drop for an agent to implement
+media-dropbox/*
+!media-dropbox/README.md

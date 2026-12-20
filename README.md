@@ -23,6 +23,7 @@ Claudetrol mirrors every pane of your tmux server to a mobile web app. You can s
 - **A mode switch**: Default, Accept edits, Plan and Auto.
 - **A reply box** for typing or dictating, with any phone keyboard. Sending several lines to a shell asks first, since a shell may run each line as it arrives.
 - **A layout view** that draws the tmux window's real pane arrangement as colored squares. You can give each pane its own symbol and border style.
+- **Party mode**, on by default in the layout view, which is also the default view (the gear at the top right switches them off; it also holds Radio, Style and Edit, and Sign out sits beside it). The header shows working, idle, needs-input and error counts. Opening a square shows just that pane, with arrows to step through the others; **Side-by-side panes** in the gear menu brings back the multi-pane grid on big screens: every pane becomes an animated meme square. Working panes swirl and change color. A pane that finishes flashes green with air horns until you tap it, and one that needs you flashes yellow. Tap **Arm horns** once per page load to get sound.
 - **Attention signals** when a pane starts waiting: a screen flash, a count in the page title, and vibration and an app badge where the browser supports them.
 
 ## How it works
@@ -67,6 +68,13 @@ The tunnel's address changes every time the server restarts, so scan a new code 
 
 Pass flags after `--`, for example `npm start -- --port 7800`.
 
+## Party mode images and sounds
+In party view, **Style** picks a sprite and a border for each of Claude, Codex, agy and shells, and **Radio** plays background music made up in the browser. Images replace the built-in art, and a file named after an agent (`codex-dance.gif`, `claude.png`, `agy.webp`, `shell.gif`) goes to that agent. Sound files replace the air horns, except those named `radio*`, which become radio tracks. Codex and agy reactions come from reading their screens; agy's has not been checked against a live session.
+
+**Edit** gives a square the Claude, Codex or agy logo, or a sticker: an image named `sticker-…` in `memes/`. Stickers also orbit the squares in party mode.
+
+Drop files into `memes/` at the repo root and reload the app. No rebuild or restart. They're served only to signed-in devices and are gitignored. [`memes/README.md`](memes/README.md) lists the file types and limits.
+
 ## Optional: Claude Code hooks
 ```bash
 npm run hooks:install                   # add the hooks
@@ -76,6 +84,26 @@ npm run hooks:install -- --uninstall    # remove them
 The installer adds a hook for `SessionStart`, `UserPromptSubmit`, `Notification`, `Stop` and `SessionEnd` to `~/.claude/settings.json`. It backs the file up first and keeps the five newest backups. Claude Code then reports when a turn starts and ends and when it's waiting for you, so the status is right even when the screen is ambiguous.
 
 The hook script only talks to a Unix socket in `~/.config/claudetrol/`, and only when Claudetrol is running. It never uses the network. It always exits successfully, so it can't block or break Claude. Re-run the installer after pulling changes to `hooks/`.
+
+## Several Macs on one page
+
+Each Mac runs its own Claudetrol server. The one your phone talks to (the hub) lists the others as peers, and all their panes show up on one page, labelled by Mac.
+
+On the other Mac (say, an Air on the same wifi), start it so the hub can reach it, and read its token:
+
+```bash
+npm start -- --host 0.0.0.0      # prints a warning: anyone on the network with the token can type into its terminals
+cat ~/.config/claudetrol/token
+```
+
+On the hub, add it and restart the server:
+
+```bash
+npm run peer -- add air http://<air-name>.local:7777 <token>
+npm run build && npm run tunnel
+```
+
+`npm run peer -- list` and `remove <name>` manage the list. The link is plain http, so only use it on a network you trust; a peer behind a `--tunnel` URL works too, but that URL changes on every restart (edit `~/.config/claudetrol/peers.json`; it is re-read on each reconnect). Details: `docs/PROTOCOL.md` P15.
 
 ## Security
 Signing in gives the phone the power to type into your terminals, which amounts to a shell on your Mac. Claudetrol is built around that:

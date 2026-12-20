@@ -13,7 +13,7 @@
 //   tunnel.ts  (A2) startTunnel(port: number): Promise<{ url: string; stop(): void }>
 import type { EventEmitter } from 'node:events';
 import type {
-  ClaudeAlert, ClaudeMode, ClaudeState, Cursor, Key, PaneEventKind, PaneId, PaneInfo, PaneKind, SettableMode,
+  ClaudeAlert, ClaudeMode, ClaudeState, Cursor, HostInfo, Key, PaneEventKind, PaneId, PaneInfo, PaneKind, SettableMode,
 } from '@claudetrol/shared';
 import type { HostPolicy } from './hosts';
 
@@ -147,6 +147,8 @@ export interface PaneStore extends EventEmitter {
   refresh(pane: PaneId): Promise<ScreenSnapshot | undefined>;
   applyHook(ev: HookEvent): void;
   hasPane(pane: PaneId): boolean;
+  /** P15. Present only with peers: the Macs behind the pane list. Sent with every `panes` message. */
+  getHosts?(): HostInfo[];
   // events: 'panes' (PaneInfo[]), 'screen' (ScreenSnapshot), 'event' (PaneEvent)
 }
 
@@ -264,6 +266,8 @@ export interface ServerDeps {
   serverVersion: string;
   /** Host header allow-list (F10). Default: loopback names only. */
   hosts?: HostPolicy;
+  /** The folder behind /api/memes (P12). Default: <repo root>/memes, or CLAUDETROL_MEMES_DIR. */
+  memesDir?: string;
 }
 
 export type { ClaudeMode, ClaudeState, Key, PaneId, PaneInfo, PaneKind, SettableMode };

@@ -38,7 +38,8 @@ export const MAX_HISTORY_REPLY_BYTES = 8 * 1024 * 1024;
 /** Generous: a 64 KiB text can grow ~6x when JSON-escaped. */
 const MAX_PAYLOAD_BYTES = 1024 * 1024;
 const MAX_ID_LEN = 128;
-const PANE_ID_RE = /^%\d{1,10}$/;
+/** `%3`, or `air:%3` for a pane on a peer (P15). The host part is checked against the peers when it's used. */
+const PANE_ID_RE = /^(?:[a-z0-9][a-z0-9_-]{0,31}:)?%\d{1,10}$/;
 const MAX_SUBSCRIBE_PANES = 256;
 const MAX_KEYS_PER_MSG = 64;
 /** Socket traffic counts as use of the session (idle expiry), at most this often. */
@@ -286,7 +287,8 @@ export function attachWebSocket(server: Server, deps: ServerDeps, opts: WebSocke
 
   // ----- store fan-out -----
   const onPanes = (panes: PaneInfo[]): void => {
-    const json = JSON.stringify({ t: 'panes', panes } satisfies ServerMsg);
+    const hosts = store.getHosts?.();
+    const json = JSON.stringify({ t: 'panes', panes, ...(hosts ? { hosts } : {}) } satisfies ServerMsg);
     for (const c of clients) sendRaw(c, json);
   };
   const onScreen = (s: ScreenSnapshot): void => {
@@ -355,7 +357,8 @@ export function attachWebSocket(server: Server, deps: ServerDeps, opts: WebSocke
       const buf = Buffer.isBuffer(data) ? data : Array.isArray(data) ? Buffer.concat(data) : Buffer.from(data);
       handleMessage(c, buf.toString('utf8'));
     });
-    send(c, { t: 'hello', protocol: PROTOCOL_VERSION, serverVersion, panes: store.getPanes() });
+    const hosts = store.getHosts?.();
+    send(c, { t: 'hello', protocol: PROTOCOL_VERSION, serverVersion, panes: store.getPanes(), ...(hosts ? { hosts } : {}) });
   }
 
   function handleMessage(c: Client, text: string): void {

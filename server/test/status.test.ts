@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { detectKind, isOtherAgent, parseStatus, stripAnsi } from '../src/status.js';
+import { detectKind, isOtherAgent, parseStatus, stripAnsi, agentBusy, otherAgent } from '../src/status.js';
 import type { RawPane, ScreenStatus } from '../src/types.js';
 
 const FIXTURES = fileURLToPath(new URL('./fixtures/', import.meta.url));
@@ -261,3 +261,18 @@ describe('isOtherAgent', () => {
     }
   });
 });
+
+describe('codex and agy (P13)', () => {
+  it('tells them apart by command', () => {
+    expect(['codex', 'codex-aarch64-a', 'agy', 'node', 'claude', 'agyx'].map(otherAgent))
+      .toEqual(['codex', 'codex', 'agy', undefined, undefined, undefined]);
+  });
+
+  it('is busy only while the running hint is on screen', () => {
+    expect(agentBusy('codex', ['• Working (5s • esc to interrupt)', '', '› Ask', '  ? for shortcuts'])).toBe(true);
+    expect(agentBusy('codex', ['• Press esc to interrupt a running turn.', '› Ask'])).toBe(false);
+    expect(agentBusy('agy', ['  Generating... (esc to cancel)', '> '])).toBe(true);
+    expect(agentBusy('agy', ['  Done.', '> '])).toBe(false);
+  });
+});
+

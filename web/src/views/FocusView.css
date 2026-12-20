@@ -32,6 +32,33 @@
 }
 .focus-back:active { background: var(--bg-elev-2, #1e2227); }
 
+/* Previous / next pane, at the right end of the top bar. */
+.focus-arrows {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding-right: 4px;
+}
+.focus-arrow {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border: 0;
+  border-radius: 10px;
+  background: none;
+  color: var(--text, #e6e6e6);
+}
+.focus-arrow:active { background: var(--bg-elev-2, #1e2227); }
+.focus-count {
+  min-width: 28px;
+  text-align: center;
+  font: 600 12px/1 var(--font-mono, monospace);
+  color: var(--text-dim, #a3a3ad);
+  font-variant-numeric: tabular-nums;
+}
+
 /* Horizontally scrollable tab strip, server order. */
 .tabs {
   position: relative;

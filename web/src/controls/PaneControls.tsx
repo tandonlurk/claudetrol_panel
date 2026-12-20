@@ -4,6 +4,7 @@ import { usePane } from '../data';
 import { Composer } from './Composer';
 import { ModeControl } from './ModeControl';
 import { QuickKeys } from './QuickKeys';
+import { Snippets } from './Snippets';
 import { useIsOpen } from './util';
 
 /** Bottom bar of the focus view: mode control (claude panes), quick keys, composer. */
@@ -25,6 +26,7 @@ export function PaneControls({ paneId }: PaneControlsProps): JSX.Element {
         {pane?.kind === 'claude' && <ModeControl key={`mode-${paneId}`} pane={pane} enabled={enabled} />}
         <QuickKeys key={`keys-${paneId}`} paneId={paneId} enabled={enabled} needsInput={needsInput} />
       </div>
+      <Snippets key={`snips-${paneId}`} paneId={paneId} enabled={enabled} />
       <Composer key={`composer-${paneId}`} paneId={paneId} kind={pane?.kind} enabled={enabled} />
     </section>
   );

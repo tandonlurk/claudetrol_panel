@@ -88,3 +88,97 @@ export function hookSocketPath(tmuxSocket = 'default', dir = configDir()): strin
 
 /** Longest Unix socket path (sun_path is 104 bytes on macOS, 108 on Linux, including the NUL). */
 export const MAX_SOCKET_PATH = 103;
+
+// ---------- peers (P15): other Macs whose panes this server lists ----------
+
+export interface PeerConfig {
+  /** Short label, also the pane-id prefix: `air:%3`. */
+  name: string;
+  /** Where that Mac's Claudetrol server listens, e.g. `http://air.local:7777`. Origin only. */
+  url: string;
+  /** That server's access token (its `<config dir>/token`). */
+  token: string;
+}
+
+export interface PeersFile {
+  /** What to call this Mac in the panes list. Default: its hostname. */
+  name?: string;
+  peers: PeerConfig[];
+}
+
+export const PEER_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+
+/** `http(s)://host[:port]` as an origin, or undefined for anything else (credentials, paths and queries are dropped). */
+export function normalizePeerUrl(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  try {
+    const u = new URL(raw.trim());
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return undefined;
+    if (!u.hostname) return undefined;
+    return u.origin;
+  } catch {
+    return undefined;
+  }
+}
+
+const peersFile = () => join(configDirPath(), 'peers.json');
+
+/**
+ * Reads `<config dir>/peers.json`. Bad entries are skipped and described in `problems` (never thrown), so one
+ * typo can't stop the server. A missing file means no peers.
+ */
+export function readPeers(): { file: PeersFile; problems: string[] } {
+  const problems: string[] = [];
+  const out: PeersFile = { peers: [] };
+  let raw: string;
+  try {
+    raw = readFileSync(peersFile(), 'utf8');
+  } catch {
+    return { file: out, problems };
+  }
+  let data: unknown;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    return { file: out, problems: ['peers.json is not valid JSON'] };
+  }
+  if (typeof data !== 'object' || data === null || Array.isArray(data)) {
+    return { file: out, problems: ['peers.json must be an object'] };
+  }
+  const d = data as Record<string, unknown>;
+  if (typeof d.name === 'string' && d.name.trim()) out.name = d.name.trim().slice(0, 32);
+  const seen = new Set<string>();
+  for (const p of Array.isArray(d.peers) ? d.peers : []) {
+    const e = (p ?? {}) as Record<string, unknown>;
+    const name = typeof e.name === 'string' ? e.name.toLowerCase() : '';
+    const url = normalizePeerUrl(e.url);
+    const token = typeof e.token === 'string' ? e.token.trim() : '';
+    if (!PEER_NAME_RE.test(name)) problems.push(`peer ${JSON.stringify(e.name)}: name must be a-z, 0-9, - or _ (max 32)`);
+    else if (!url) problems.push(`peer ${name}: url must be http:// or https://`);
+    else if (!/^[0-9a-f]{64}$/.test(token)) problems.push(`peer ${name}: token must be the 64 hex characters from that Mac's token file`);
+    else if (seen.has(name)) problems.push(`peer ${name}: listed twice`);
+    else {
+      seen.add(name);
+      out.peers.push({ name, url, token });
+    }
+  }
+  return { file: out, problems };
+}
+
+/** Adds or replaces a peer in `peers.json` (mode 0600). */
+export function savePeer(peer: PeerConfig): void {
+  const { file } = readPeers();
+  const peers = file.peers.filter((p) => p.name !== peer.name);
+  peers.push(peer);
+  configDir();
+  writePrivateFile(peersFile(), JSON.stringify({ ...(file.name ? { name: file.name } : {}), peers }, null, 2) + '\n');
+}
+
+export function removePeer(name: string): boolean {
+  const { file } = readPeers();
+  const peers = file.peers.filter((p) => p.name !== name);
+  if (peers.length === file.peers.length) return false;
+  configDir();
+  writePrivateFile(peersFile(), JSON.stringify({ ...(file.name ? { name: file.name } : {}), peers }, null, 2) + '\n');
+  return true;
+}

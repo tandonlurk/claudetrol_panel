@@ -1,4 +1,4 @@
-// Per-pane customization for the layout view (a symbol and a border style), kept in localStorage.
+// Per-pane customization for the layout view (a symbol or icon, and a border style), kept in localStorage.
 // Stored under the pane's tmux target ("0:1.3") with its pane id ("%5"), and shown only while both
 // match (SECURITY-REVIEW F35): targets are renumbered and reused, so a target alone can move a symbol
 // to another pane. Pane ids are never reused within one tmux server, but restart at %0 with a new one:
@@ -7,11 +7,26 @@
 import { useCallback, useEffect, useSyncExternalStore } from 'react';
 import type { PaneId, PaneInfo } from '@claudetrol/shared';
 
-export const BORDER_STYLES = ['solid', 'dashed', 'dotted', 'double'] as const;
+export const BORDER_STYLES = [
+  'solid', 'dashed', 'dotted', 'double', 'neon', 'rainbow', 'ants', 'hazard', 'gold', 'pixel',
+] as const;
 export type BorderStyle = (typeof BORDER_STYLES)[number];
+
+/**
+ * An image for a square: an agent's logo ("agent:claude" | "agent:codex" | "agent:agy") or one of the
+ * user's sticker files ("sticker:<file name>", from the memes folder).
+ */
+export type PaneIcon = string;
+
+const ICON_RE = /^(?:agent:(?:claude|codex|agy)|sticker:[^/\\\u0000-\u001f]{1,200})$/;
+
+export function isPaneIcon(v: unknown): v is PaneIcon {
+  return typeof v === 'string' && ICON_RE.test(v);
+}
 
 export interface PaneDecor {
   symbol?: string;
+  icon?: PaneIcon;
   border?: BorderStyle;
   /** The pane it was given to. Absent only in entries stored before F35; see adoptDecor. */
   pane?: PaneId;
@@ -22,8 +37,8 @@ export type DecorMap = Readonly<Record<string, PaneDecor>>;
 const MAX_GRAPHEMES = 3;
 const MAX_UNITS = 16;
 const MAX_ENTRIES = 200;
-const MAX_KEY = 64;
-const PANE_ID = /^%\d{1,12}$/;
+const MAX_KEY = 100;
+const PANE_ID = /^(?:[a-z0-9][a-z0-9_-]{0,31}:)?%\d{1,12}$/;
 
 // Control characters, bidi controls (F38) and line/paragraph separators. ZWJ and variation selectors
 // stay: emoji need them.
@@ -59,8 +74,9 @@ export function sanitizeDecor(raw: unknown): PaneDecor | undefined {
   const symbol = sanitizeSymbol(r.symbol);
   const out: PaneDecor = {};
   if (symbol) out.symbol = symbol;
+  if (isPaneIcon(r.icon)) out.icon = r.icon;
   if (isBorderStyle(r.border)) out.border = r.border;
-  if (!out.symbol && !out.border) return undefined;
+  if (!out.symbol && !out.icon && !out.border) return undefined;
   if (typeof r.pane === 'string' && PANE_ID.test(r.pane)) out.pane = r.pane;
   return out;
 }
@@ -82,11 +98,17 @@ export function sanitizeDecorMap(raw: unknown): Record<string, PaneDecor> {
   return out;
 }
 
-type DecorPane = Pick<PaneInfo, 'id' | 'target'>;
+type DecorPane = Pick<PaneInfo, 'id' | 'target'> & { host?: string };
+
+/** Where a pane's decor is stored. Panes on this Mac keep their plain target; a peer's are qualified by its name. */
+export function decorKey(pane: DecorPane): string {
+  return pane.host ? `${pane.host}|${pane.target}` : pane.target;
+}
 
 /** The decor to show on `pane`: the one stored for its target, if it was given to this pane. */
 export function decorFor(map: DecorMap, pane: DecorPane): PaneDecor | undefined {
-  const d = Object.hasOwn(map, pane.target) ? map[pane.target] : undefined;
+  const key = decorKey(pane);
+  const d = Object.hasOwn(map, key) ? map[key] : undefined;
   return d?.pane === pane.id ? d : undefined;
 }
 
@@ -97,9 +119,10 @@ export function decorFor(map: DecorMap, pane: DecorPane): PaneDecor | undefined 
 export function adoptDecor(map: DecorMap, panes: readonly DecorPane[]): DecorMap {
   let out: Record<string, PaneDecor> | undefined;
   for (const p of panes) {
-    if (!Object.hasOwn(map, p.target) || map[p.target].pane) continue;
+    const key = decorKey(p);
+    if (!Object.hasOwn(map, key) || map[key].pane) continue;
     out ??= { ...map };
-    out[p.target] = { ...map[p.target], pane: p.id };
+    out[key] = { ...map[key], pane: p.id };
   }
   return out ?? map;
 }
@@ -183,8 +206,9 @@ export function usePaneDecor(): [DecorMap, (pane: DecorPane, decor: PaneDecor | 
   const setDecor = useCallback((pane: DecorPane, decor: PaneDecor | undefined) => {
     const next: Record<string, PaneDecor> = { ...decorStore.get() };
     const clean = sanitizeDecor(decor);
-    if (clean) next[pane.target] = { ...clean, pane: pane.id };
-    else delete next[pane.target];
+    const key = decorKey(pane);
+    if (clean) next[key] = { ...clean, pane: pane.id };
+    else delete next[key];
     decorStore.set(sanitizeDecorMap(next));
   }, []);
   return [map, setDecor];

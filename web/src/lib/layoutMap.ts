@@ -4,20 +4,34 @@ import type { PaneInfo } from '@claudetrol/shared';
 import { paneStatus, type StatusTone } from './panes';
 
 export interface WindowGroup {
-  /** "session:window", e.g. "0:1". */
+  /** "session:window", e.g. "0:1"; a peer's windows are "air|0:1" (P15), so two Macs' "0:1" stay apart. */
   key: string;
+  /** What the window switcher shows: the key, with the Mac's name in front when `hostLabel` was given. */
+  label: string;
   session: string;
   window: number;
+  /** The peer the window is on; absent for this Mac's. */
+  host?: string;
   panes: PaneInfo[];
 }
 
-/** Windows in server order (the order their first pane appears), each with its panes in server order. */
-export function groupWindows(panes: readonly PaneInfo[]): WindowGroup[] {
+/**
+ * Windows in server order (the order their first pane appears), each with its panes in server order.
+ * `localName` is this Mac's name; give it when several Macs are listed, so every label says which Mac.
+ */
+export function groupWindows(panes: readonly PaneInfo[], localName?: string): WindowGroup[] {
   const groups = new Map<string, WindowGroup>();
   for (const p of panes) {
-    const key = `${p.session}:${p.window}`;
+    const win = `${p.session}:${p.window}`;
+    const key = p.host ? `${p.host}|${win}` : win;
     let g = groups.get(key);
-    if (!g) groups.set(key, (g = { key, session: p.session, window: p.window, panes: [] }));
+    const owner = p.host ?? localName;
+    if (!g) {
+      groups.set(key, (g = {
+        key, label: owner ? `${owner} ${win}` : win, session: p.session, window: p.window,
+        ...(p.host ? { host: p.host } : {}), panes: [],
+      }));
+    }
     g.panes.push(p);
   }
   return [...groups.values()];
@@ -76,6 +90,45 @@ export function windowGeometry(panes: readonly PaneInfo[], cellAspect = 2): Wind
     aspect: FALLBACK_ASPECT,
     fallback: true,
   };
+}
+
+/** A place in the window with no pane in it, as fractions of the window. */
+export interface Spare {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+// tmux's 1-cell borders put a pane's left/top a hair past its grid line.
+const SNAP_EPS = 0.05;
+
+/**
+ * Five panes are drawn as the 3×2 grid they came from (2×3 in a tall window), with the cell that
+ * lost its pane returned as `spare`. tmux hands a closed pane's space to a neighbour, so each pane
+ * takes the cell of its top-left corner. When two panes land in one cell the layout isn't a grid
+ * (main-vertical, say), and it is drawn as tmux has it.
+ */
+export function keepSix(geo: WindowGeometry): WindowGeometry & { spare?: Spare } {
+  if (geo.rects.length !== 5) return geo;
+  const shapes: [number, number][] = geo.aspect >= 1 ? [[3, 2], [2, 3]] : [[2, 3], [3, 2]];
+  for (const [cols, rows] of shapes) {
+    const taken = new Set<number>();
+    const rects: PaneRect[] = [];
+    for (const r of geo.rects) {
+      const col = Math.min(cols - 1, Math.floor(r.x * cols + SNAP_EPS));
+      const row = Math.min(rows - 1, Math.floor(r.y * rows + SNAP_EPS));
+      const cell = row * cols + col;
+      if (taken.has(cell)) break;
+      taken.add(cell);
+      rects.push({ pane: r.pane, x: col / cols, y: row / rows, w: 1 / cols, h: 1 / rows });
+    }
+    if (rects.length < geo.rects.length) continue;
+    const free = [0, 1, 2, 3, 4, 5].find((c) => !taken.has(c))!;
+    const spare = { x: (free % cols) / cols, y: Math.floor(free / cols) / rows, w: 1 / cols, h: 1 / rows };
+    return { ...geo, rects, spare };
+  }
+  return geo;
 }
 
 export interface Stage {

@@ -115,6 +115,10 @@ export function parseClientMessage(raw: string): ParseResult {
 export interface MockServerOptions {
   /** Start the 100 ms simulation loop (default true). Tests can pass false and call step(). */
   autoTick?: boolean;
+  /** Six panes in a 3x2 window instead of four in 2x2 (`&six=1`). */
+  six?: boolean;
+  /** The six-pane window with its last pane (bottom right) closed (`&five=1`). */
+  five?: boolean;
 }
 
 export class MockServer {
@@ -157,6 +161,28 @@ export class MockServer {
       }, host('%1')),
       new ShellSim({ id: '%3', index: 4, left: COLS + 1, top: ROWS + 1, cwd: root, active: false, devServer: false }, host('%3')),
     ];
+    const left = 2 * (COLS + 1);
+    if (opts.six || opts.five) {
+      for (const [i, agent] of [[1, 'codex'], [3, 'agy']] as const) {
+        (sims[i] as ShellSim).pose(agent);
+      }
+      sims.push(
+        new ClaudeSim({
+          id: '%4', index: 5, left, top: 0, cwd: '/Users/dev/code/meme-machine', active: false, sessionId: '9a1d7f3c-2b6e-4c5a-8f10-4e28b3a0c915',
+          topic: 'Airhorn integration', mode: 'acceptEdits', autoEnabled: false, tasks: PANEL_TASKS, asks: false,
+          idleMs: [20_000, 30_000], wordsPerSec: 20, notifyChance: 0, start: { working: true, startedAgoMs: 12_000, atStep: 1 },
+        }, host('%4')),
+      );
+    }
+    if (opts.six && !opts.five) {
+      sims.push(
+        new ClaudeSim({
+          id: '%5', index: 6, left, top: ROWS + 1, cwd: '/Users/dev/code/dorito-db', active: false, sessionId: 'b30c915e-7a14-4d82-b6f1-0c5e9d2a8f47',
+          topic: 'Index the doritos', mode: 'plan', autoEnabled: false, tasks: LEDGER_TASKS, asks: false,
+          idleMs: [30_000, 45_000], wordsPerSec: 18, notifyChance: 0, start: { working: false, idleMs: 20_000 },
+        }, host('%5')),
+      );
+    }
     for (const sim of sims) {
       this.recs.set(sim.id, { sim, seq: 0, key: '', lines: [] });
       this.order.push(sim.id);
@@ -461,6 +487,14 @@ export class MockServer {
     const sim = this.recs.get(pane)?.sim;
     if (!(sim instanceof ClaudeSim)) return false;
     sim.forceState(state);
+    this.refresh();
+    return true;
+  }
+
+  busy(pane: PaneId, on: boolean): boolean {
+    const sim = this.recs.get(pane)?.sim;
+    if (!(sim instanceof ShellSim)) return false;
+    sim.busy = on;
     this.refresh();
     return true;
   }

@@ -10,6 +10,7 @@ import { COLS, MAX_BUFFER, ROWS, type PaneBase, type PaneSim, type Rendered, typ
 export interface ShellConfig extends PaneBase {
   /** Start with the dev server running in the foreground (%2). */
   devServer: boolean;
+  agent?: 'codex' | 'agy';
 }
 
 interface Proc {
@@ -39,6 +40,14 @@ export class ShellSim implements PaneSim {
     this.seed();
   }
 
+  /** Mock of a codex or agy turn. */
+  busy = false;
+
+  /** Mock: this shell pane poses as another agent. */
+  pose(agent: 'codex' | 'agy'): void {
+    this.cfg.agent = agent;
+  }
+
   info(): PaneInfo {
     const { cfg } = this;
     return {
@@ -50,7 +59,8 @@ export class ShellSim implements PaneSim {
       title: 'zsh',
       cwd: this.cwd,
       command: this.proc ? 'node' : 'zsh',
-      kind: 'shell',
+      kind: cfg.agent ? 'other' : 'shell',
+      ...(cfg.agent ? { agent: cfg.agent, busy: this.busy } : {}),
       cols: COLS,
       rows: ROWS,
       left: cfg.left,
@@ -105,6 +115,7 @@ export class ShellSim implements PaneSim {
         this.histIdx = this.hist.length;
         return;
       case 'BSpace': this.cmdline = [...this.cmdline].slice(0, -1).join(''); return;
+      case 'Space': this.cmdline += ' '; return;
       case 'Up':
         if (this.histIdx > 0) this.cmdline = this.hist[--this.histIdx];
         return;

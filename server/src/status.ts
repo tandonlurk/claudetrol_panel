@@ -26,11 +26,28 @@ export function stripAnsi(s: string): string {
 const CLAUDE_CMD_RE = /^(claude|\d+[._]\d+[._]\d+)$/i;
 const SHELL_CMD_RE = /^-?(zsh|bash|fish|sh|dash|ksh|mksh|tcsh|csh|nu|ash|xonsh|elvish|pwsh)$/i;
 // Other coding agents, whose screens and titles can pass for Claude's. Also the platform builds ("codex-aarch64-a").
-const OTHER_AGENT_CMD_RE = /^codex(-[\w.-]*)?$/i;
+const CODEX_CMD_RE = /^codex(-[\w.-]*)?$/i;
+const AGY_CMD_RE = /^agy(-[\w.-]*)?$/i;
 
 /** The foreground command is another agent: the pane is not Claude, whatever its screen, title or hooks say. */
 export function isOtherAgent(command: string): boolean {
-  return OTHER_AGENT_CMD_RE.test(command.trim());
+  return otherAgent(command) !== undefined;
+}
+
+/** P13: which non-Claude agent the foreground command is. */
+export function otherAgent(command: string): 'codex' | 'agy' | undefined {
+  const cmd = command.trim();
+  return CODEX_CMD_RE.test(cmd) ? 'codex' : AGY_CMD_RE.test(cmd) ? 'agy' : undefined;
+}
+
+// The hint each CLI shows only while a turn runs. Codex: "• Working (5s • esc to interrupt)", tied to the
+// timer so its replies can't pass for it. agy has not been checked against a live screen.
+const BUSY_RE = { codex: /\(\d[^)]*esc to interrupt\)/i, agy: /\besc to (cancel|interrupt)\b/i } as const;
+const BUSY_LINES = 12;
+
+/** P13: whether a codex or agy screen (plain text) shows a running turn. */
+export function agentBusy(agent: 'codex' | 'agy', plainLines: string[]): boolean {
+  return lastNonEmpty(plainLines, BUSY_LINES).some((l) => BUSY_RE[agent].test(l));
 }
 
 /** Claude sets its terminal title to "✳ <topic>"; while working a braille spinner glyph replaces the ✳. */

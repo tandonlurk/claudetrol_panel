@@ -2,7 +2,8 @@ import { memo, useEffect, useRef, useState } from 'react';
 import type { ReactNode, TouchEvent as ReactTouchEvent } from 'react';
 import type { PaneId, PaneInfo } from '@claudetrol/shared';
 import { PaneControls } from '../controls';
-import { useConn, usePanes } from '../data';
+import { useConn, useHosts, usePanes } from '../data';
+import { paneTarget } from '../lib/hosts';
 import { decorFor, usePaneDecor } from '../lib/decor';
 import { displayTitle, needsInput } from '../lib/panes';
 import { ModeChip, StatusDot, StatusPill } from './PaneBadges';
@@ -61,9 +62,34 @@ export function FocusView({ activeId, tileIds }: FocusViewProps) {
           </svg>
         </button>
         <TabStrip panes={panes} activeId={activeId} tileIds={tileIds} />
+        <PaneArrows panes={panes} activeId={activeId} />
       </div>
       <div className="focus-body">{body}</div>
       {active && <PaneControls paneId={activeId} />}
+    </div>
+  );
+}
+
+// ---------------- previous / next pane ----------------
+
+/** Arrows that step through the panes in tab order, past the last one back to the first. */
+function PaneArrows({ panes, activeId }: { panes: PaneInfo[]; activeId: PaneId }) {
+  const idx = panes.findIndex((p) => p.id === activeId);
+  if (panes.length < 2 || idx < 0) return null;
+  const step = (d: number) => switchPane(panes[(idx + d + panes.length) % panes.length]!.id);
+  return (
+    <div className="focus-arrows" role="group" aria-label="Switch pane">
+      <button type="button" className="focus-arrow" aria-label="Previous pane" onClick={() => step(-1)}>
+        <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden>
+          <path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      </button>
+      <span className="focus-count" aria-hidden>{idx + 1}/{panes.length}</span>
+      <button type="button" className="focus-arrow" aria-label="Next pane" onClick={() => step(1)}>
+        <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden>
+          <path d="M9 5l7 7-7 7" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      </button>
     </div>
   );
 }
@@ -103,6 +129,7 @@ function TabStrip({ panes, activeId, tileIds }: { panes: PaneInfo[]; activeId: P
 
 const Tab = memo(
   function Tab({ pane, symbol, active, shown }: { pane: PaneInfo; symbol?: string; active: boolean; shown: boolean }) {
+    const hosts = useHosts();
     return (
       <button
         type="button"
@@ -119,7 +146,7 @@ const Tab = memo(
           {symbol && <span className="tab-sym">{symbol}</span>}
           <span className="tab-title">{displayTitle(pane)}</span>
           {/* Titles are the program's to set; the target says which pane this really is. */}
-          {active && <span className="tab-target">{pane.target}</span>}
+          {active && <span className="tab-target">{paneTarget(pane, hosts)}</span>}
         </span>
       </button>
     );
@@ -131,6 +158,7 @@ const Tab = memo(
     (a.pane === b.pane ||
       (a.pane.title === b.pane.title &&
         a.pane.target === b.pane.target &&
+        a.pane.host === b.pane.host &&
         a.pane.cwd === b.pane.cwd &&
         a.pane.kind === b.pane.kind &&
         a.pane.command === b.pane.command &&
@@ -272,6 +300,7 @@ function TileGrid({ panes, tileIds, activeId }: { panes: PaneInfo[]; tileIds: Pa
 
 const Tile = memo(
   function Tile({ pane, symbol, active }: { pane: PaneInfo; symbol?: string; active: boolean }) {
+    const hosts = useHosts();
     return (
       <section
         className={active ? 'tile is-active' : 'tile'}
@@ -282,7 +311,7 @@ const Tile = memo(
         <header className="tile-head">
           {symbol && <span className="tile-sym">{symbol}</span>}
           <span className="tile-title">{displayTitle(pane)}</span>
-          <span className="tile-target">{pane.target}</span>
+          <span className="tile-target">{paneTarget(pane, hosts)}</span>
           <span className="tile-badges">
             <ModeChip pane={pane} />
             <StatusPill pane={pane} />
@@ -299,6 +328,7 @@ const Tile = memo(
       (a.pane.id === b.pane.id &&
         a.pane.title === b.pane.title &&
         a.pane.target === b.pane.target &&
+        a.pane.host === b.pane.host &&
         a.pane.cwd === b.pane.cwd &&
         a.pane.kind === b.pane.kind &&
         a.pane.command === b.pane.command &&

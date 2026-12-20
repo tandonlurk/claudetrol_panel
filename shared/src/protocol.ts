@@ -6,11 +6,13 @@ export const PROTOCOL_VERSION = 1;
 export const DEFAULT_PORT = 7777;
 export const WS_PATH = '/ws';
 
-/** tmux pane id, e.g. "%3". Stable for the life of the pane. */
+/** tmux pane id, e.g. "%3". Stable for the life of the pane. P15: a peer's pane is "<host>:%3", e.g. "air:%3". */
 export type PaneId = string;
 
 export type PaneKind = 'claude' | 'shell' | 'other';
 export type ClaudeState = 'working' | 'needs_input' | 'idle' | 'unknown';
+/** P13. A coding agent other than Claude (Claude panes have kind 'claude'). */
+export type AgentKind = 'codex' | 'agy';
 export type ClaudeMode = 'default' | 'plan' | 'acceptEdits' | 'auto' | 'bypassPermissions' | 'unknown';
 /** Modes the client may request via setMode. */
 export type SettableMode = 'default' | 'plan' | 'acceptEdits' | 'auto';
@@ -19,7 +21,7 @@ export const SETTABLE_MODES: readonly SettableMode[] = ['default', 'acceptEdits'
 /** Named keys the client may send. Values are tmux key names. */
 export const KEYS = [
   'Enter', 'Escape', 'Tab', 'BTab', 'Up', 'Down', 'Left', 'Right',
-  'C-c', 'C-d', 'BSpace', '1', '2', '3', 'y', 'n',
+  'C-c', 'C-d', 'BSpace', '1', '2', '3', 'y', 'n', 'Space',
 ] as const;
 export type Key = (typeof KEYS)[number];
 
@@ -72,15 +74,32 @@ export interface PaneInfo {
   active: boolean;
   /** Present iff kind === 'claude'. */
   claude?: ClaudeStatus;
+  /** P13. Absent for Claude and other programs, and from servers before P13. */
+  agent?: AgentKind;
+  /** P13. codex and agy only: the screen says a turn is running. Best effort. */
+  busy?: boolean;
+  /** P15. Which Mac the pane is on: a `HostInfo.name`. Set only on a peer's panes; a pane without it is on the `local` host. */
+  host?: string;
+}
+
+/** P15. One Mac whose panes are on this server's list: this one (`local`) or a peer it is connected to. */
+export interface HostInfo {
+  name: string;
+  /** True for the Mac the server runs on. */
+  local?: boolean;
+  /** `connecting`: not yet reached; `offline`: was lost or can't be reached; `unauthorized`: its token was refused. */
+  status: 'online' | 'connecting' | 'offline' | 'unauthorized';
+  /** Why a peer is not online, as a short phrase. */
+  error?: string;
 }
 
 export interface Cursor { x: number; y: number }
 
 // ---------- server -> client ----------
 
-export interface HelloMsg { t: 'hello'; protocol: number; serverVersion: string; panes: PaneInfo[] }
+export interface HelloMsg { t: 'hello'; protocol: number; serverVersion: string; panes: PaneInfo[]; hosts?: HostInfo[] }
 /** Full pane list; sent on any topology or status change. Replaces the client's list. */
-export interface PanesMsg { t: 'panes'; panes: PaneInfo[] }
+export interface PanesMsg { t: 'panes'; panes: PaneInfo[]; hosts?: HostInfo[] }
 /**
  * Full snapshot of a pane. `lines` keep ANSI SGR (color) escapes; wrapped lines are joined;
  * trailing blank lines are trimmed. `seq` increases per pane; drop stale ones.
@@ -115,6 +134,14 @@ export type ClientMsg = SubscribeMsg | InputMsg | KeysMsg | SetModeMsg | History
 
 /** GET /api/session -> 200 SessionInfo when authed, 401 otherwise. */
 export interface SessionInfo { ok: true; serverVersion: string; protocol: number }
+
+/**
+ * P12. GET /api/memes -> 200 MemeList when authed, 401 otherwise: the user's images and sounds for
+ * party mode, as bare file names sorted by name. GET /api/memes/<encodeURIComponent(name)> serves one.
+ */
+export interface MemeList { ok: true; files: string[] }
+export const MEME_IMAGE_EXTENSIONS = ['.png', '.jpg', '.jpeg', '.gif', '.webp', '.avif'] as const;
+export const MEME_SOUND_EXTENSIONS = ['.mp3', '.wav', '.m4a'] as const;
 
 export const MAX_INPUT_BYTES = 64 * 1024;
 export const MAX_HISTORY_LINES = 5000;

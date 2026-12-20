@@ -2,7 +2,7 @@
 // Semantics follow docs/PROTOCOL.md. Kept free of React so it can be driven from a node script.
 import {
   MAX_HISTORY_LINES, MAX_INPUT_BYTES, PROTOCOL_VERSION,
-  type ClientMsg, type EventMsg, type Key, type PaneId, type PaneInfo, type ServerMsg, type SettableMode,
+  type ClientMsg, type EventMsg, type HostInfo, type Key, type PaneId, type PaneInfo, type ServerMsg, type SettableMode,
 } from '@claudetrol/shared';
 import type {
   AckEntry, CommandType, ConnState, PaneHistory, PaneScreen, Sent, Store, StoreState,
@@ -78,6 +78,7 @@ export function createStore(): StoreImpl {
   let state: StoreState = {
     conn: { status: 'checking', attempt: 0, online: isOnline(), mock: false },
     panes: [],
+    hosts: [],
     screens: {},
     history: {},
     acks: {},
@@ -142,11 +143,26 @@ export function createStore(): StoreImpl {
     if (conn !== state.conn) setState({ ...state, conn });
   }
 
-  function withPanes(s: StoreState, received: PaneInfo[]): StoreState {
+  /** The hosts list from a hello/panes message: dropped if malformed, and the old array kept if nothing changed. */
+  function cleanHosts(prev: HostInfo[], raw: unknown): HostInfo[] {
+    const next: HostInfo[] = [];
+    if (Array.isArray(raw)) {
+      for (const h of raw as Partial<HostInfo>[]) {
+        if (!h || typeof h.name !== 'string' || typeof h.status !== 'string') continue;
+        next.push({
+          name: stripBidi(h.name), status: h.status, ...(h.local ? { local: true } : {}),
+          ...(typeof h.error === 'string' ? { error: stripBidi(h.error) } : {}),
+        });
+      }
+    }
+    return JSON.stringify(prev) === JSON.stringify(next) ? prev : next;
+  }
+
+  function withPanes(s: StoreState, received: PaneInfo[], hosts?: unknown): StoreState {
     const panes = received.map(cleanPane);
     const ids = new Set(panes.map((p) => p.id));
     for (const id of [...lastSeq.keys()]) if (!ids.has(id)) lastSeq.delete(id);
-    return { ...s, panes, screens: prune(s.screens, ids), history: prune(s.history, ids) };
+    return { ...s, panes, hosts: cleanHosts(s.hosts, hosts), screens: prune(s.screens, ids), history: prune(s.history, ids) };
   }
 
   const clear = (t: Timer | undefined): undefined => {
@@ -224,7 +240,7 @@ export function createStore(): StoreImpl {
   function forgetSession(patch: Partial<ConnState>): void {
     lastSeq = new Map();
     sentSub = null;
-    setState({ ...state, conn: connWith(patch), panes: [], screens: {}, history: {} });
+    setState({ ...state, conn: connWith(patch), panes: [], hosts: [], screens: {}, history: {} });
   }
 
   /** P3, 401: signed out. No more automatic checks; the user scans a new code or taps "Check again". */
@@ -388,9 +404,9 @@ export function createStore(): StoreImpl {
     }
 
     switch (msg.t) {
-      case 'hello': return onHello(msg.protocol, msg.serverVersion, msg.panes);
+      case 'hello': return onHello(msg.protocol, msg.serverVersion, msg.panes, msg.hosts);
       case 'panes':
-        if (Array.isArray(msg.panes)) setState(withPanes(state, msg.panes));
+        if (Array.isArray(msg.panes)) setState(withPanes(state, msg.panes, msg.hosts));
         return;
       case 'screen': return onScreen(msg);
       case 'event': {
@@ -411,7 +427,7 @@ export function createStore(): StoreImpl {
     }
   }
 
-  function onHello(protocol: number, serverVersion: string, panes: PaneInfo[]): void {
+  function onHello(protocol: number, serverVersion: string, panes: PaneInfo[], hosts?: unknown): void {
     const ws = sock;
     if (!ws) return;
     const first = !sockOpen;
@@ -424,7 +440,7 @@ export function createStore(): StoreImpl {
     const conn = connWith({
       status: 'open', attempt: 0, retryAt: undefined, serverVersion, error, lastMessageAt: Date.now(),
     });
-    setState(withPanes({ ...state, conn }, Array.isArray(panes) ? panes : []));
+    setState(withPanes({ ...state, conn }, Array.isArray(panes) ? panes : [], hosts));
     if (first) startLiveness(ws);
     sentSub = null;
     flushSubscription();

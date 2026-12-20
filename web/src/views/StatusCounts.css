@@ -31,6 +31,7 @@
   color: var(--tone, var(--text));
 }
 .count[data-tone='working'] { --tone: var(--working); }
+.count[data-tone='idle'] { --tone: var(--idle); }
 .count[data-tone='needs'] { --tone: var(--needs); }
 .count[data-tone='error'] { --tone: var(--err); }
 /* Zero is a quiet fact: the dot and number go grey so a lit count stands out. */

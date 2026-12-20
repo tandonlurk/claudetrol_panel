@@ -215,6 +215,9 @@
   animation: ctl-shake 0.32s ease-in-out;
 }
 
+/* Typing shortcuts: same buttons as the quick keys, a little smaller and mono, since they are characters. */
+.ctl-snip { min-width: 34px; font-family: var(--ctl-font-mono); font-size: 14px; font-weight: 500; }
+
 /* ---------- composer ---------- */
 
 .ctl-composer { display: flex; flex-direction: column; gap: 4px; min-width: 0; }

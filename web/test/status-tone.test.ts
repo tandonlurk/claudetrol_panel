@@ -2,7 +2,7 @@
 // and the mock's alert scenario.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ClaudeAlert, ClaudeMode, ClaudeState, PaneInfo, ServerMsg } from '@claudetrol/shared';
-import { modeLabel, paneAlert, paneStatus, sortForDashboard, summarize } from '../src/lib/panes';
+import { modeLabel, paneAlert, paneStatus, shortPath, sortForDashboard, summarize } from '../src/lib/panes';
 import { MockServer, type MockConn, type Peer } from '../src/mock/server';
 
 const alert = (kind: ClaudeAlert['kind'] = 'limit'): ClaudeAlert => ({ kind, text: 'x' });
@@ -202,5 +202,29 @@ describe('mock alert scenario', () => {
   it('ignores panes that are not Claude', () => {
     expect(server.alert('%2', 'limit')).toBe(false);
     expect(server.alert('%99', 'limit')).toBe(false);
+  });
+});
+
+describe('shortPath', () => {
+  it('names the big folder, then the project, then the last steps below it', () => {
+    expect(shortPath('/Users/me/dev/claudetrol_panel')).toBe('dev/claudetrol_panel');
+    expect(shortPath('/Users/me/dev/claudetrol_panel/web')).toBe('dev/claudetrol_panel/web');
+    expect(shortPath('/Users/me/dev/claudetrol_panel/web/src/views/party')).toBe('dev/claudetrol_panel/…/views/party');
+    expect(shortPath('/Users/me/Documents/school/cs101/hw3')).toBe('Documents/school/cs101/hw3');
+    expect(shortPath('/home/me/code/app/server')).toBe('code/app/server');
+  });
+  it('takes a first folder that holds no projects as the project itself', () => {
+    expect(shortPath('/Users/me/irontrack/app/api/templates')).toBe('irontrack/…/api/templates');
+    expect(shortPath('/Users/me/irontrack')).toBe('irontrack');
+  });
+  it('drops id-like noise and /private, and keeps the top folder outside home', () => {
+    expect(shortPath('/private/tmp/claude-501/s/949307943487/scratchpad/sim')).toBe('tmp/…/scratchpad/sim');
+    expect(shortPath('/private/tmp')).toBe('tmp');
+    expect(shortPath('/Volumes/Backup/photos/2024/trip')).toBe('Volumes/…/2024/trip');
+    expect(shortPath('/srv/app')).toBe('srv/app');
+    expect(shortPath('/Users/me')).toBe('~');
+    expect(shortPath('/')).toBe('/');
+    expect(shortPath('')).toBe('');
+    expect(shortPath(undefined)).toBe('');
   });
 });

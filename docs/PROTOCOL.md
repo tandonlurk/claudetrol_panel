@@ -179,3 +179,28 @@ This narrows two rules of P9. Clients built for P9 keep working; they just see f
 ### P11: zoomed windows and tunnel restarts. 2026-12-13. Status: implemented; no change to the wire format
 - **Zoomed windows (SECURITY-REVIEW F36).** The server leaves out `left` and `top` for every pane of a zoomed window, so a client draws that window as a grid instead of overlapping rectangles.
 - **Tunnel restarts.** If cloudflared exits, the server restarts it. The old tunnel hostname is refused (421) from then on, and the new one is allowed. Sessions are bound to their Host, so a client must sign in again at the new address.
+
+### P12: meme files for party mode. 2026-12-14. Status: implemented in `server/src/{memes,http}.ts`; `MemeList` and the extension lists are in `shared/src/protocol.ts`
+HTTP only; the WebSocket protocol and `PROTOCOL_VERSION` don't change.
+- **`GET /api/memes`** answers `{ ok: true, files: string[] }`: bare file names from the meme folder, sorted by code unit, at most 100. A missing folder is an empty list.
+- **`GET /api/memes/<encodeURIComponent(name)>`** serves one file with its image or audio `Content-Type`, `Content-Length` and `Cache-Control: private, no-cache`. `HEAD` works on both routes. There is no `Range` support, so a client fetches a sound whole (and decodes it with Web Audio) rather than pointing a media element at it.
+- **Auth** is the `/api/session` check, including the rate limit on wrong cookies: 401, or 429 once limited.
+- **What is served.** Regular files directly in the folder, with an extension in `MEME_IMAGE_EXTENSIONS` or `MEME_SOUND_EXTENSIONS` (no SVG, which can carry script), a name of letters, digits, spaces and `. _ - ( )` with no leading dot or `..`, and at most 20 MB. A symlink counts only if it points at such a file in the same folder. Anything else is a 404 and isn't listed.
+- **Folder.** `<repo root>/memes`, or `CLAUDETROL_MEMES_DIR`.
+
+### P13: agent identity for codex and agy. Status: implemented in `server/src/{status,poller}.ts`; fields in `shared/src/protocol.ts`
+- **`PaneInfo.agent`.** `codex` or `agy`, from the foreground command (`codex`, `codex-<platform>`, `agy`); their `kind` stays `other`. Claude panes have no `agent`: `kind` already says it. A Codex installed through npm shows as `node` and gets no `agent`.
+- **`PaneInfo.busy`.** codex and agy only: the bottom 12 non-empty lines show the hint the CLI prints while a turn runs (codex: `(<time> • esc to interrupt)`; agy: `esc to cancel` or `esc to interrupt`). Idle needs two captures. It doesn't tell a finished turn from an approval prompt. The agy pattern comes from strings in its binary and has not been checked against a live screen.
+
+
+### P14: Space as a named key. 2026-12-20. Status: implemented; `KEYS` in `shared/src/protocol.ts`
+- **`Space` joins `KEYS`.** tmux key name `Space`. It toggles a checkbox in a multi-select menu, which can't be done by typing a space: the composer treats blank text as "send Enter". The quick-key row now has `←`, `→` and `␣` (Left, Right and Space were already valid keys, except Space). A server from before P14 rejects `Space` with `invalid key`.
+
+### P15: peers, several Macs on one page. 2026-12-20. Status: implemented in `server/src/{peers,composite,config,index,ws}.ts`; fields in `shared/src/protocol.ts`
+- **Hub and peers.** Each Mac runs its own Claudetrol server. One of them (the hub, the Mac the phone talks to) lists the others in `<config dir>/peers.json` (`npm run peer -- add <name> <url> <token>`). The hub signs in to each peer with that peer's token (`GET /auth?token=`), opens its `/ws` like a phone, mirrors its panes and screens, and forwards input, keys, mode changes and history to it. Peers need no change; with no peers listed the hub behaves as before. A peer must be reachable from the hub: bind it with `--host 0.0.0.0` on a LAN (plain http, so only on a network you trust) or use its tunnel URL.
+- **Pane ids.** A peer's pane `%3` is `air:%3` in the hub's messages. The prefix is the peer's name (`a-z`, `0-9`, `-`, `_`, at most 32). This Mac's panes keep plain ids. The hub strips the prefix before forwarding, and refuses an unknown prefix with `unknown pane`. Peer panes whose ids aren't a plain `%N` are dropped, so two hubs listing each other can't loop.
+- **`PaneInfo.host`.** The peer's name, on its panes only. A pane without it is on the `local` host.
+- **`hosts` on `hello` and `panes`.** `HostInfo[]`, this Mac first (`local: true`), then each peer with `status`: `online`, `connecting`, `offline` or `unauthorized`, and a short `error`. Absent when there are no peers. A peer's last-known panes stay in the list while it is offline, so a wifi blip doesn't pull a pane from under the phone; actions on them fail with `<name> is offline`.
+- **Numbers and subscriptions.** The hub numbers a peer's screens itself (`seq` never goes backwards when the peer restarts) and asks the peer for the union of what all phones watch. The peer's `event`s arrive with prefixed pane ids. A peer's Claude hooks stay on its own Mac; the hub sees its status from the peer's own parsing.
+- **Reconnects.** Exponential backoff from 1 s to 30 s; a refused token or a 429 waits 60 s so the hub doesn't count against its own address. `peers.json` is re-read at every attempt, so a changed address needs no restart; adding or removing a peer needs one.
+- **Web.** Peer panes carry a host chip on cards, the host in the tab and tile target, and their windows are listed by Mac in the layout view (`air 0:1`; the layout key is `air|0:1`). Layout decor for a peer pane is stored under `air|<target>`. One line at the top names each Mac that is not online.

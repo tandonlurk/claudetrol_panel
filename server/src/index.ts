@@ -6,13 +6,17 @@ import qrcode from 'qrcode-terminal';
 import { DEFAULT_PORT } from '@claudetrol/shared';
 import { createActions } from './actions';
 import { createAuth } from './auth';
+import { createCompositeActions, createCompositeStore } from './composite';
+import { createPeerLink } from './peers';
+import { hostname } from 'node:os';
 import {
-  hookSocketPath, loadOrCreateSecret, removeRuntimeInfo, rotateSecret, writeRuntimeInfo, type RuntimeInfo,
+  hookSocketPath, loadOrCreateSecret, readPeers, removeRuntimeInfo, rotateSecret, writeRuntimeInfo, type RuntimeInfo,
 } from './config';
 import { parseHookRequest } from './hooks';
 import { createHostPolicy } from './hosts';
 import { createServer } from './http';
 import { loginLines, showsLocalLink } from './links';
+import { defaultMemesDir, scanMemes } from './memes';
 import { createPaneStore } from './poller';
 import { parseStatus } from './status';
 import { superviseTunnel, type TunnelSupervisor } from './supervisor';
@@ -91,18 +95,30 @@ async function main(): Promise<void> {
   }
 
   const tmux = createTmuxClient({ socket: cli.socket });
-  const store = createPaneStore({ tmux });
-  const actions = createActions({
+  const localStore = createPaneStore({ tmux });
+  const localActions = createActions({
     tmux,
     readMode: async (p) => parseStatus((await tmux.capture(p, { ansi: false })).lines).mode,
-    refresh: (p) => store.refresh(p),
+    refresh: (p) => localStore.refresh(p),
   });
+  // P15: other Macs listed in peers.json join this server's pane list. With none, nothing changes.
+  const { file: peersFile, problems: peerProblems } = readPeers();
+  for (const problem of peerProblems) console.warn(`claudetrol: peers.json: ${problem}`);
+  const localName = peersFile.name ?? hostname().replace(/\.local$/i, '');
+  const peers = peersFile.peers
+    .filter((p) => p.name !== localName.toLowerCase())
+    .map((p) => createPeerLink({ config: () => readPeers().file.peers.find((x) => x.name === p.name) }));
+  const store = peers.length ? createCompositeStore({ local: localStore, localName, peers }) : localStore;
+  const actions = peers.length ? createCompositeActions(localActions, peers) : localActions;
   const token = (cli.rotateToken ? rotateSecret : loadOrCreateSecret)('token');
   const hookSecret = loadOrCreateSecret('hook-secret');
   const auth = createAuth({ token });
   // Requests must name this server in Host (F10); the tunnel's hostname is added while the tunnel is up.
   const hosts = createHostPolicy({ bindHost: cli.host });
-  const server = createServer({ store, actions, auth, hookSecret, parseHookRequest, staticDir, serverVersion, hosts });
+  const memesDir = defaultMemesDir();
+  const server = createServer({
+    store, actions, auth, hookSecret, parseHookRequest, staticDir, serverVersion, hosts, memesDir,
+  });
 
   let supervisor: TunnelSupervisor | undefined;
   let tunnelUrl: string | undefined; // set while the tunnel is up
@@ -156,7 +172,13 @@ async function main(): Promise<void> {
   console.log(`\nClaudetrol ${serverVersion} listening on ${cli.host}:${port}`
     + (cli.socket ? ` (tmux socket: ${cli.socket})` : ''));
   console.log(`Panes: ${panes}`);
+  if (peers.length) console.log(`Peers: ${peers.map((p) => p.name).join(', ')} (this Mac is "${localName}")`);
   console.log(hooksNote);
+  const memes = await scanMemes(memesDir);
+  if (memes.files.length || memes.skipped) {
+    console.log(`Memes: ${memes.files.length} from ${memesDir}`
+      + (memes.skipped ? ` (${memes.skipped} skipped: see memes/README.md for the limits)` : ''));
+  }
 
   localBase = `http://${urlHost(cli.host)}:${port}`;
   if (showsLocalLink(cli)) printLogin(); // with --tunnel alone, the first link is the phone's, once it's up
