@@ -15,6 +15,7 @@ import type { EventEmitter } from 'node:events';
 import type {
   ClaudeAlert, ClaudeMode, ClaudeState, Cursor, HostInfo, Key, PaneEventKind, PaneId, PaneInfo, PaneKind, SettableMode,
 } from '@claudetrol/shared';
+import type { FilesService } from './files/service';
 import type { HostPolicy } from './hosts';
 
 // ---------- tmux (A1) ----------
@@ -268,6 +269,8 @@ export interface ServerDeps {
   hosts?: HostPolicy;
   /** The folder behind /api/memes (P12). Default: <repo root>/memes, or CLAUDETROL_MEMES_DIR. */
   memesDir?: string;
+  /** P16. Absent when file sharing is off. */
+  files?: FilesService;
 }
 
 export type { ClaudeMode, ClaudeState, Key, PaneId, PaneInfo, PaneKind, SettableMode };

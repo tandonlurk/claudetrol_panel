@@ -26,7 +26,7 @@ export function configDir(): string {
  * Write `data` to `file` as a fresh 0600 file: a new temp file in the same dir, then a rename over `file`.
  * Rewriting in place would leave the data, for a moment, under whatever mode an existing file had.
  */
-function writePrivateFile(file: string, data: string): void {
+export function writePrivateFile(file: string, data: string): void {
   const tmp = `${file}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`;
   try {
     writeFileSync(tmp, data, { mode: 0o600, flag: 'wx' });
@@ -98,6 +98,8 @@ export interface PeerConfig {
   url: string;
   /** That server's access token (its `<config dir>/token`). */
   token: string;
+  /** P16: that Mac may browse and fetch this Mac's files over the connection this server opens to it. */
+  share?: boolean;
 }
 
 export interface PeersFile {
@@ -159,7 +161,7 @@ export function readPeers(): { file: PeersFile; problems: string[] } {
     else if (seen.has(name)) problems.push(`peer ${name}: listed twice`);
     else {
       seen.add(name);
-      out.peers.push({ name, url, token });
+      out.peers.push({ name, url, token, ...(e.share === true ? { share: true } : {}) });
     }
   }
   return { file: out, problems };
@@ -181,4 +183,66 @@ export function removePeer(name: string): boolean {
   configDir();
   writePrivateFile(peersFile(), JSON.stringify({ ...(file.name ? { name: file.name } : {}), peers }, null, 2) + '\n');
   return true;
+}
+
+// ---------- files (P16) ----------
+
+export interface TrustedDevice {
+  /** SHA-256 of the device's certificate, uppercase hex. */
+  fingerprint: string;
+  name: string;
+}
+
+export interface FilesConfig {
+  enabled: boolean;
+  /** Most bytes the received-files folder may hold. */
+  maxInboxBytes: number;
+  /** Bytes a transfer must leave free on the disk. */
+  keepFreeBytes: number;
+  /** LocalSend's port. If it's taken, the next free one is used. */
+  port: number;
+  /** LocalSend devices whose files are accepted without asking. */
+  trusted: TrustedDevice[];
+}
+
+export const GB = 1_000_000_000;
+export const DEFAULT_FILES_CONFIG: FilesConfig = {
+  enabled: false, maxInboxBytes: 20 * GB, keepFreeBytes: 10 * GB, port: 53317, trusted: [],
+};
+export const FINGERPRINT_RE = /^[0-9A-F]{64}$/;
+
+const filesFile = () => join(configDirPath(), 'files.json');
+
+/** `<config dir>/files.json`. Missing means off; a bad value falls back to its default. */
+export function readFilesConfig(): FilesConfig {
+  let d: Record<string, unknown>;
+  try {
+    const v: unknown = JSON.parse(readFileSync(filesFile(), 'utf8'));
+    if (typeof v !== 'object' || v === null) return { ...DEFAULT_FILES_CONFIG };
+    d = v as Record<string, unknown>;
+  } catch {
+    return { ...DEFAULT_FILES_CONFIG };
+  }
+  const bytes = (v: unknown, dflt: number): number => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : dflt);
+  const trusted: TrustedDevice[] = [];
+  for (const t of Array.isArray(d.trusted) ? d.trusted : []) {
+    const e = (t ?? {}) as Record<string, unknown>;
+    if (typeof e.fingerprint === 'string' && FINGERPRINT_RE.test(e.fingerprint)) {
+      trusted.push({ fingerprint: e.fingerprint, name: typeof e.name === 'string' ? e.name.slice(0, 64) : 'device' });
+    }
+  }
+  return {
+    enabled: d.enabled === true,
+    maxInboxBytes: bytes(d.maxInboxBytes, DEFAULT_FILES_CONFIG.maxInboxBytes),
+    keepFreeBytes: bytes(d.keepFreeBytes, DEFAULT_FILES_CONFIG.keepFreeBytes),
+    port: Number.isInteger(d.port) && (d.port as number) >= 0 && (d.port as number) < 65536 ? (d.port as number) : DEFAULT_FILES_CONFIG.port,
+    trusted,
+  };
+}
+
+export function saveFilesConfig(patch: Partial<FilesConfig>): FilesConfig {
+  const next = { ...readFilesConfig(), ...patch };
+  configDir();
+  writePrivateFile(filesFile(), JSON.stringify(next, null, 2) + '\n');
+  return next;
 }

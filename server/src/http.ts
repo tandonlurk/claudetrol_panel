@@ -9,6 +9,8 @@ import { pipeline } from 'node:stream';
 import { PROTOCOL_VERSION, WS_PATH, type MemeList, type SessionInfo } from '@claudetrol/shared';
 import { isLoopbackAddress, safeEqual } from './auth';
 import { MAX_SOCKET_PATH } from './config';
+import { describeError } from './files/errors';
+import { parseAgentRequest } from './files/parse';
 import { createHostPolicy } from './hosts';
 import { defaultMemesDir, findMeme, scanMemes } from './memes';
 import type { ServerDeps } from './types';
@@ -364,7 +366,7 @@ export function createServer(deps: ServerDeps, opts: ServerOptions = {}): Claude
       req.resume();
       return sendText(res, 400, 'Bad Request');
     }
-    if (p !== '/api/hook') {
+    if (p !== '/api/hook' && p !== '/api/files') {
       req.resume();
       return sendJson(res, 404, { ok: false, error: 'not found' });
     }
@@ -379,6 +381,7 @@ export function createServer(deps: ServerDeps, opts: ServerOptions = {}): Claude
       req.resume();
       return sendJson(res, 403, { ok: false, error: 'bad hook secret' });
     }
+    if (p === '/api/files') return handleAgentFiles(req, res);
     const body = await readBody(req, HOOK_BODY_LIMIT);
     if (!body.ok) {
       if (body.tooLarge) return sendJson(res, 413, { ok: false, error: 'payload too large' });
@@ -389,6 +392,23 @@ export function createServer(deps: ServerDeps, opts: ServerOptions = {}): Claude
     store.applyHook(result.event);
     res.writeHead(204);
     res.end();
+  }
+
+  /** P16: file requests from agents on this Mac. The caller has checked the secret. */
+  async function handleAgentFiles(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const body = await readBody(req, 64 * 1024);
+    if (!body.ok) return sendJson(res, 400, { ok: false, code: 'bad_request', error: 'bad request body' });
+    if (!deps.files) return sendJson(res, 200, { ok: false, code: 'off', error: 'file sharing is off on this Mac' });
+    let parsed;
+    try {
+      parsed = parseAgentRequest(JSON.parse(body.body));
+    } catch { /* not JSON */ }
+    if (!parsed) return sendJson(res, 400, { ok: false, code: 'bad_request', error: 'invalid request' });
+    try {
+      return sendJson(res, 200, { ok: true, result: await deps.files.handleAgent(parsed) });
+    } catch (err) {
+      return sendJson(res, 200, { ok: false, ...describeError(err) });
+    }
   }
 
   async function serveStatic(req: IncomingMessage, res: ServerResponse, pathname: string): Promise<void> {

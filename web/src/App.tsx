@@ -2,6 +2,8 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import type { JSX } from 'react';
 import type { PaneId } from '@claudetrol/shared';
 import { ConnectionBanner, useAttention } from './controls';
+import { IncomingPrompt } from './views/files/IncomingPrompt';
+import { FilesView } from './views/files/FilesView';
 import { HostNotice } from './views/HostNotice';
 import { commands, usePanes } from './data';
 import { useAdoptDecor } from './lib/decor';
@@ -67,10 +69,13 @@ export default function App(): JSX.Element {
       <div className="view-banner" ref={bannerRef}>
         <ConnectionBanner />
         <HostNotice />
+        <IncomingPrompt />
       </div>
       <main className="view-main">
         {route.view === 'pane' ? (
           <FocusView activeId={route.id} tileIds={tileIds} />
+        ) : route.view === 'files' ? (
+          <FilesView host={route.host} path={route.path} />
         ) : (
           <Dashboard onVisibleChange={onVisibleChange} />
         )}

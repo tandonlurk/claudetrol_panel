@@ -25,4 +25,5 @@
 
 /* While the banner shows, it owns the top safe-area inset. */
 .view-root[data-banner] .dash-head { padding-top: 12px; }
+.view-root[data-banner] .fl-head { padding-top: 6px; }
 .view-root[data-banner] .focus-top { padding-top: 0; }

@@ -4,8 +4,13 @@ import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { WebSocket, type RawData } from 'ws';
 import { MAX_INPUT_BYTES, WS_PATH } from '@claudetrol/shared';
-import type { ClientMsg, HostInfo, Key, PaneInfo, ServerMsg, SettableMode } from '@claudetrol/shared';
+import { FEATURE_FILES } from '@claudetrol/shared';
+import type {
+  ClientMsg, FilesRequest, HostInfo, HostRequest, Key, PaneInfo, ServerMsg, SettableMode, TransfersMsg,
+} from '@claudetrol/shared';
 import type { PeerConfig } from './config';
+import { describeError, FilesError } from './files/errors';
+import { parseHostRequest } from './files/parse';
 import type { Capture, PaneId, ScreenSnapshot, SetModeResult } from './types';
 
 const PING_MS = 20_000;
@@ -17,6 +22,8 @@ const MAX_PAYLOAD_BYTES = 16 * 1024 * 1024;
 const BACKOFF_MS = [1000, 2000, 5000, 10_000, 30_000];
 /** After a refused token or a 429, don't hammer: the peer counts each wrong try against this Mac's address. */
 const REFUSED_RETRY_MS = 60_000;
+/** File requests from the peer handled at once. */
+const MAX_SERVING = 8;
 const PEER_PANE_RE = /^%\d{1,10}$/;
 
 export type PeerStatus = HostInfo['status'];
@@ -33,6 +40,13 @@ export interface PeerLink extends EventEmitter {
   keys(pane: PaneId, keys: Key[]): Promise<void>;
   setMode(pane: PaneId, mode: SettableMode): Promise<SetModeResult>;
   history(pane: PaneId, lines: number): Promise<Capture>;
+  /** P16: file sharing is on there. */
+  hasFiles(): boolean;
+  files(req: FilesRequest | HostRequest): Promise<unknown>;
+  /** Its latest transfer list, while online. Emits 'transfers' when it changes. */
+  transfers(): TransfersMsg | undefined;
+  /** Answers the peer's own file requests, if peers.json says `share` for it. `self`: this Mac's name. */
+  serveFiles(self: string, handler: (req: HostRequest) => Promise<unknown>): void;
   start(): void;
   stop(): void;
   // events: 'panes' (), 'screen' (ScreenSnapshot), 'event' ({pane, kind, message?, at}), 'status' ()
@@ -98,6 +112,43 @@ export function createPeerLink(opts: PeerLinkOptions): PeerLink {
   let lastSeen = 0;
   let abort: AbortController | undefined;
   const pending = new Map<string, Pending>();
+  // ----- files (P16) -----
+  let features: string[] = [];
+  let transfers: TransfersMsg | undefined;
+  let serve: { self: string; handler: (req: HostRequest) => Promise<unknown> } | undefined;
+  let serving = 0;
+  const filesPending = new Map<string, { resolve(v: unknown): void; reject(e: Error): void; timer: NodeJS.Timeout }>();
+
+  /** Re-read each time, so `peer share <name> off` works without a restart. */
+  const shares = (): boolean => serve !== undefined && opts.config()?.share === true;
+
+  function files(req: FilesRequest | HostRequest): Promise<unknown> {
+    return new Promise((resolve, reject) => {
+      if (!ws || ws.readyState !== WebSocket.OPEN || state.status !== 'online') return reject(new FilesError('offline', `${name} is offline`));
+      const id = randomUUID();
+      const timer = setTimeout(() => {
+        filesPending.delete(id);
+        reject(new FilesError('offline', `${name} did not answer`));
+      }, REQUEST_TIMEOUT_MS).unref();
+      filesPending.set(id, { resolve, reject, timer });
+      sendRaw({ t: 'files', id, req });
+    });
+  }
+
+  async function answerCall(id: string, raw: unknown): Promise<void> {
+    if (serving >= MAX_SERVING) return void sendRaw({ t: 'filesResult', id, ok: false, code: 'failed', error: 'busy' });
+    serving++;
+    try {
+      const req = parseHostRequest(raw);
+      if (!shares()) throw new FilesError('denied', 'files are not shared with this Mac');
+      if (!req) throw new FilesError('bad_request', 'invalid request');
+      sendRaw({ t: 'filesResult', id, ok: true, result: await serve!.handler(req) });
+    } catch (err) {
+      sendRaw({ t: 'filesResult', id, ok: false, ...describeError(err) });
+    } finally {
+      serving--;
+    }
+  }
 
   function setStatus(status: PeerStatus, error?: string): void {
     if (state.status === status && state.error === error) return;
@@ -113,6 +164,12 @@ export function createPeerLink(opts: PeerLinkOptions): PeerLink {
       pending.delete(id);
       p.reject(new Error(why));
     }
+    for (const [id, p] of filesPending) {
+      clearTimeout(p.timer);
+      filesPending.delete(id);
+      p.reject(new FilesError('offline', why));
+    }
+    transfers = undefined;
   }
 
   function schedule(ms: number): void {
@@ -219,7 +276,9 @@ export function createPeerLink(opts: PeerLinkOptions): PeerLink {
       case 'hello': {
         attempt = 0;
         panes = cleanPeerPanes(msg.panes);
+        features = Array.isArray(msg.features) ? msg.features.filter((f) => typeof f === 'string') : [];
         setStatus('online');
+        if (features.includes(FEATURE_FILES) && shares()) sendRaw({ t: 'filesOffer', name: serve!.self });
         sendInterest();
         ee.emit('panes');
         return;
@@ -258,6 +317,27 @@ export function createPeerLink(opts: PeerLinkOptions): PeerLink {
         p.resolve(msg);
         return;
       }
+      case 'filesReply': {
+        const p = filesPending.get(msg.id);
+        if (!p) return;
+        clearTimeout(p.timer);
+        filesPending.delete(msg.id);
+        if (msg.ok) p.resolve(msg.result);
+        else p.reject(new FilesError(msg.code ?? 'failed', String(msg.error ?? 'failed').slice(0, 500)));
+        return;
+      }
+      case 'transfers':
+        if (typeof msg.self !== 'string' || !Array.isArray(msg.transfers) || !Array.isArray(msg.requests)) return;
+        transfers = {
+          ...msg,
+          transfers: msg.transfers.filter((t) => typeof t?.id === 'string'),
+          requests: msg.requests.filter((r) => typeof r?.id === 'string'),
+        };
+        ee.emit('transfers');
+        return;
+      case 'filesCall':
+        if (typeof msg.id === 'string') void answerCall(msg.id, msg.req);
+        return;
       default:
     }
   }
@@ -314,6 +394,10 @@ export function createPeerLink(opts: PeerLinkOptions): PeerLink {
       check(ack);
       return { lines: ack.lines ?? [] };
     },
+    hasFiles: () => features.includes(FEATURE_FILES),
+    files,
+    transfers: () => transfers,
+    serveFiles(self: string, handler: (req: HostRequest) => Promise<unknown>) { serve = { self, handler }; },
     start() {
       stopped = false;
       void connect();

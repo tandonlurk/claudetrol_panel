@@ -1,13 +1,14 @@
 // The mock Claudetrol server: implements docs/PROTOCOL.md over in-memory "sockets" so the app can't
 // tell it from the real one. No DOM: timers and callbacks only (drive it from node with tsx).
 import {
-  KEYS, MAX_HISTORY_LINES, MAX_INPUT_BYTES, PROTOCOL_VERSION, SETTABLE_MODES,
+  FEATURE_FILES, KEYS, MAX_HISTORY_LINES, MAX_INPUT_BYTES, PROTOCOL_VERSION, SETTABLE_MODES,
   type AckMsg, type ClaudeAlertKind, type ClientMsg, type Key, type PaneEventKind, type PaneId, type PaneInfo,
   type ServerMsg, type SessionInfo, type SettableMode,
 } from '@claudetrol/shared';
 import type { LogoutResult, SessionResult } from '../data/transport';
 import { rand } from './ansi';
 import { ClaudeSim } from './claude';
+import { MockFiles } from './files';
 import { LEDGER_TASKS, PANEL_TASKS } from './content';
 import { ShellSim } from './shell';
 import { COLS, ROWS, SimClock, type PaneSim } from './sim';
@@ -82,6 +83,7 @@ export function parseClientMessage(raw: string): ParseResult {
     if (!isPaneList(m.preview)) return { ok: false, error: 'preview must be an array of pane ids' };
     return { ok: true, msg: { t, live: [...new Set(m.live)], preview: [...new Set(m.preview)] } };
   }
+  if (t === 'files' && typeof m.id === 'string') return { ok: true, msg: m as unknown as ClientMsg };
   if (t !== 'input' && t !== 'keys' && t !== 'setMode' && t !== 'history') {
     return { ok: false, error: typeof t === 'string' ? `unknown message type: ${t.slice(0, 32)}` : 'missing message type' };
   }
@@ -119,6 +121,10 @@ export interface MockServerOptions {
   six?: boolean;
   /** The six-pane window with its last pane (bottom right) closed (`&five=1`). */
   five?: boolean;
+  /** The other Mac has almost no room for files (`&full=1`). */
+  full?: boolean;
+  /** File sharing is off (`&nofiles=1`). */
+  nofiles?: boolean;
 }
 
 export class MockServer {
@@ -136,8 +142,10 @@ export class MockServer {
   private unauthorized = false;
   private rateLimited = false;
   private disposed = false;
+  readonly files: MockFiles | undefined;
 
   constructor(opts: MockServerOptions = {}) {
+    if (!opts.nofiles) this.files = new MockFiles((msg) => this.broadcast(msg), (ms, fn) => this.later(ms, fn), opts.full === true);
     const host = (pane: PaneId) => ({
       clock: this.clock,
       emit: (kind: PaneEventKind, message?: string) => {
@@ -305,7 +313,8 @@ export class MockServer {
     const c = new MockConn(peer);
     this.conns.add(c);
     this.refresh();
-    this.send(c, { t: 'hello', protocol: PROTOCOL_VERSION, serverVersion: MOCK_SERVER_VERSION, panes: this.panes });
+    this.send(c, { t: 'hello', protocol: PROTOCOL_VERSION, serverVersion: MOCK_SERVER_VERSION, panes: this.panes, ...(this.files ? { features: [FEATURE_FILES] } : {}) });
+    if (this.files) this.send(c, this.files.snapshot());
     return c;
   }
 
@@ -326,6 +335,14 @@ export class MockServer {
     const msg = parsed.msg;
     if (msg.t === 'ping') return this.send(c, { t: 'pong' });
     if (msg.t === 'subscribe') return this.subscribe(c, msg.live, msg.preview);
+    if (msg.t === 'files') {
+      this.later(rand(40, 160), () => {
+        if (!this.files) return this.send(c, { t: 'filesReply', id: msg.id, ok: false, code: 'off', error: 'file sharing is off' });
+        this.send(c, { t: 'filesReply', id: msg.id, ...this.files.handle(msg.req) });
+      });
+      return;
+    }
+    if (msg.t === 'filesOffer' || msg.t === 'filesResult') return;
     const rec = this.recs.get(msg.pane);
     if (!rec) return this.ack(c, { id: msg.id, ok: false, error: 'unknown pane' });
     const sim = rec.sim;

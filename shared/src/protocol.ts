@@ -97,7 +97,7 @@ export interface Cursor { x: number; y: number }
 
 // ---------- server -> client ----------
 
-export interface HelloMsg { t: 'hello'; protocol: number; serverVersion: string; panes: PaneInfo[]; hosts?: HostInfo[] }
+export interface HelloMsg { t: 'hello'; protocol: number; serverVersion: string; panes: PaneInfo[]; hosts?: HostInfo[]; features?: string[] }
 /** Full pane list; sent on any topology or status change. Replaces the client's list. */
 export interface PanesMsg { t: 'panes'; panes: PaneInfo[]; hosts?: HostInfo[] }
 /**
@@ -113,7 +113,8 @@ export interface AckMsg { t: 'ack'; id: string; ok: boolean; error?: string; mod
 export interface ErrorMsg { t: 'error'; message: string }
 export interface PongMsg { t: 'pong' }
 
-export type ServerMsg = HelloMsg | PanesMsg | ScreenMsg | EventMsg | AckMsg | ErrorMsg | PongMsg;
+export type ServerMsg = HelloMsg | PanesMsg | ScreenMsg | EventMsg | AckMsg | ErrorMsg | PongMsg
+  | FilesReplyMsg | TransfersMsg | FilesCallMsg;
 
 // ---------- client -> server ----------
 
@@ -128,7 +129,8 @@ export interface SetModeMsg { t: 'setMode'; id: string; pane: PaneId; mode: Sett
 export interface HistoryMsg { t: 'history'; id: string; pane: PaneId; lines: number }
 export interface PingMsg { t: 'ping' }
 
-export type ClientMsg = SubscribeMsg | InputMsg | KeysMsg | SetModeMsg | HistoryMsg | PingMsg;
+export type ClientMsg = SubscribeMsg | InputMsg | KeysMsg | SetModeMsg | HistoryMsg | PingMsg
+  | FilesMsg | FilesOfferMsg | FilesResultMsg;
 
 // ---------- HTTP ----------
 
@@ -145,3 +147,171 @@ export const MEME_SOUND_EXTENSIONS = ['.mp3', '.wav', '.m4a'] as const;
 
 export const MAX_INPUT_BYTES = 64 * 1024;
 export const MAX_HISTORY_LINES = 5000;
+
+// ---------- files (P16) ----------
+// Every `path` on the wire is relative to the owning Mac's home folder, with `/` separators; '' is the home folder.
+
+/** In `hello.features` when file sharing is on for that server. */
+export const FEATURE_FILES = 'files';
+/** Most files in one transfer. Bigger folders have to be zipped first. */
+export const MAX_TRANSFER_FILES = 4000;
+/** Most entries in one listing or search reply. */
+export const MAX_LISTED_ENTRIES = 1000;
+export const MAX_SEARCH_RESULTS = 200;
+
+export interface FileEntry {
+  name: string;
+  path: string;
+  dir: boolean;
+  /** Bytes; 0 for a folder. */
+  size: number;
+  /** ms epoch. */
+  mtime: number;
+}
+export interface FileListing {
+  path: string;
+  entries: FileEntry[];
+  /** There were more than MAX_LISTED_ENTRIES. */
+  truncated?: boolean;
+  /** Entries left out because they are hidden, protected or unreadable. */
+  hidden: number;
+}
+export interface FileSearch {
+  entries: FileEntry[];
+  /** The search stopped early (too many matches, or out of time), so a missing file may still exist. */
+  partial?: boolean;
+}
+
+export interface SpaceInfo {
+  /** Free bytes on the disk. */
+  free: number;
+  /** Bytes that must stay free. */
+  keepFree: number;
+  /** Bytes in the received-files folder. */
+  used: number;
+  /** Most bytes the received-files folder may hold. */
+  cap: number;
+  /** What a new transfer may still use: the smaller of the two limits, minus running transfers. Never negative. */
+  available: number;
+  /** The received-files folder. */
+  inbox: string;
+}
+
+export interface FileDevice {
+  /** A host name for a Mac; `near:<fingerprint>` for a LocalSend device. Used as `from`, `to` and `host`. */
+  id: string;
+  name: string;
+  /** `mac`: runs Claudetrol, can be browsed. `nearby`: a LocalSend device, can only be sent to. */
+  kind: 'mac' | 'nearby';
+  local?: boolean;
+  status: 'online' | 'offline' | 'unsupported';
+  /** This Mac lets us read its files but not send to it. */
+  readOnly?: boolean;
+  /** Why it isn't online, as a short phrase. */
+  error?: string;
+}
+
+export type TransferState = 'queued' | 'waiting' | 'sending' | 'done' | 'failed' | 'cancelled';
+export interface Transfer {
+  id: string;
+  /** Device names, for display. */
+  from: string;
+  to: string;
+  /** "report.pdf" or "report.pdf and 3 more". */
+  title: string;
+  files: number;
+  bytes: number;
+  /** Bytes sent so far. */
+  done: number;
+  /** `waiting`: the other device hasn't accepted yet. */
+  state: TransferState;
+  error?: string;
+  by: 'panel' | 'agent' | 'nearby';
+  startedAt: number;
+  endedAt?: number;
+  /** Once done, on a Mac: absolute paths of what was saved there (top level only). */
+  saved?: string[];
+}
+
+/** A LocalSend device that isn't trusted yet wants to send files to a Mac. */
+export interface IncomingRequest {
+  id: string;
+  /** The Mac it wants to send to. */
+  host: string;
+  /** What the device calls itself: its own claim, render as text. */
+  device: string;
+  /** The first few names. */
+  names: string[];
+  files: number;
+  bytes: number;
+  /** ms epoch; declined by itself after this. */
+  expiresAt: number;
+}
+
+export interface TransferCheck {
+  files: number;
+  bytes: number;
+  /** Hidden or protected items inside the chosen folders that won't be sent. */
+  skipped: number;
+  /** False when it doesn't fit; `reason` says why. */
+  fits: boolean;
+  reason?: string;
+  /** Absent for a nearby device, which doesn't say. */
+  space?: SpaceInfo;
+}
+
+export type FilesErrorCode =
+  | 'off' | 'not_found' | 'denied' | 'no_space' | 'offline' | 'unsupported' | 'too_many' | 'bad_request' | 'failed';
+
+/** What the app asks. `host`, `from` and `to` are `FileDevice.id`s. */
+export type FilesRequest =
+  | { op: 'devices' }                                             // -> FileDevice[]
+  | { op: 'list'; host: string; path: string }                    // -> FileListing
+  | { op: 'search'; host: string; query: string }                 // -> FileSearch
+  | { op: 'space'; host: string }                                 // -> SpaceInfo
+  | { op: 'check'; from: string; paths: string[]; to: string }    // -> TransferCheck
+  | { op: 'send'; from: string; paths: string[]; to: string }     // -> { transfer: string }
+  | { op: 'cancel'; transfer: string }                            // -> {}
+  | { op: 'answer'; request: string; answer: 'accept' | 'always' | 'decline' } // -> {}
+  /** Deletes a received file or folder: only inside that Mac's received-files folder. */
+  | { op: 'remove'; host: string; path: string };                 // -> {}
+
+/** One file of a transfer: `name` is what the receiver sees ("photos/a.jpg"), `path` where the source has it. */
+export interface ManifestFile { name: string; path: string; size: number; mtime?: number }
+export interface Manifest { files: ManifestFile[]; bytes: number; skipped: number; fingerprint: string }
+/** Where and to whom to send with LocalSend. The receiver accepts exactly the announced files from the announced sender. */
+export interface Ticket { id: string; addresses: string[]; port: number; fingerprint: string }
+export interface JobStatus { state: 'waiting' | 'sending' | 'done' | 'failed' | 'cancelled'; done: number; error?: string }
+
+/** What one Mac's server asks another's about that Mac itself. */
+export type HostRequest =
+  | { op: 'host.list'; path: string }                             // -> FileListing
+  | { op: 'host.search'; query: string }                          // -> FileSearch
+  | { op: 'host.space' }                                          // -> SpaceInfo
+  | { op: 'host.manifest'; paths: string[] }                      // -> Manifest
+  | { op: 'host.receive'; from: string; fingerprint: string; files: { name: string; size: number }[] } // -> Ticket
+  | { op: 'host.received'; ticket: string }                       // -> { saved: string[] }
+  | { op: 'host.release'; ticket: string }                        // -> { error?: string }, what went wrong on that side
+  | { op: 'host.push'; files: ManifestFile[]; ticket: Ticket }    // -> { job: string }
+  | { op: 'host.job'; job: string }                               // -> JobStatus
+  | { op: 'host.stop'; job: string }                              // -> {}
+  | { op: 'host.remove'; path: string };                          // -> {}
+
+/** The answer comes as a FilesReplyMsg with the same id. */
+export interface FilesMsg { t: 'files'; id: string; req: FilesRequest | HostRequest }
+export interface FilesReplyMsg { t: 'filesReply'; id: string; ok: boolean; result?: unknown; error?: string; code?: FilesErrorCode }
+/** Running and recent transfers, newest first, and open requests. Replaces the previous one; at most ~2 a second. */
+export interface TransfersMsg {
+  t: 'transfers';
+  /** The sending server's own host name, as used in `from` and `to`. */
+  self: string;
+  transfers: Transfer[];
+  requests: IncomingRequest[];
+}
+/**
+ * Hub to peer: "you may read my files over this socket" (`npm run peer -- share <name> on`). The peer then
+ * sends FilesCallMsg, answered by FilesResultMsg. Only reading ops are answered.
+ */
+export interface FilesOfferMsg { t: 'filesOffer'; name: string }
+export interface FilesCallMsg { t: 'filesCall'; id: string; req: HostRequest }
+export interface FilesResultMsg { t: 'filesResult'; id: string; ok: boolean; result?: unknown; error?: string; code?: FilesErrorCode }

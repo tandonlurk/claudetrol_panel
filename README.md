@@ -105,6 +105,25 @@ npm run build && npm run tunnel
 
 `npm run peer -- list` and `remove <name>` manage the list. The link is plain http, so only use it on a network you trust; a peer behind a `--tunnel` URL works too, but that URL changes on every restart (edit `~/.config/claudetrol/peers.json`; it is re-read on each reconnect). Details: `docs/PROTOCOL.md` P15.
 
+## Files between your devices
+
+Browse the files on each Mac from the panel, pick some and send them to another Mac or to your iPhone. Agents can fetch a file from your other Mac when it isn't on theirs. The bytes go straight over your local network with the [LocalSend](https://localsend.org) protocol, never through the tunnel, so both devices must be on the same network.
+
+It is off until you turn it on. On each Mac:
+
+```bash
+npm run files -- enable       # opens LocalSend's port (53317) on your network
+npm run files:install         # optional: lets agents find and fetch files (a command, a Claude Code skill, a line in ~/.claude/AGENTS.md)
+```
+
+Then restart Claudetrol and tap the folder button. To also let another Mac (and its agents) read files from the hub, run `npm run peer -- share air on` on the hub.
+
+- **What is shared:** your home folder, without hidden files, `~/Library`, and files that look like keys or passwords.
+- **Where files land:** `~/claudetrol-inbox/<device>/`. Nothing is ever overwritten.
+- **Space:** received files may use 20 GB, and 10 GB of the disk is always kept free. Change that with `npm run files -- limit <GB>` and `keep-free <GB>`. A transfer that doesn't fit is refused before it starts.
+- **iPhone:** install the LocalSend app and open it; the phone then shows up under "Send to…". Sending from the phone to the Mac asks you in the panel first.
+- **"Can't reach it" or no nearby devices?** macOS asks once whether your terminal app may find devices on the local network. Turn it on in System Settings → Privacy & Security → Local Network, then restart Claudetrol. If you use the macOS firewall, allow incoming connections for `node`.
+
 ## Security
 Signing in gives the phone the power to type into your terminals, which amounts to a shell on your Mac. Claudetrol is built around that:
 - The server listens on `127.0.0.1` only. The tunnel is the only way in from outside.

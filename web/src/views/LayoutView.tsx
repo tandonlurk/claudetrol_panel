@@ -26,6 +26,7 @@ import { PartyArt } from './party/PartyArt';
 import { StylePanel } from './party/StylePanel';
 import { useFadingHeader, useHorns, usePartyToggle, useWakeLock } from './party/useParty';
 import { SignOutButton } from './SignOutButton';
+import { FilesButton } from './files/FilesButton';
 import { StatusCounts } from './StatusCounts';
 import { useMultiTile } from './layout';
 import { openPane } from './nav';
@@ -197,6 +198,7 @@ export function LayoutView({ onShowCards }: LayoutViewProps): JSX.Element {
             </div>
           )}
           <div className="lv-actions">
+            <FilesButton className="lv-btn lv-gear" />
             <button
               type="button"
               className="lv-btn lv-gear"

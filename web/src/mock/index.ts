@@ -8,6 +8,8 @@
  *
  * `?mock=1&six=1` shows six panes in a 3x2 window; `&five=1` the same window with its last pane closed.
  *
+ * `&full=1`: the other Mac has almost no room for files; `&nofiles=1`: file sharing is off (P16).
+ *
  * Debug handle, from the browser console:
  *   __ctMock.disconnect()              drop the socket like a network loss (the app reconnects)
  *   __ctMock.down(ms)                  server unreachable for ms: refuses sockets and session checks (backoff)
@@ -18,6 +20,7 @@
  *   __ctMock.setState(paneId, 'working' | 'idle')   'idle' finishes the turn cleanly (the square goes "ready")
  *   __ctMock.alert(paneId = '%1', kind = 'limit')  end the turn with a red result: 'interrupted' | 'limit' | 'api_error' (the card goes red until the next turn)
  *   __ctMock.busy(paneId, on)          with &six=1: start or end a codex (%2) or agy (%3) turn
+ *   __ctMock.incoming()                a nearby phone asks to send files (P16)
  *   __ctMock.speed(factor)             scenario speed (2 = twice as fast); protocol timing is unchanged
  *   __ctMock.pause() / resume()        freeze the scenario (input still works)
  *   __ctMock.restart()                 server restart: drops sockets and restarts every seq at 1
@@ -44,6 +47,7 @@ export interface MockHandle {
   setState(paneId: string, state: 'working' | 'idle'): boolean;
   alert(paneId?: string, kind?: ClaudeAlertKind): boolean;
   busy(paneId: string, on: boolean): boolean;
+  incoming(): void;
   speed(factor: number): void;
   pause(): void;
   resume(): void;
@@ -61,7 +65,7 @@ declare global {
 export function installMock(): MockHandle {
   if (window.__ctMock) return window.__ctMock;
   const params = new URLSearchParams(location.search);
-  const server = new MockServer({ six: params.get('six') === '1', five: params.get('five') === '1' });
+  const server = new MockServer({ six: params.get('six') === '1', five: params.get('five') === '1', full: params.get('full') === '1', nofiles: params.get('nofiles') === '1' });
   // P3 states from the URL, set before the store's first session check.
   if (params.get('signedOut') === '1') server.setUnauthorized(true);
   if (params.get('limited') === '1') server.setRateLimited(true);
@@ -81,6 +85,7 @@ export function installMock(): MockHandle {
     setState: (paneId, state) => server.setState(paneId, state),
     alert: (paneId = '%1', kind = 'limit') => server.alert(paneId, kind),
     busy: (paneId, on) => server.busy(paneId, on),
+    incoming: () => server.files?.incoming(),
     speed: (factor) => server.speed(factor),
     pause: () => server.pause(),
     resume: () => server.resume(),

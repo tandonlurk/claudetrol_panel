@@ -10,7 +10,8 @@ Requires Node 22.12+ and tmux 3.0+ (the pane list uses tmux's regex `s///` forma
 | `shared/src/protocol.ts` | The WebSocket contract between `server/` and `web/`. A change needs both sides and a note in `docs/PROTOCOL.md`. |
 | `docs/PROTOCOL.md` | Protocol semantics the types can't express; append new sections at the end |
 | `server/` | tmux bridge, status parser, poller, HTTP/WS, auth, tunnel, actions, hook ingest; `peers.ts` + `composite.ts` merge other Macs' panes in (P15, `peers.json`) |
-| `hooks/`, `scripts/` | Claude Code hook script, the `hooks:install` script |
+| `server/src/files/` | File sharing (P16): `scope.ts` is the only gate to the disk, `localsend/` speaks LocalSend v2 with Node built-ins |
+| `hooks/`, `scripts/` | Claude Code hook script, the agents' `claudetrol-files.mjs`, and the scripts that install them |
 | `web/` | Vite + React + TS app (`ansi_up` for ANSI → HTML) |
 
 When several agents work in this checkout at once, each one edits only the files its task names.
@@ -52,6 +53,8 @@ Everything lives in `~/.config/claudetrol/`, mode 0700:
 | `token` | The access token |
 | `peers.json` | Other Macs whose panes this server lists (`npm run peer -- add|remove|list`) |
 | `hook-secret` | Secret the hook sends with each event |
+| `files.json`, `localsend.pem` | File sharing settings and trusted devices; this Mac's LocalSend certificate |
+| `claudetrol-files` | The installed read-only copy of `hooks/claudetrol-files.mjs` (`npm run files:install` after changing it) |
 | `runtime.json` | Port, pid and tunnel URL. Informational only; removed on shutdown. |
 | `hook-<tmux server>.sock` | The server's hook listener |
 | `claudetrol-hook.sh` | The installed read-only copy of `hooks/claudetrol-hook.sh` |
@@ -59,6 +62,9 @@ Everything lives in `~/.config/claudetrol/`, mode 0700:
 Set `CLAUDETROL_CONFIG_DIR` to use a temporary directory in tests.
 
 Hooks reach the server only through that Unix socket, never over TCP. The hook script picks the socket from the basename of the tmux socket in `$TMUX`: `default`, or the `-L` name. So a server started with `--socket ct-test` only gets hooks from panes of that tmux server. After changing `hooks/claudetrol-hook.sh`, re-run `npm run hooks:install`; Claude Code runs the installed copy, not the repo file.
+
+## Testing file sharing
+Two servers on one Mac can pose as two Macs: give each its own `CLAUDETROL_CONFIG_DIR`, `--socket`, `--port` and `CLAUDETROL_FILES_ROOT` (a stand-in home folder; the inbox goes inside it), run `npm run files -- enable` in both, and add one as a peer of the other. Start them inside the `ct-test` tmux server: macOS may deny Local Network access to an agent's own shell, and multicast then fails with `EHOSTUNREACH`. `?mock=1&full=1` (no room on air), `&nofiles=1` (sharing off) and `__ctMock.incoming()` cover the UI.
 
 ## Test end to end safely
 ```bash

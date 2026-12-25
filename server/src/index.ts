@@ -10,8 +10,9 @@ import { createCompositeActions, createCompositeStore } from './composite';
 import { createPeerLink } from './peers';
 import { hostname } from 'node:os';
 import {
-  hookSocketPath, loadOrCreateSecret, readPeers, removeRuntimeInfo, rotateSecret, writeRuntimeInfo, type RuntimeInfo,
+  hookSocketPath, loadOrCreateSecret, readFilesConfig, readPeers, removeRuntimeInfo, rotateSecret, writeRuntimeInfo, type RuntimeInfo,
 } from './config';
+import { startFiles } from './files';
 import { parseHookRequest } from './hooks';
 import { createHostPolicy } from './hosts';
 import { createServer } from './http';
@@ -116,8 +117,20 @@ async function main(): Promise<void> {
   // Requests must name this server in Host (F10); the tunnel's hostname is added while the tunnel is up.
   const hosts = createHostPolicy({ bindHost: cli.host });
   const memesDir = defaultMemesDir();
+  // P16: opt-in, because it opens a port on the network. A failure to start it leaves the rest working.
+  let files: Awaited<ReturnType<typeof startFiles>> | undefined;
+  let filesNote = 'Files: off (npm run files -- enable)';
+  if (readFilesConfig().enabled) {
+    try {
+      files = await startFiles({ name: localName.toLowerCase(), peers });
+      filesNote = `Files: on, receiving on port ${files.port} into ${files.inbox}`;
+    } catch (err) {
+      filesNote = `Files: OFF (${err instanceof Error ? err.message : String(err)})`;
+    }
+  }
   const server = createServer({
     store, actions, auth, hookSecret, parseHookRequest, staticDir, serverVersion, hosts, memesDir,
+    ...(files ? { files: files.service } : {}),
   });
 
   let supervisor: TunnelSupervisor | undefined;
@@ -131,6 +144,7 @@ async function main(): Promise<void> {
     removeRuntimeInfo(process.pid);
     supervisor?.stop();
     store.stop();
+    await files?.service.stop().catch(() => {});
     await server.close().catch(() => {});
     process.exit(code);
   };
@@ -174,6 +188,7 @@ async function main(): Promise<void> {
   console.log(`Panes: ${panes}`);
   if (peers.length) console.log(`Peers: ${peers.map((p) => p.name).join(', ')} (this Mac is "${localName}")`);
   console.log(hooksNote);
+  console.log(filesNote);
   const memes = await scanMemes(memesDir);
   if (memes.files.length || memes.skipped) {
     console.log(`Memes: ${memes.files.length} from ${memesDir}`

@@ -37,6 +37,7 @@
   color: var(--text-dim, #9aa0a6);
   touch-action: manipulation;
 }
+.dash-files-btn + .dash-view-btn { margin-left: 0; }
 .dash-view-btn:active { background: var(--bg-elev-2, #1e2227); color: var(--text, #e6e6e6); }
 
 .dash-scroll {

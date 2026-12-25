@@ -4,6 +4,7 @@ import type { PaneId } from '@claudetrol/shared';
 import { commands, useConn, usePanes } from '../data';
 import { isFocusLost } from '../lib/focus';
 import { sortForDashboard, summarize } from '../lib/panes';
+import { FilesButton } from './files/FilesButton';
 import { useDashView } from './dashView';
 import { LayoutView } from './LayoutView';
 import { PaneCard, SkeletonCard, type ObserveFn } from './PaneCard';
@@ -82,6 +83,7 @@ function CardsDashboard({ onVisibleChange, onShowLayout }: DashboardProps & { on
     <div className="dash">
       <header className="dash-head">
         {summaryNode}
+        <FilesButton className="dash-view-btn dash-files-btn" />
         <button type="button" className="dash-view-btn" aria-label="Show pane layout" title="Layout view" onClick={onShowLayout}>
           <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden>
             <rect x="3.5" y="3.5" width="7" height="17" rx="1.5" />

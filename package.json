@@ -26,6 +26,8 @@
     "test": "npm test -w server && npm test -w web",
     "typecheck": "npm run typecheck -w server && npm run typecheck -w web",
     "hooks:install": "tsx scripts/install-hooks.ts",
-    "peer": "tsx scripts/peer.ts"
+    "peer": "tsx scripts/peer.ts",
+    "files": "tsx scripts/files.ts",
+    "files:install": "tsx scripts/install-files.ts"
   }
 }
