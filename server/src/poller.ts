@@ -6,7 +6,7 @@ import { basename } from 'node:path';
 import type { PaneEventKind } from '@claudetrol/shared';
 import { detectKind, agentBusy, isOtherAgent, otherAgent, parseStatus, stripAnsi, titleLooksLikeClaude } from './status.js';
 import type {
-  ClaudeMode, ClaudeState, HookEvent, PaneEvent, PaneId, PaneInfo, PaneKind, PaneStore, PaneStoreOptions,
+  Capture, ClaudeMode, ClaudeState, HookEvent, PaneEvent, PaneId, PaneInfo, PaneKind, PaneStore, PaneStoreOptions,
   RawPane, ScreenSnapshot, ScreenStatus, TmuxClient,
 } from './types.js';
 
@@ -18,6 +18,37 @@ const DEFAULT_INTERVALS = { live: 200, preview: 1000, background: 3000, topology
  */
 const HOOK_GRACE_MS = 1500;
 const PERMISSION_RE = /permission|approv/i;
+/**
+ * Largest live screen, in bytes of JSON. Only a pathological pane gets there: coloured per cell, 300x90 is about
+ * 1.4 MB and 500x150 about 3.8 MB, but per-cell hyperlinks reach 8 MB at 200x50.
+ */
+export const MAX_SCREEN_BYTES = 4 * 1024 * 1024;
+
+/**
+ * Keeps the newest lines that fit in `maxBytes` of JSON and moves the cursor up with them. A newest line that is
+ * too big on its own goes as plain text, cut to its end, so the screen is never empty.
+ */
+export function capScreen(cap: Capture, maxBytes = MAX_SCREEN_BYTES): Capture {
+  const { lines, cursor } = cap;
+  // JSON is at most 6 bytes per UTF-16 unit: an ordinary screen needs no measuring.
+  if (lines.reduce((n, l) => n + l.length * 6 + 3, 2) <= maxBytes) return cap;
+  const cost = (l: string): number => Buffer.byteLength(JSON.stringify(l)) + 1;
+  let size = 1; // the brackets, less the first line's comma
+  let start = lines.length;
+  while (start > 0 && size + cost(lines[start - 1]!) <= maxBytes) size += cost(lines[--start]!);
+  if (start === 0) return cap;
+  let kept = lines.slice(start);
+  if (!kept.length) {
+    let plain = stripAnsi(lines[--start]!);
+    if (cost(plain) + 1 > maxBytes) {
+      plain = plain.slice(-Math.max(1, Math.floor((maxBytes - 5) / 6)));
+      if (/^[\udc00-\udfff]/.test(plain)) plain = plain.slice(1); // half a surrogate pair
+    }
+    kept = [plain];
+  }
+  const y = cursor ? cursor.y - start : -1;
+  return { lines: kept, truncated: true, ...(cursor && y >= 0 ? { cursor: { x: cursor.x, y } } : {}) };
+}
 
 interface PaneRec {
   raw: RawPane;
@@ -187,20 +218,21 @@ class PaneStoreImpl extends EventEmitter implements PaneStore {
     const id = rec.raw.id;
     const startedAt = Date.now();
     rec.lastPollAt = startedAt;
-    let lines: string[];
+    let screen: Capture;
     try {
-      lines = (await this.tmux.capture(id, { ansi: true })).lines;
+      screen = capScreen(await this.tmux.capture(id, { ansi: true }));
     } catch {
       return rec.snapshot; // pane vanished (or tmux hiccup): topology refresh drops it
     }
     if (this.panes.get(id) !== rec) return undefined; // removed while capturing
 
-    const hash = createHash('sha1').update(lines.join('\n')).digest('base64');
+    const { lines, cursor, truncated } = screen;
+    const hash = createHash('sha1').update(lines.join('\n') + (truncated ? '\n\0cut' : '')).digest('base64');
     if (hash !== rec.hash || !rec.parsed) {
       rec.hash = hash;
       rec.parsed = parseStatus(lines.map(stripAnsi));
       rec.seq += 1;
-      rec.snapshot = { pane: id, seq: rec.seq, lines };
+      rec.snapshot = { pane: id, seq: rec.seq, lines, ...(cursor ? { cursor } : {}), ...(truncated ? { truncated } : {}) };
       this.emit('screen', rec.snapshot);
     }
     this.acceptBusy(rec, lines);

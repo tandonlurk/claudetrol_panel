@@ -38,8 +38,11 @@ case "$secret" in
   '' | *[!0-9a-fA-F]*) exit 0 ;;
 esac
 
-# The secret goes in through a curl config on fd 3, so it never shows up in `ps` output.
+# Only the fields the server reads go on, so prompts and paths stay here. Without jq, or if it fails or prints
+# nothing, the body goes as it came: hooks must keep working. The secret goes in through a curl config on fd 3,
+# so it never shows up in `ps` output.
 (
+  trimmed=$(printf '%s' "$body" | jq -c '{hook_event_name, session_id, message}') && [ -n "$trimmed" ] && body=$trimmed
   printf '%s' "$body" | curl -q -s -m 1 --noproxy '*' --unix-socket "$SOCK" -X POST "http://localhost/api/hook" \
     -H 'content-type: application/json' \
     -H "x-tmux-pane: $TMUX_PANE" \

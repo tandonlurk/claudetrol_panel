@@ -126,9 +126,17 @@ function viaSocket(socketPath: string, path: string, opts: { method?: string; he
   });
 }
 
-async function login(): Promise<string> {
+/** What a signed-in app sends: the cookie and, on a loopback Host, the key from the redirect (F18). */
+function signedIn(headers: { 'set-cookie'?: string[] | string | null; location?: string | null }) {
+  const set = headers['set-cookie'];
+  const cookie = String(Array.isArray(set) ? set[0] : set ?? '').split(';')[0]!;
+  const key = /#k=([\w-]+)$/.exec(headers.location ?? '')?.[1];
+  return { cookie, ...(key ? { 'x-claudetrol-key': key } : {}) };
+}
+
+async function login(): Promise<Record<string, string>> {
   const res = await fetch(`${base}/auth?token=${TOKEN}`, { redirect: 'manual' });
-  return res.headers.get('set-cookie')!.split(';')[0]!;
+  return signedIn({ 'set-cookie': res.headers.get('set-cookie'), location: res.headers.get('location') });
 }
 
 describe('basic routes', () => {
@@ -161,7 +169,7 @@ describe('basic routes', () => {
   });
 
   it('405 for wrong methods', async () => {
-    expect((await fetch(`${base}/auth?token=${TOKEN}`, { method: 'POST' })).status).toBe(405);
+    expect((await fetch(`${base}/auth?token=${TOKEN}`, { method: 'PUT' })).status).toBe(405);
     expect((await fetch(`${base}/api/session`, { method: 'POST' })).status).toBe(405);
     expect((await fetch(`${base}/healthz`, { method: 'DELETE' })).status).toBe(405);
     const res = await fetch(`${base}/index.html`, { method: 'PUT', body: 'x' });
@@ -180,7 +188,7 @@ describe('/auth', () => {
   it('valid token → 303 to / with an HttpOnly cookie', async () => {
     const res = await fetch(`${base}/auth?token=${TOKEN}`, { redirect: 'manual' });
     expect(res.status).toBe(303);
-    expect(res.headers.get('location')).toBe('/');
+    expect(res.headers.get('location')).toMatch(/^\/#k=[\w-]{22}$/); // loopback Host (F18)
     const cookie = res.headers.get('set-cookie')!;
     // 127.0.0.1 is a loopback Host: the cookie lasts as long as a loopback session can, 12 hours (F18).
     expect(cookie).toMatch(/^ct_auth=[0-9a-f]{64}; Path=\/; HttpOnly; SameSite=Lax; Max-Age=43200$/);
@@ -260,8 +268,7 @@ describe('/auth', () => {
 
 describe('/api/session', () => {
   it('200 with SessionInfo when authed', async () => {
-    const cookie = await login();
-    const res = await fetch(`${base}/api/session`, { headers: { cookie } });
+    const res = await fetch(`${base}/api/session`, { headers: await login() });
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ ok: true, serverVersion: '9.9.9', protocol: 1 });
   });
@@ -277,14 +284,14 @@ describe('/api/session', () => {
     // Over the tunnel the cookie was Secure, and so is the clear.
     const secure = await fetch(`${base}/api/session`, { headers: { cookie: 'ct_auth=deadbeef', 'x-forwarded-proto': 'https' } });
     expect(secure.headers.get('set-cookie')).toBe('ct_auth=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Secure');
-    // A session's cookie sent to another Host is wrong there too.
-    const other = await raw('/api/session', { headers: { cookie: await login(), host: `localhost:${port}` } });
+    // A live session's cookie sent to another Host gets nothing there, but it isn't dead: not cleared (F21).
+    const other = await raw('/api/session', { headers: { ...(await login()), host: `localhost:${port}` } });
     expect(other.status).toBe(401);
-    expect(other.headers['set-cookie']).toEqual(['ct_auth=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0']);
+    expect(other.headers['set-cookie']).toBeUndefined();
   });
 
   it('wrong cookies count as failures; no cookie does not; a valid cookie is never limited (F5)', async () => {
-    const cookie = await login();
+    const signed = await login();
     for (let i = 0; i < 20; i++) expect((await fetch(`${base}/api/session`)).status).toBe(401);
     for (let i = 0; i < 10; i++) {
       expect((await fetch(`${base}/api/session`, { headers: { cookie: `ct_auth=bad${i}` } })).status).toBe(401);
@@ -293,7 +300,7 @@ describe('/api/session', () => {
     expect(limited.status).toBe(429);
     expect(limited.headers.get('set-cookie')).toBe('ct_auth=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0'); // F16
     expect((await fetch(`${base}/api/session`)).status).toBe(401);
-    const ok = await fetch(`${base}/api/session`, { headers: { cookie } });
+    const ok = await fetch(`${base}/api/session`, { headers: signed });
     expect(ok.status).toBe(200);
     expect(ok.headers.get('set-cookie')).toBeNull();
   });
@@ -576,57 +583,61 @@ describe('login codes, sessions and logout (SECURITY-REVIEW F6/F7, PROTOCOL.md P
     port = await srv.listen(0, '127.0.0.1');
     base = `http://127.0.0.1:${port}`;
   });
-  const pairOf = (res: { headers: http.IncomingHttpHeaders }) => String(res.headers['set-cookie']?.[0] ?? '').split(';')[0]!;
+  /** The button's POST (F21). */
+  const redeem = (code: string, host = `127.0.0.1:${port}`) =>
+    raw('/auth', { method: 'POST', headers: { host, 'x-claudetrol-signin': '1' }, body: code });
 
   it('/auth?code= signs in once with a fresh session; the code is then used up', async () => {
     const { code } = auth.issueCode();
-    const r = await raw(`/auth?code=${code}`);
-    expect(r.status).toBe(303);
-    expect(r.headers.location).toBe('/');
-    const cookie = pairOf(r);
-    expect(cookie).toMatch(/^ct_auth=[0-9a-f]{64}$/);
-    expect((await raw('/api/session', { headers: { cookie } })).status).toBe(200);
-    const again = await raw(`/auth?code=${code}`);
+    const r = await redeem(code);
+    expect(r.status).toBe(200);
+    const signed = signedIn({ ...r.headers, location: (JSON.parse(r.body) as { location: string }).location });
+    expect(signed.cookie).toMatch(/^ct_auth=[0-9a-f]{64}$/);
+    expect((await raw('/api/session', { headers: signed })).status).toBe(200);
+    const again = await redeem(code);
     expect(again.status).toBe(401);
+    expect(again.headers['set-cookie']).toBeUndefined();
     // Fresh links come from SIGUSR1; the server no longer reads its terminal (F19). The page is public: no pid.
-    expect(again.body).toContain('run the <code>kill -USR1</code> command shown in the Claudetrol terminal');
-    expect(again.body).not.toMatch(/Enter|kill -USR1 \d/);
+    const page = await raw('/auth?token=bad');
+    expect(page.body).toContain('run the <code>kill -USR1</code> command shown in the Claudetrol terminal');
+    expect(page.body).not.toMatch(/Enter|kill -USR1 \d/);
   });
 
   it('?token= still works, and every login gets a different session', async () => {
-    const a = pairOf(await raw(`/auth?token=${TOKEN}`));
-    const b = pairOf(await raw(`/auth?token=${TOKEN}`));
-    expect(a).not.toBe(b);
-    for (const cookie of [a, b]) expect((await raw('/api/session', { headers: { cookie } })).status).toBe(200);
+    const a = await login();
+    const b = await login();
+    expect(a.cookie).not.toBe(b.cookie);
+    for (const headers of [a, b]) expect((await raw('/api/session', { headers })).status).toBe(200);
   });
 
   it('a session only works on the Host it signed in on', async () => {
-    const cookie = pairOf(await raw(`/auth?code=${auth.issueCode().code}`, { headers: { host: `localhost:${port}` } }));
-    expect((await raw('/api/session', { headers: { cookie, host: `localhost:${port}` } })).status).toBe(200);
-    expect((await raw('/api/session', { headers: { cookie, host: `127.0.0.1:${port}` } })).status).toBe(401);
+    const r = await redeem(auth.issueCode().code, `localhost:${port}`);
+    const signed = signedIn({ ...r.headers, location: (JSON.parse(r.body) as { location: string }).location });
+    expect((await raw('/api/session', { headers: { ...signed, host: `localhost:${port}` } })).status).toBe(200);
+    expect((await raw('/api/session', { headers: { ...signed, host: `127.0.0.1:${port}` } })).status).toBe(401);
   });
 
   it('POST /api/logout (same origin): 204, clears the cookie, ends only that session', async () => {
-    const cookie = pairOf(await raw(`/auth?token=${TOKEN}`));
-    const other = pairOf(await raw(`/auth?token=${TOKEN}`));
-    const r = await raw('/api/logout', { method: 'POST', headers: { cookie, origin: base } });
+    const signed = await login();
+    const other = await login();
+    const r = await raw('/api/logout', { method: 'POST', headers: { ...signed, origin: base } });
     expect(r.status).toBe(204);
     expect(r.headers['set-cookie']).toEqual(['ct_auth=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0']);
     expect(r.headers['cache-control']).toBe('no-store');
-    expect((await raw('/api/session', { headers: { cookie } })).status).toBe(401);
-    expect((await raw('/api/session', { headers: { cookie: other } })).status).toBe(200);
+    expect((await raw('/api/session', { headers: signed })).status).toBe(401);
+    expect((await raw('/api/session', { headers: other })).status).toBe(200);
     // Already signed out, or never signed in: still 204.
-    expect((await raw('/api/logout', { method: 'POST', headers: { cookie, origin: base } })).status).toBe(204);
+    expect((await raw('/api/logout', { method: 'POST', headers: { ...signed, origin: base } })).status).toBe(204);
     expect((await raw('/api/logout', { method: 'POST', headers: { origin: base } })).status).toBe(204);
   });
 
   it('logout refuses cross-origin and Origin-less requests (403) and other methods (405)', async () => {
-    const cookie = pairOf(await raw(`/auth?token=${TOKEN}`));
+    const signed = await login();
     for (const origin of ['https://evil.example', `http://127.0.0.1:${port + 1}`, `http://localhost:${port}`, 'null']) {
-      expect((await raw('/api/logout', { method: 'POST', headers: { cookie, origin } })).status, origin).toBe(403);
+      expect((await raw('/api/logout', { method: 'POST', headers: { ...signed, origin } })).status, origin).toBe(403);
     }
-    expect((await raw('/api/logout', { method: 'POST', headers: { cookie } })).status).toBe(403);
-    expect((await raw('/api/logout', { headers: { cookie, origin: base } })).status).toBe(405);
-    expect((await raw('/api/session', { headers: { cookie } })).status).toBe(200); // none of that signed it out
+    expect((await raw('/api/logout', { method: 'POST', headers: signed })).status).toBe(403);
+    expect((await raw('/api/logout', { headers: { ...signed, origin: base } })).status).toBe(405);
+    expect((await raw('/api/session', { headers: signed })).status).toBe(200); // none of that signed it out
   });
 });

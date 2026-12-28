@@ -29,6 +29,11 @@ describe('history pulls', () => {
     expect(hasMoreHistory(ready(MAX_HISTORY_LINES, 1200))).toBe(false);
   });
 
+  it('offers no more after a truncated reply, however many lines it holds (F20)', () => {
+    const cut: PaneHistory = { ...ready(FIRST_HISTORY_LINES, FIRST_HISTORY_LINES + 10), truncated: true };
+    expect(hasMoreHistory(cut)).toBe(false);
+  });
+
   it('starts over after an empty reply', () => {
     expect(nextHistoryLines(ready(FIRST_HISTORY_LINES, 0))).toBe(FIRST_HISTORY_LINES);
   });

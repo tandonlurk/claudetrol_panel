@@ -1,11 +1,14 @@
 // Runs hooks/claudetrol-hook.sh against a throwaway HTTP server on a Unix socket in a temp config dir.
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync,
+} from 'node:fs';
 import { createServer, type IncomingHttpHeaders, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { parseHookRequest } from '../src/hooks';
 
 const SCRIPT = fileURLToPath(new URL('../../hooks/claudetrol-hook.sh', import.meta.url));
 const SECRET = 'c0ffee'.padEnd(64, '0');
@@ -17,10 +20,15 @@ const BODY = JSON.stringify({
   message: 'Claude needs your permission to use Bash "rm -rf" & $HOME `x`',
 });
 
+/** What jq makes of BODY: the three fields the server reads. */
+const TRIMMED = JSON.stringify((({ hook_event_name, session_id, message }) =>
+  ({ hook_event_name, session_id, message }))(JSON.parse(BODY) as Record<string, string>));
+const HAS_JQ = spawnSync('jq', ['--version']).status === 0;
+
 interface Received { method?: string; url?: string; headers: IncomingHttpHeaders; body: string }
 
 // /bin/sh is bash on macOS; also run under dash (the strict POSIX sh on Debian/Ubuntu) when present.
-const SHELLS = ['sh', ...['/bin/dash', '/usr/bin/dash'].filter((p) => existsSync(p)).slice(0, 1)];
+const SHELLS = ['/bin/sh', ...['/bin/dash', '/usr/bin/dash'].filter((p) => existsSync(p)).slice(0, 1)];
 
 function runHook(shell: string, env: Record<string, string>, stdin: string) {
   return new Promise<{ code: number | null; ms: number; stderr: string }>((resolve, reject) => {
@@ -108,14 +116,68 @@ describe.each(SHELLS)('claudetrol-hook.sh under %s', (shell) => {
     expect(req.headers['x-claudetrol-secret']).toBe(SECRET);
     expect(req.headers['x-tmux-pane']).toBe('%9');
     expect(req.headers['content-type']).toBe('application/json');
-    expect(req.body).toBe(BODY);
+    expect(req.body).toBe(HAS_JQ ? TRIMMED : BODY);
   });
 
-  it('forwards a large body intact', async () => {
+  /** A PATH with what the script needs and no jq, or with `jq` as the given sh script. */
+  function pathWith(jq?: string): string {
+    const bin = join(dir, 'bin');
+    mkdirSync(bin, { recursive: true });
+    for (const tool of ['cat', 'curl', 'tr']) {
+      const real = ['/usr/bin', '/bin'].map((d) => join(d, tool)).find((p) => existsSync(p))!;
+      if (!existsSync(join(bin, tool))) symlinkSync(real, join(bin, tool));
+    }
+    if (jq !== undefined) {
+      writeFileSync(join(bin, 'jq'), `#!/bin/sh\n${jq}\n`);
+      chmodSync(join(bin, 'jq'), 0o755);
+    }
+    return bin;
+  }
+
+  const sent = async (stdin: string, env: Record<string, string> = {}) => {
+    received.length = 0;
+    const r = await runHook(shell, baseEnv({ TMUX_PANE: '%1', ...env }), stdin);
+    expect(r).toMatchObject({ code: 0, stderr: '' });
+    return (await nextRequest()).body;
+  };
+
+  it.runIf(HAS_JQ)('sends only the fields the server reads (F21)', async () => {
+    const message = 'Claude needs permission:\n "quoted" \\ back\tslash, ünïcode 日本 😀 %s $(id)';
+    const big = JSON.stringify({
+      hook_event_name: 'UserPromptSubmit', session_id: 's', prompt: 'secret prompt\n'.repeat(50_000), cwd: '/private',
+    });
+    expect(JSON.parse(await sent(big))).toEqual({ hook_event_name: 'UserPromptSubmit', session_id: 's', message: null });
+    const body = await sent(JSON.stringify({ hook_event_name: 'Notification', message, transcript_path: '/t' }));
+    expect(JSON.parse(body)).toEqual({ hook_event_name: 'Notification', session_id: null, message });
+    // The server reads the trimmed form like the whole one.
+    const parsed = parseHookRequest({ headers: { 'x-claudetrol-secret': SECRET, 'x-tmux-pane': '%1' }, body }, SECRET);
+    expect(parsed).toMatchObject({ ok: true, event: { event: 'Notification', message } });
+    expect(parsed).not.toHaveProperty('event.sessionId');
+  });
+
+  it('without jq, forwards the body as it came, large ones intact', async () => {
     const big = JSON.stringify({ hook_event_name: 'UserPromptSubmit', prompt: 'x\n'.repeat(200_000) });
-    const r = await runHook(shell, baseEnv({ TMUX_PANE: '%1' }), big);
+    expect(await sent(big, { PATH: pathWith() })).toBe(big);
+    expect(await sent(BODY, { PATH: pathWith() })).toBe(BODY);
+  });
+
+  it('forwards the body as it came when jq fails or prints nothing', async () => {
+    for (const jq of ['cat >/dev/null; exit 1', 'echo partial; exit 5', 'cat >/dev/null', 'exit 127']) {
+      expect(await sent(BODY, { PATH: pathWith(jq) })).toBe(BODY);
+    }
+  });
+
+  it('forwards invalid and empty bodies as they came', async () => {
+    for (const body of ['not json {"', '', '   ', '[1,2]', '"text"', '{"a":1} trailing']) {
+      expect(await sent(body)).toBe(body);
+    }
+  });
+
+  it('a slow jq does not hold Claude up', async () => {
+    const r = await runHook(shell, baseEnv({ TMUX_PANE: '%1', PATH: `${pathWith('/bin/sleep 1')}` }), BODY);
     expect(r.code).toBe(0);
-    expect((await nextRequest()).body).toBe(big);
+    expect(r.ms).toBeLessThan(500);
+    expect((await nextRequest()).body).toBe(BODY);
   });
 
   it('routes by tmux server: a pane of `tmux -L ct-x` posts to hook-ct-x.sock only', async () => {

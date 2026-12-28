@@ -8,6 +8,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import WebSocket from 'ws';
 import type { ClaudeMode, Key, PaneInfo, ServerMsg, SettableMode } from '@claudetrol/shared';
 import { createAuth } from '../src/auth';
+import { MAX_QUEUE_DEPTH } from '../src/actions';
 import { createServer, type ClaudetrolServer, type ServerOptions } from '../src/http';
 import type { FilesService, RemoteHost } from '../src/files/service';
 import { attachWebSocket, historyReplyJson, MAX_HISTORY_REPLY_BYTES, originAllowed, parseClientMessage } from '../src/ws';
@@ -46,20 +47,20 @@ class FakeActions implements Actions {
   failWith: Error | undefined;
   setModeResult: SetModeResult = { ok: true, mode: 'plan' };
   history_: Capture = { lines: ['old 1', 'old 2', 'visible'] };
-  /** `wanted` of each history call. */
-  wanted: ((() => boolean) | undefined)[] = [];
-  /** If set, history waits for it, then rejects 'cancelled' if no longer wanted, as actions.ts does at its turn. */
+  /** The signal of each history call. */
+  signals: (AbortSignal | undefined)[] = [];
+  /** If set, history waits for it, then rejects 'cancelled' if the signal aborted, as actions.ts does at its turn. */
   historyGate: Promise<void> | undefined;
   private maybeFail() { if (this.failWith) throw this.failWith; }
   async input(pane: string, text: string, submit: boolean) { this.calls.push(['input', pane, text, submit]); this.maybeFail(); }
   async keys(pane: string, keys: Key[]) { this.calls.push(['keys', pane, keys]); this.maybeFail(); }
   async setMode(pane: string, mode: SettableMode) { this.calls.push(['setMode', pane, mode]); this.maybeFail(); return this.setModeResult; }
-  async history(pane: string, lines: number, wanted?: () => boolean) {
+  async history(pane: string, lines: number, signal?: AbortSignal) {
     this.calls.push(['history', pane, lines]);
-    this.wanted.push(wanted);
+    this.signals.push(signal);
     if (this.historyGate) {
       await this.historyGate;
-      if (wanted && !wanted()) throw new Error('cancelled');
+      if (signal?.aborted) throw new Error('cancelled');
     }
     this.maybeFail();
     return this.history_;
@@ -423,7 +424,7 @@ describe('actions', () => {
     expect(actions.calls).toEqual([]);
   });
 
-  it('history is wanted only while the socket is open; a cancelled one is dropped quietly (F13)', async () => {
+  it('a client that closes aborts its history, quietly (F13)', async () => {
     let release!: () => void;
     actions.historyGate = new Promise<void>((r) => { release = r; });
     const spies = [vi.spyOn(console, 'error'), vi.spyOn(console, 'warn')];
@@ -431,14 +432,16 @@ describe('actions', () => {
     try {
       const c = await client();
       c.send({ t: 'history', id: 'h', pane: '%0', lines: 100 });
-      await until(() => actions.wanted.length === 1);
-      const wanted = actions.wanted[0]!;
-      expect(wanted()).toBe(true);
+      c.send({ t: 'history', id: 'h2', pane: '%0', lines: 200 });
+      await until(() => actions.signals.length === 1);
+      const signal = actions.signals[0]!;
+      expect(signal.aborted).toBe(false);
       c.ws.close();
       await c.closed;
-      await until(() => !wanted());
+      await until(() => signal.aborted);
       release(); // its turn comes after the client left: rejected 'cancelled'
       await new Promise((r) => setTimeout(r, 50));
+      expect(actions.calls).toHaveLength(1); // the one behind it was never asked for
       for (const s of spies) expect(s).not.toHaveBeenCalled();
     } finally {
       for (const s of spies) s.mockRestore();
@@ -650,7 +653,8 @@ describe('held-back screens (SECURITY-REVIEW F13, F20)', () => {
 });
 
 describe('history reply cap (SECURITY-REVIEW F20)', () => {
-  const reply = (lines: string[]) => JSON.stringify({ t: 'screen', pane: '%0', seq: 7, lines, history: true });
+  const reply = (lines: string[], truncated?: boolean) =>
+    JSON.stringify({ t: 'screen', pane: '%0', seq: 7, lines, history: true, ...(truncated ? { truncated } : {}) });
 
   it('is the whole history screen when it fits', () => {
     const lines = ['old 1', 'old 2', 'visible'];
@@ -663,15 +667,16 @@ describe('history reply cap (SECURITY-REVIEW F20)', () => {
     const full = reply(lines);
     const fullBytes = Buffer.byteLength(full);
     expect(historyReplyJson('%0', 7, lines, fullBytes)).toBe(full);
-    expect(historyReplyJson('%0', 7, lines, fullBytes - 1)).toBe(reply(lines.slice(1)));
+    expect(historyReplyJson('%0', 7, lines, fullBytes - 1)).toBe(reply(lines.slice(1), true));
     expect(historyReplyJson('%0', 7, lines, full.length)).not.toBe(full); // UTF-16 length undercounts
-    for (let budget = fullBytes; budget >= Buffer.byteLength(reply([])); budget -= 7) {
+    for (let budget = fullBytes; budget >= Buffer.byteLength(reply([], true)); budget -= 7) {
       const json = historyReplyJson('%0', 7, lines, budget);
       const kept = (JSON.parse(json) as { lines: string[] }).lines.length;
-      expect(json).toBe(reply(lines.slice(lines.length - kept)));
+      expect(json).toBe(reply(lines.slice(lines.length - kept), kept < lines.length));
       expect(Buffer.byteLength(json)).toBeLessThanOrEqual(budget);
       // As many as fit: one more line wouldn't.
-      if (kept < lines.length) expect(Buffer.byteLength(reply(lines.slice(lines.length - kept - 1)))).toBeGreaterThan(budget);
+      const more = lines.length - kept - 1;
+      if (more >= 0) expect(Buffer.byteLength(reply(lines.slice(more), more > 0))).toBeGreaterThan(budget);
     }
   });
 
@@ -693,13 +698,118 @@ describe('history reply cap (SECURITY-REVIEW F20)', () => {
       const s = c.msgs[i] as Extract<ServerMsg, { t: 'screen' }>;
       expect(s.lines.length).toBeGreaterThan(1000);
       expect(s.lines.length).toBeLessThan(5000);
-      expect(s).toEqual({ t: 'screen', pane: '%0', seq: 7, lines: lines.slice(-s.lines.length), history: true });
+      expect(s).toEqual({ t: 'screen', pane: '%0', seq: 7, lines: lines.slice(-s.lines.length), history: true, truncated: true });
       await c.sync();
       expect(c.ws.readyState).toBe(WebSocket.OPEN);
       expect(warn).not.toHaveBeenCalled();
     } finally {
       warn.mockRestore();
     }
+  });
+});
+
+describe('history replies one at a time (SECURITY-REVIEW F20)', () => {
+  /** ~9 MB of lines: a reply at the 8 MiB cap. */
+  const huge = Array.from({ length: 2000 }, (_, i) => `${i} ${'x'.repeat(4500)}`);
+  const ask = (c: TestClient, ...ids: string[]) => {
+    for (const id of ids) c.send({ t: 'history', id, pane: '%0', lines: 5000 });
+  };
+  const order = (c: TestClient) => c.msgs.flatMap((m) => (m.t === 'ack' ? [m.id] : m.t === 'screen' && m.history ? ['reply'] : []));
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+  it('near-cap replies to a paused reader wait for it, and each ack follows its reply', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      actions.history_ = { lines: huge };
+      const c = await client();
+      await c.next('hello');
+      const sock = stall(c);
+      ask(c, 'a', 'b', 'c', 'd', 'e');
+      await sleep(700);
+      expect(actions.calls).toHaveLength(1); // nothing more is captured while the first reply waits to go out
+      sock.resume();
+      await c.next('ack', (a) => a.id === 'e', 20_000);
+      expect(order(c)).toEqual(['reply', 'a', 'reply', 'b', 'reply', 'c', 'reply', 'd', 'reply', 'e']);
+      expect(c.msgs.filter((m) => m.t === 'screen' && m.history).every((m) => m.t === 'screen' && m.truncated)).toBe(true);
+      expect(warn).not.toHaveBeenCalled();
+      await c.sync();
+    } finally {
+      warn.mockRestore();
+    }
+  }, 30_000);
+
+  it('a client that never drains is dropped after the wait, and nothing more is captured', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await srv.close();
+      await startServer({ historyDrainMs: 600 });
+      actions.history_ = { lines: huge };
+      const c = await client();
+      await c.next('hello');
+      stall(c);
+      ask(c, 'a', 'b', 'c');
+      await until(() => warn.mock.calls.length > 0);
+      expect(warn.mock.calls[0]![0]).toContain('a history reply waited too long');
+      await until(() => actions.signals[0]!.aborted); // forgotten
+      await sleep(100);
+      expect(actions.calls).toHaveLength(1);
+      expect(store.removed).toHaveLength(1);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it.each(['closes', 'signs out'])('nothing behind a waiting reply is captured once the client %s', async (how) => {
+    actions.history_ = { lines: huge };
+    const c = await client();
+    await c.next('hello');
+    const sock = stall(c);
+    ask(c, 'a', 'b');
+    await sleep(300);
+    if (how === 'closes') c.ws.terminate();
+    else await fetch(`http://127.0.0.1:${port}/api/logout`, { method: 'POST', headers: { cookie, origin: `http://127.0.0.1:${port}` } });
+    await until(() => actions.signals[0]!.aborted);
+    sock.resume();
+    await sleep(500);
+    expect(actions.calls).toHaveLength(1);
+  });
+
+  it('a request that fails does not stop the ones behind it', async () => {
+    let release!: () => void;
+    actions.historyGate = new Promise<void>((r) => { release = r; });
+    const c = await client();
+    ask(c, 'a', 'b');
+    await until(() => actions.calls.length === 1);
+    actions.failWith = new Error('pane went away');
+    release();
+    expect(await c.ack('a')).toMatchObject({ ok: false, error: 'pane went away' });
+    actions.failWith = undefined;
+    expect(await c.ack('b')).toBeDefined();
+    ask(c, 'c');
+    expect(await c.ack('c')).toMatchObject({ ok: true });
+  });
+
+  it('refuses more than a queue holds, and takes requests again afterwards', async () => {
+    let release!: () => void;
+    actions.historyGate = new Promise<void>((r) => { release = r; });
+    const c = await client();
+    const ids = Array.from({ length: MAX_QUEUE_DEPTH + 1 }, (_, i) => `h${i}`);
+    ask(c, ...ids);
+    expect(await c.ack(ids.at(-1)!)).toMatchObject({ ok: false, error: 'busy' });
+    release();
+    await c.ack(ids.at(-2)!);
+    ask(c, 'again');
+    expect(await c.ack('again')).toMatchObject({ ok: true });
+  });
+
+  it('passes on truncated: a reply already cut short, and a capped live screen', async () => {
+    actions.history_ = { lines: ['new'], truncated: true };
+    const c = await client();
+    ask(c, 'a');
+    expect(await c.next('screen', (m) => m.history === true)).toMatchObject({ lines: ['new'], truncated: true });
+    emitScreen({ pane: '%0', seq: 8, lines: ['tail'], truncated: true });
+    c.send({ t: 'subscribe', live: ['%0'], preview: [] });
+    expect(await c.next('screen', (m) => m.seq === 8)).toMatchObject({ lines: ['tail'], truncated: true });
   });
 });
 

@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createActions, MAX_QUEUE_DEPTH, sanitizeInput } from '../src/actions';
+import { createCompositeActions } from '../src/composite';
+import type { PeerLink } from '../src/peers';
 import type { Capture, CaptureOptions, ClaudeMode, Key, PaneId, TmuxClient } from '../src/types';
 
 type Call =
@@ -301,21 +303,21 @@ describe('history', () => {
     ]);
   });
 
-  it('skips a queued capture that is no longer wanted when its turn comes (its client left), F13', async () => {
+  it('skips a queued capture whose client left before its turn, F13', async () => {
     const { tmux, calls } = fakeTmux({ delayMs: 20 });
     const { actions } = make(tmux);
-    let open = true;
-    const running = actions.history('%1', 100, () => open);
-    const queued = actions.history('%1', 200, () => open);
-    const other = actions.history('%1', 300, () => true);
+    const gone = new AbortController();
+    const queuedFirst = actions.history('%1', 100);
+    const queued = actions.history('%1', 200, gone.signal);
+    const other = actions.history('%1', 300, new AbortController().signal);
     await tick(5);
-    open = false; // the client leaves while the first capture runs
-    await expect(running).resolves.toEqual({ lines: ['x'] });
+    gone.abort(); // the client leaves while the first capture runs
+    await expect(queuedFirst).resolves.toEqual({ lines: ['x'] });
     await expect(queued).rejects.toThrow('cancelled');
     await expect(other).resolves.toEqual({ lines: ['x'] });
     expect(calls.map((c) => (c.op === 'capture' ? c.opts?.history : null))).toEqual([100, 300]);
     // A cancelled one frees its place in the queue.
-    for (let i = 0; i < MAX_QUEUE_DEPTH; i++) void actions.history('%1', 1, () => false).catch(() => {});
+    for (let i = 0; i < MAX_QUEUE_DEPTH; i++) void actions.history('%1', 1, gone.signal).catch(() => {});
     await expect(actions.history('%1', 1)).rejects.toThrow('busy');
     await tick(20);
     await expect(actions.history('%1', 1)).resolves.toEqual({ lines: ['x'] });
@@ -400,5 +402,52 @@ describe('setMode', () => {
     const { actions } = make(c.tmux, { readMode: c.readMode });
     await Promise.all([actions.setMode('%1', 'plan'), actions.input('%1', 'after', false)]);
     expect(c.calls.map((x) => (x.op === 'literal' ? x.text : x.op))).toEqual(['keys', 'keys', 'after']);
+  });
+});
+
+describe('history that its client left (F20)', () => {
+  /** A capture that only ends when its signal aborts, or on release(). */
+  function hangingTmux() {
+    const { tmux, calls } = fakeTmux();
+    const signals: (AbortSignal | undefined)[] = [];
+    let hang = true;
+    const capture: TmuxClient['capture'] = (pane, o) => {
+      signals.push(o?.signal);
+      if (!hang) return tmux.capture(pane, o);
+      return new Promise((_res, rej) => o?.signal?.addEventListener('abort', () => rej(new Error('cancelled'))));
+    };
+    return { tmux: { ...tmux, capture }, calls, signals, release: () => { hang = false; } };
+  }
+
+  it('aborting stops the running capture and frees the queue; a queued one never starts', async () => {
+    const t = hangingTmux();
+    const { actions } = make(t.tmux);
+    const gone = new AbortController();
+    const running = actions.history('%1', 5000, gone.signal);
+    const queued = actions.history('%1', 5000, gone.signal);
+    const typed = actions.input('%1', 'ls', false);
+    const results = Promise.allSettled([running, queued]);
+    await tick(5);
+    t.release();
+    gone.abort();
+    expect((await results).map((r) => (r.status === 'rejected' ? r.reason.message : r.status)))
+      .toEqual(['cancelled', 'cancelled']);
+    await typed;
+    expect(t.signals).toEqual([gone.signal]);
+    expect(t.calls.map((c) => c.op)).toEqual(['literal']);
+  });
+
+  it('through the composite: local panes and peers both get the signal', async () => {
+    const t = hangingTmux();
+    const asked: unknown[] = [];
+    const peer = { name: 'air', history: async (...a: unknown[]) => { asked.push(a); return { lines: [], truncated: true }; } };
+    const actions = createCompositeActions(make(t.tmux).actions, [peer as unknown as PeerLink]);
+    const gone = new AbortController();
+    const local = actions.history('%1', 100, gone.signal).catch((e: Error) => e.message);
+    await expect(actions.history('air:%1', 10, gone.signal)).resolves.toEqual({ lines: [], truncated: true });
+    await tick(5);
+    gone.abort();
+    expect(await local).toBe('cancelled');
+    expect(asked).toEqual([['%1', 10, gone.signal]]);
   });
 });

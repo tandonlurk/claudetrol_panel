@@ -21,7 +21,7 @@ import { defaultMemesDir, scanMemes } from './memes';
 import { createPaneStore } from './poller';
 import { parseStatus } from './status';
 import { superviseTunnel, type TunnelSupervisor } from './supervisor';
-import { createTmuxClient } from './tmux';
+import { createTmuxClient, tooOldTmux } from './tmux';
 import { startTunnel } from './tunnel';
 
 const USAGE = `Usage: npm start -- [options]
@@ -157,6 +157,13 @@ async function main(): Promise<void> {
   process.on('SIGHUP', () => void shutdown(0));
   process.on('SIGUSR1', printLogin);
   process.on('exit', () => removeRuntimeInfo(process.pid));
+
+  const oldTmux = await tooOldTmux();
+  if (shuttingDown) return;
+  if (oldTmux) {
+    console.error(`claudetrol: tmux ${oldTmux} is too old; Claudetrol needs tmux 3.0 or later`);
+    process.exit(1);
+  }
 
   // P16: opt-in, because it opens a port on the network. A failure to start it leaves the rest working.
   let filesNote = 'Files: off (npm run files -- enable)';

@@ -106,14 +106,40 @@ export function parsePaneList(out: string, nonce: string): RawPane[] {
   return panes;
 }
 
+/** `tmux 2.9a` -> '2.9a' when it's before 3.0. Undefined for anything else, `next-3.8` and `master` included. */
+export function oldTmuxVersion(versionOutput: string): string | undefined {
+  const m = /^tmux (\d{1,4})\.(\d{1,4})([a-z]?)\s*$/.exec(versionOutput.slice(0, 64));
+  return m && Number(m[1]) < 3 ? `${m[1]}.${m[2]}${m[3]}` : undefined;
+}
+
+/**
+ * The version of the tmux on PATH if it's too old. Only a clear answer refuses: a missing binary, an error or a
+ * timeout resolves undefined, so the check never keeps a working setup from starting.
+ */
+export function tooOldTmux(timeoutMs = TIMEOUT_MS): Promise<string | undefined> {
+  return new Promise((resolve) => {
+    try {
+      execFile('tmux', ['-V'], { timeout: timeoutMs, killSignal: 'SIGKILL', encoding: 'utf8' },
+        (err, stdout) => resolve(err ? undefined : oldTmuxVersion(stdout)));
+    } catch {
+      resolve(undefined);
+    }
+  });
+}
+
 export function createTmuxClient(opts: TmuxClientOptions = {}): TmuxClient {
   const prefix = opts.socket ? ['-L', opts.socket] : [];
 
-  function run(args: string[]): Promise<string> {
+  /** `signal` kills the tmux process; the rejection is then 'cancelled', not a TmuxError. */
+  function run(args: string[], signal?: AbortSignal): Promise<string> {
     const full = [...prefix, ...args];
     return new Promise((resolve, reject) => {
-      execFile('tmux', full, { timeout: TIMEOUT_MS, maxBuffer: MAX_BUFFER, encoding: 'utf8' }, (err, stdout, stderr) => {
-        if (err) {
+      if (signal?.aborted) return reject(new Error('cancelled'));
+      const opts = { timeout: TIMEOUT_MS, maxBuffer: MAX_BUFFER, encoding: 'utf8' as const, signal };
+      execFile('tmux', full, opts, (err, stdout, stderr) => {
+        if (signal?.aborted) {
+          reject(new Error('cancelled'));
+        } else if (err) {
           const detail = (stderr || err.message).trim();
           reject(new TmuxError(`tmux ${args[0]} failed: ${detail}`, stderr ?? '', full));
         } else {
@@ -142,7 +168,7 @@ export function createTmuxClient(opts: TmuxClientOptions = {}): TmuxClient {
     const history = Math.max(0, Math.floor(o.history ?? 0));
     if (history > 0) args.push('-S', `-${history}`);
     args.push('-t', pane);
-    const out = await run(args);
+    const out = await run(args, o.signal);
     const lines = out.split('\n');
     if (lines.length && lines[lines.length - 1] === '') lines.pop(); // final newline
     while (lines.length && !stripAnsi(lines[lines.length - 1]).trim()) lines.pop();

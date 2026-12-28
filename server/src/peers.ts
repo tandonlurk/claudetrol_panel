@@ -10,9 +10,11 @@ import type {
   Transfer, TransfersMsg,
 } from '@claudetrol/shared';
 import type { PeerConfig } from './config';
+import { WS_KEY_PREFIX, WS_PROTOCOL } from './request';
 import { describeError, FilesError } from './files/errors';
 import { cleanText } from './files/localsend/protocol';
 import { capSaved, parseHostRequest } from './files/parse';
+import { capScreen } from './poller';
 import type { Capture, PaneId, ScreenSnapshot, SetModeResult } from './types';
 
 const PING_MS = 20_000;
@@ -47,7 +49,8 @@ export interface PeerLink extends EventEmitter {
   input(pane: PaneId, text: string, submit: boolean): Promise<void>;
   keys(pane: PaneId, keys: Key[]): Promise<void>;
   setMode(pane: PaneId, mode: SettableMode): Promise<SetModeResult>;
-  history(pane: PaneId, lines: number): Promise<Capture>;
+  /** Aborting `signal` rejects at once; the protocol has no cancel, so the peer still answers. */
+  history(pane: PaneId, lines: number, signal?: AbortSignal): Promise<Capture>;
   /** P16: file sharing is on there. */
   hasFiles(): boolean;
   files(req: FilesRequest | HostRequest): Promise<unknown>;
@@ -73,7 +76,7 @@ interface Pending {
   reject: (e: Error) => void;
   timer: NodeJS.Timeout;
   /** History requests: the lines that arrive just before the ack. */
-  history?: { pane: PaneId; lines?: string[] };
+  history?: { pane: PaneId; lines?: string[]; truncated?: boolean };
 }
 
 function describe(err: unknown): string {
@@ -275,8 +278,11 @@ export function createPeerLink(opts: PeerLinkOptions): PeerLink {
     schedule(refused ? REFUSED_RETRY_MS : retryMs(attempt++));
   }
 
-  /** `GET /auth?token=`: the peer answers 303 with the session cookie. */
-  async function signIn(cfg: PeerConfig): Promise<string> {
+  /**
+   * `GET /auth?token=`: the peer answers 303 with the session cookie. Reached on a loopback URL (an ssh
+   * forward, two servers on one Mac), it also wants the key in the Location header (F18); older peers send none.
+   */
+  async function signIn(cfg: PeerConfig): Promise<{ cookie: string; key?: string }> {
     abort = new AbortController();
     const t = setTimeout(() => abort?.abort(), AUTH_TIMEOUT_MS);
     try {
@@ -288,7 +294,9 @@ export function createPeerLink(opts: PeerLinkOptions): PeerLink {
       if (res.status === 401) throw Object.assign(new Error('token refused'), { refused: true });
       const cookie = res.headers.getSetCookie().map((c) => c.split(';')[0]!).find((c) => c.startsWith('ct_auth='));
       if (!cookie) throw new Error(`sign-in answered ${res.status} without a session`);
-      return cookie;
+      const location = res.headers.get('location') ?? '';
+      const key = location.length <= 128 ? /^\/#k=([A-Za-z0-9_-]+)$/.exec(location)?.[1] : undefined;
+      return { cookie, key };
     } finally {
       clearTimeout(t);
     }
@@ -298,16 +306,18 @@ export function createPeerLink(opts: PeerLinkOptions): PeerLink {
     if (stopped) return;
     const cfg = opts.config();
     if (!cfg) return dropped('removed from peers.json');
-    let cookie: string;
+    let session: { cookie: string; key?: string };
     try {
-      cookie = await signIn(cfg);
+      session = await signIn(cfg);
     } catch (err) {
       return dropped(describe(err), (err as { refused?: boolean }).refused === true);
     }
     if (stopped) return;
     const url = new URL(cfg.url);
-    const sock = new WebSocket(`${url.protocol === 'https:' ? 'wss' : 'ws'}://${url.host}${WS_PATH}`, {
-      headers: { Cookie: cookie, Origin: url.origin },
+    // Protocols only with a key: a peer that sends none need not know them.
+    const protocols = session.key ? [WS_PROTOCOL, `${WS_KEY_PREFIX}${session.key}`] : [];
+    const sock = new WebSocket(`${url.protocol === 'https:' ? 'wss' : 'ws'}://${url.host}${WS_PATH}`, protocols, {
+      headers: { Cookie: session.cookie, Origin: url.origin },
       maxPayload: MAX_PAYLOAD_BYTES,
       handshakeTimeout: AUTH_TIMEOUT_MS,
     });
@@ -389,7 +399,10 @@ export function createPeerLink(opts: PeerLinkOptions): PeerLink {
         if (typeof msg.pane !== 'string' || !PEER_PANE_RE.test(msg.pane) || !Array.isArray(msg.lines)) return;
         if (msg.history) {
           for (const p of pending.values()) {
-            if (p.history?.pane === msg.pane && !p.history.lines) { p.history.lines = lines(msg.lines); break; }
+            if (p.history?.pane !== msg.pane || p.history.lines) continue;
+            p.history.lines = lines(msg.lines);
+            p.history.truncated = msg.truncated === true;
+            break;
           }
           return;
         }
@@ -399,7 +412,9 @@ export function createPeerLink(opts: PeerLinkOptions): PeerLink {
         seqs.set(msg.pane, seq);
         const x = num(msg.cursor?.x);
         const y = num(msg.cursor?.y);
-        const snap: ScreenSnapshot = { pane: msg.pane, seq, lines: lines(msg.lines), ...(x !== undefined && y !== undefined ? { cursor: { x, y } } : {}) };
+        // An older peer doesn't cap its screens.
+        const cap = capScreen({ lines: lines(msg.lines), ...(x !== undefined && y !== undefined ? { cursor: { x, y } } : {}) });
+        const snap: ScreenSnapshot = { pane: msg.pane, seq, ...cap, ...(msg.truncated === true ? { truncated: true } : {}) };
         screens.set(msg.pane, snap);
         ee.emit('screen', snap);
         return;
@@ -442,7 +457,19 @@ export function createPeerLink(opts: PeerLinkOptions): PeerLink {
     }
   }
 
-  function request(build: (id: string) => ClientMsg, history?: Pending['history']): Promise<Extract<ServerMsg, { t: 'ack' }> & { lines?: string[] }> {
+  /**
+   * Rejects the caller as soon as `signal` aborts, and leaves the request pending until its ack or timeout: history
+   * replies are matched by pane, so a forgotten one's late reply would go to the next request for that pane.
+   */
+  function abortable<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+    return new Promise((resolve, reject) => {
+      const stop = (): void => reject(new Error('cancelled'));
+      signal.addEventListener('abort', stop);
+      work.then(resolve, reject).finally(() => signal.removeEventListener('abort', stop));
+    });
+  }
+
+  function request(build: (id: string) => ClientMsg, history?: Pending['history']): Promise<Extract<ServerMsg, { t: 'ack' }>> {
     return new Promise((resolve, reject) => {
       const id = randomUUID();
       if (!ws || ws.readyState !== WebSocket.OPEN || state.status !== 'online') {
@@ -453,11 +480,7 @@ export function createPeerLink(opts: PeerLinkOptions): PeerLink {
         reject(new Error(`${name} did not answer`));
       }, REQUEST_TIMEOUT_MS);
       timer.unref();
-      const entry: Pending = {
-        resolve: (ack) => resolve({ ...ack, ...(entry.history?.lines ? { lines: entry.history.lines } : {}) }),
-        reject, timer, history,
-      };
-      pending.set(id, entry);
+      pending.set(id, { resolve, reject, timer, history });
       sendRaw(build(id));
     });
   }
@@ -489,10 +512,12 @@ export function createPeerLink(opts: PeerLinkOptions): PeerLink {
       const ack = await request((id) => ({ t: 'setMode', id, pane, mode }));
       return { ok: ack.ok, mode: ack.mode ?? 'unknown', ...(ack.error !== undefined ? { error: ack.error } : {}) };
     },
-    async history(pane: PaneId, lines: number): Promise<Capture> {
-      const ack = await request((id) => ({ t: 'history', id, pane, lines }), { pane });
-      check(ack);
-      return { lines: ack.lines ?? [] };
+    async history(pane: PaneId, lines: number, signal?: AbortSignal): Promise<Capture> {
+      if (signal?.aborted) throw new Error('cancelled');
+      const reply: NonNullable<Pending['history']> = { pane }; // filled by the screen that comes before the ack
+      const work = request((id) => ({ t: 'history', id, pane, lines }), reply);
+      check(await (signal ? abortable(work, signal) : work));
+      return { lines: reply.lines ?? [], ...(reply.truncated ? { truncated: true } : {}) };
     },
     hasFiles: () => features.includes(FEATURE_FILES),
     files,

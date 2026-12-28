@@ -1,6 +1,6 @@
 import { hostname } from 'node:os';
-import { afterEach, describe, expect, it } from 'vitest';
-import { createPaneStore } from '../src/poller.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { capScreen, createPaneStore, MAX_SCREEN_BYTES } from '../src/poller.js';
 import type {
   Capture, HookEvent, PaneEvent, PaneInfo, PaneStore, RawPane, ScreenSnapshot, TmuxClient,
 } from '../src/types.js';
@@ -71,6 +71,13 @@ async function waitFor(cond: () => boolean, timeout = 1500): Promise<void> {
   }
 }
 
+/** Under fake timers: captures of `pane` over `ms`. A busy machine can't change the count. */
+async function capturesIn(tmux: FakeTmux, pane: string, ms: number): Promise<number> {
+  const n = tmux.count(pane);
+  await vi.advanceTimersByTimeAsync(ms);
+  return tmux.count(pane) - n;
+}
+
 const INTERVALS = { live: 20, preview: 60, background: 150, topology: 50 };
 
 interface Harness {
@@ -86,6 +93,7 @@ let current: PaneStore | undefined;
 afterEach(() => {
   current?.stop();
   current = undefined;
+  vi.useRealTimers();
 });
 
 async function setup(configure: (t: FakeTmux) => void, start = true): Promise<Harness> {
@@ -189,18 +197,17 @@ describe('topology', () => {
 
 describe('screen polling', () => {
   it('emits screen only on change, with increasing seq', async () => {
+    vi.useFakeTimers();
     const h = await setup(twoPanes);
     h.store.setInterest('c1', ['%0'], []);
-    await sleep(150);
     const forPane = () => h.screens.filter((s) => s.pane === '%0');
+    expect(await capturesIn(h.tmux, '%0', 150)).toBeGreaterThan(3);
     expect(forPane()).toHaveLength(1);
-    expect(h.tmux.count('%0')).toBeGreaterThan(3);
 
     h.tmux.set('%0', idle(undefined, 'changed'));
-    await waitFor(() => forPane().length === 2);
+    await vi.advanceTimersByTimeAsync(100);
     h.tmux.set('%0', idle(undefined, 'changed again'));
-    await waitFor(() => forPane().length === 3);
-    await sleep(100);
+    await vi.advanceTimersByTimeAsync(100);
     const seqs = forPane().map((s) => s.seq);
     expect(seqs).toEqual([1, 2, 3]);
     expect(forPane()[2].lines[0]).toBe('⏺ changed again');
@@ -217,34 +224,23 @@ describe('screen polling', () => {
   });
 
   it('polls by interest: live fast, preview slower, background for claude, never for idle shells', async () => {
+    vi.useFakeTimers();
     const h = await setup(twoPanes);
-    const c0 = h.tmux.count('%0');
-    await sleep(400);
-    // claude pane without interest: background (150ms) -> ~2-3 captures; shell: none
-    const bg = h.tmux.count('%0') - c0;
-    expect(bg).toBeGreaterThanOrEqual(1);
-    expect(bg).toBeLessThanOrEqual(4);
+    // A tick comes every 20ms (live), and a pane is due half a tick early: 20, 60 and 140ms apart here.
+    // claude pane without interest: background; shell: none
+    expect(await capturesIn(h.tmux, '%0', 600)).toBe(4);
     expect(h.tmux.count('%2')).toBe(0);
 
     h.store.setInterest('c1', [], ['%2']);
-    await sleep(10);
     expect(h.tmux.count('%2')).toBe(1); // captured immediately when interest is added
-    await sleep(300);
-    const preview = h.tmux.count('%2');
-    expect(preview).toBeGreaterThanOrEqual(3);
-    expect(preview).toBeLessThanOrEqual(8);
+    expect(await capturesIn(h.tmux, '%2', 600)).toBe(10);
 
     h.store.setInterest('c2', ['%2'], []); // fastest interest across clients wins
-    const before = h.tmux.count('%2');
-    await sleep(300);
-    expect(h.tmux.count('%2') - before).toBeGreaterThanOrEqual(8);
+    expect(await capturesIn(h.tmux, '%2', 600)).toBe(30);
 
     h.store.removeClient('c1');
     h.store.removeClient('c2');
-    await sleep(30);
-    const stopped = h.tmux.count('%2');
-    await sleep(200);
-    expect(h.tmux.count('%2')).toBe(stopped);
+    expect(await capturesIn(h.tmux, '%2', 600)).toBe(0);
   });
 
   it('never overlaps captures of the same pane', async () => {
@@ -600,5 +596,51 @@ describe('hook merge', () => {
     await waitFor(() => h.store.hasPane('%7'));
     await waitFor(() => h.pane('%7')?.kind === 'claude');
     expect(h.pane('%7')?.claude?.state).toBe('working');
+  });
+});
+
+describe('screen size cap (F20)', () => {
+  const size = (lines: string[]) => Buffer.byteLength(JSON.stringify(lines));
+  const red = (i: number) => `\x1b[38;2;255;0;0m${i}${'é'.repeat(20)}\x1b[0m`;
+
+  it('leaves a screen that fits as it is', () => {
+    const cap = { lines: [red(1), red(2)], cursor: { x: 3, y: 1 } };
+    expect(capScreen(cap)).toBe(cap);
+    expect(capScreen(cap, size(cap.lines))).toBe(cap);
+  });
+
+  it('keeps the newest lines that fit, measured as JSON bytes, and moves the cursor with them', () => {
+    const lines = Array.from({ length: 10 }, (_, i) => red(i));
+    const max = size(lines.slice(-4));
+    expect(capScreen({ lines, cursor: { x: 3, y: 8 } }, max))
+      .toEqual({ lines: lines.slice(-4), cursor: { x: 3, y: 2 }, truncated: true });
+    expect(capScreen({ lines }, max - 1).lines).toEqual(lines.slice(-3));
+    // A cursor on a dropped line has nowhere to go.
+    expect(capScreen({ lines, cursor: { x: 0, y: 2 } }, max)).not.toHaveProperty('cursor');
+  });
+
+  it('sends a newest line that is too big on its own as plain text, cut to its end', () => {
+    const link = `\x1b]8;;http://x.invalid/${'a'.repeat(500)}\x1b\\`;
+    expect(capScreen({ lines: ['old', `${link}hello`] }, 100)).toEqual({ lines: ['hello'], truncated: true });
+    for (const max of [50, 51, 52, 53, 54, 55, 56, 57]) {
+      const out = capScreen({ lines: [`${'x'.repeat(10)}${'😀'.repeat(100)}END`] }, max);
+      expect(out.lines).toHaveLength(1);
+      expect(out.lines[0]!.endsWith('END')).toBe(true);
+      expect(out.lines[0]).not.toMatch(/^[\udc00-\udfff]/);
+      expect(size(out.lines)).toBeLessThanOrEqual(max);
+    }
+  });
+
+  it('the store caps a huge live screen and says so', async () => {
+    const big = Array.from({ length: 12 }, (_, i) => `${i} ${'x'.repeat(MAX_SCREEN_BYTES / 8)}`);
+    const h = await setup((t) => {
+      twoPanes(t);
+      t.set('%0', [...big, ...idle()]);
+    });
+    const snap = h.store.getScreen('%0')!;
+    expect(snap.truncated).toBe(true);
+    expect(size(snap.lines)).toBeLessThanOrEqual(MAX_SCREEN_BYTES);
+    expect(snap.lines.slice(-6)).toEqual(idle());
+    expect(h.pane('%0')?.claude).toEqual({ state: 'idle', mode: 'auto' });
   });
 });

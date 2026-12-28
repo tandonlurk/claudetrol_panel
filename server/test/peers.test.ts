@@ -12,6 +12,7 @@ import { normalizePeerUrl, readPeers, removePeer, savePeer } from '../src/config
 import { createFilesService } from '../src/files/service';
 import type { LocalHost } from '../src/files/host';
 import { cleanPeerPanes, createPeerLink, type PeerLink } from '../src/peers';
+import { MAX_SCREEN_BYTES } from '../src/poller';
 import type { Actions, PaneStore, ScreenSnapshot } from '../src/types';
 import { parseClientMessage } from '../src/ws';
 
@@ -318,6 +319,46 @@ describe('what a peer sends (F60)', () => {
     peer.send({ t: 'screen', pane: '%1', lines: [] });
     await peer.settled();
     expect(peer.logs.join('\n')).toContain('ignored a bad message (boom)');
+  });
+
+  it('rejects an aborted history at once, and its late reply does not go to the next request (F20)', async () => {
+    peer = await scriptedPeer();
+    await peer.online();
+    const asked = () => peer.got.filter((m) => (m as { t: string }).t === 'history') as { id: string }[];
+    const gone = new AbortController();
+    const first = peer.link.history('%1', 5000, gone.signal);
+    await vi.waitFor(() => expect(asked()).toHaveLength(1));
+    gone.abort();
+    await expect(first).rejects.toThrow('cancelled');
+    const second = peer.link.history('%1', 2000);
+    await vi.waitFor(() => expect(asked()).toHaveLength(2));
+    const reply = (i: number, text: string, extra = {}) => {
+      peer.send({ t: 'screen', pane: '%1', seq: 1, lines: [text], history: true, ...extra });
+      peer.send({ t: 'ack', id: asked()[i]!.id, ok: true });
+    };
+    reply(0, 'for the first', { truncated: true });
+    reply(1, 'for the second');
+    await expect(second).resolves.toEqual({ lines: ['for the second'] });
+    await expect(peer.link.history('%1', 10, AbortSignal.abort())).rejects.toThrow('cancelled');
+    expect(asked()).toHaveLength(2);
+  });
+
+  it('keeps truncated, and caps the screen of a peer that does not (F20)', async () => {
+    peer = await scriptedPeer();
+    await peer.online();
+    const work = peer.link.history('%1', 100);
+    await vi.waitFor(() => expect(peer.got.some((m) => (m as { t: string }).t === 'history')).toBe(true));
+    const { id } = peer.got.find((m) => (m as { t: string }).t === 'history') as { id: string };
+    peer.send({ t: 'screen', pane: '%1', seq: 1, lines: ['new'], history: true, truncated: true });
+    peer.send({ t: 'ack', id, ok: true });
+    await expect(work).resolves.toEqual({ lines: ['new'], truncated: true });
+
+    peer.send({ t: 'screen', pane: '%1', lines: ['tail'], truncated: true });
+    await peer.settled();
+    expect(peer.link.getScreen('%1')).toMatchObject({ lines: ['tail'], truncated: true });
+    peer.send({ t: 'screen', pane: '%1', lines: ['x'.repeat(MAX_SCREEN_BYTES), 'newest'], cursor: { x: 0, y: 1 } });
+    await peer.settled();
+    expect(peer.link.getScreen('%1')).toMatchObject({ lines: ['newest'], cursor: { x: 0, y: 0 }, truncated: true });
   });
 
   it('keeps screens only for panes in its list (F64)', async () => {
