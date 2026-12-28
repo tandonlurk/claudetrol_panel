@@ -18,13 +18,16 @@
     "node": ">=22.12"
   },
   "scripts": {
-    "dev:server": "npm run dev -w server",
+    "dev:server": "tsx watch server/src/index.ts",
     "dev:web": "npm run dev -w web",
     "build": "npm run build -w web",
     "start": "tsx server/src/index.ts",
     "tunnel": "tsx server/src/index.ts --tunnel",
     "test": "npm test -w server && npm test -w web",
     "typecheck": "npm run typecheck -w server && npm run typecheck -w web",
-    "hooks:install": "tsx scripts/install-hooks.ts"
+    "hooks:install": "tsx scripts/install-hooks.ts",
+    "peer": "tsx scripts/peer.ts",
+    "files": "tsx scripts/files.ts",
+    "files:install": "tsx scripts/install-files.ts"
   }
 }

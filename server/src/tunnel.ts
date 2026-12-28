@@ -3,7 +3,17 @@ import { spawn } from 'node:child_process';
 
 export interface Tunnel {
   url: string;
+  /** SIGTERM, then SIGKILL after the grace period. `exited` says when it's gone. */
   stop(): void;
+  /** Resolves when cloudflared exits, whether stop() caused it or not. */
+  exited: Promise<TunnelExit>;
+}
+
+export interface TunnelExit {
+  /** "code 1", "SIGKILL" and so on. */
+  status: string;
+  /** The last lines cloudflared printed; may be empty. */
+  output: string;
 }
 
 export interface TunnelOptions {
@@ -13,12 +23,21 @@ export interface TunnelOptions {
   binArgs?: string[];
   /** Give up if no URL shows up in time. Default 30s. */
   timeoutMs?: number;
+  /** Aborting before the URL shows up kills cloudflared and rejects. Afterwards, use stop(). */
+  signal?: AbortSignal;
+  /** How long cloudflared has to exit after SIGTERM before SIGKILL. Default KILL_GRACE_MS. */
+  killGraceMs?: number;
 }
 
 const URL_RE = /https:\/\/([a-z0-9]+(?:-[a-z0-9]+)*)\.trycloudflare\.com(?![a-z0-9.-])/gi;
 /** Hosts on trycloudflare.com that cloudflared logs but that aren't tunnels (e.g. in API errors). */
 const NOT_TUNNEL = new Set(['api', 'www']);
 const KEEP_LINES = 15;
+/**
+ * On SIGTERM cloudflared keeps running for its own grace period (30s by default) to drain requests, so it has
+ * to be killed, or it outlives the server. Shorter than the server's forced exit on shutdown.
+ */
+export const KILL_GRACE_MS = 1500;
 
 /** The quick-tunnel URL in a chunk of cloudflared output, if any. */
 export function parseTunnelUrl(chunk: string): string | undefined {
@@ -35,29 +54,56 @@ export function startTunnel(port: number, opts: TunnelOptions = {}): Promise<Tun
   const args = [...(opts.binArgs ?? []), 'tunnel', '--no-autoupdate', '--url', `http://127.0.0.1:${port}`];
 
   return new Promise((resolve, reject) => {
+    if (opts.signal?.aborted) {
+      reject(new Error('tunnel start cancelled'));
+      return;
+    }
     const child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
     const lastLines: string[] = [];
     let settled = false;
-    let stopped = false;
     let exited = false;
+    let reportExit: (exit: TunnelExit) => void = () => {};
+    const exit = new Promise<TunnelExit>((r) => { reportExit = r; });
 
-    const killChild = (): void => {
-      if (!exited) child.kill('SIGTERM');
+    // If this process is exiting with cloudflared still up, there's no later chance to escalate.
+    const killNow = (): void => {
+      if (!exited) child.kill('SIGKILL');
     };
-    process.on('exit', killChild);
+    process.on('exit', killNow);
+    let killTimer: NodeJS.Timeout | undefined;
+    const stopChild = (): void => {
+      if (exited || killTimer) return;
+      child.kill('SIGTERM');
+      // The child keeps the event loop alive until it exits, so the timer needn't.
+      killTimer = setTimeout(killNow, opts.killGraceMs ?? KILL_GRACE_MS).unref();
+    };
+    // For a child that never became a tunnel. Rejects once it's gone, so it can't linger beside its
+    // replacement or outlive a shutdown.
+    const abandon = (err: Error): void => {
+      if (settled) return;
+      settle();
+      stopChild();
+      void exit.then(() => reject(err));
+    };
 
     const timer = setTimeout(() => {
-      fail(new Error(`cloudflared printed no tunnel URL within ${Math.round(timeoutMs / 1000)}s${tail()}`));
-      killChild();
+      abandon(new Error(`cloudflared printed no tunnel URL within ${Math.round(timeoutMs / 1000)}s${tail()}`));
     }, timeoutMs);
+    const onAbort = (): void => abandon(new Error('tunnel start cancelled'));
+    opts.signal?.addEventListener('abort', onAbort, { once: true });
+    /** The start is over, one way or the other. */
+    function settle(): void {
+      settled = true;
+      clearTimeout(timer);
+      opts.signal?.removeEventListener('abort', onAbort);
+    }
 
     function tail(): string {
       return lastLines.length ? `:\n${lastLines.join('\n')}` : '';
     }
     function fail(err: Error): void {
       if (settled) return;
-      settled = true;
-      clearTimeout(timer);
+      settle();
       reject(err);
     }
 
@@ -76,15 +122,11 @@ export function startTunnel(port: number, opts: TunnelOptions = {}): Promise<Tun
           if (settled) continue;
           const url = parseTunnelUrl(line);
           if (url) {
-            settled = true;
-            clearTimeout(timer);
+            settle();
             resolve({
               url,
-              stop() {
-                stopped = true;
-                process.off('exit', killChild);
-                killChild();
-              },
+              exited: exit,
+              stop: stopChild,
             });
           }
         }
@@ -95,7 +137,9 @@ export function startTunnel(port: number, opts: TunnelOptions = {}): Promise<Tun
 
     child.on('error', (err: NodeJS.ErrnoException) => {
       exited = true;
-      process.off('exit', killChild);
+      process.off('exit', killNow);
+      // A spawn that failed has no 'exit' event to wait for.
+      if (child.pid === undefined) reportExit({ status: 'not started', output: '' });
       if (err.code === 'ENOENT') {
         fail(new Error(`cloudflared not installed (could not run "${bin}"). Install it with \`brew install cloudflared\`, then retry.`));
       } else {
@@ -105,12 +149,12 @@ export function startTunnel(port: number, opts: TunnelOptions = {}): Promise<Tun
 
     child.on('exit', (code, signal) => {
       exited = true;
-      process.off('exit', killChild);
-      if (!settled) {
-        fail(new Error(`cloudflared exited (${signal ?? `code ${code}`}) before printing a tunnel URL${tail()}`));
-      } else if (!stopped) {
-        console.error(`[claudetrol] cloudflared exited (${signal ?? `code ${code}`}); the tunnel is down.${tail()}`);
-      }
+      clearTimeout(killTimer);
+      process.off('exit', killNow);
+      const status = signal ?? `code ${code}`;
+      // A no-op once the start is over; from then on the caller watches `exited`.
+      fail(new Error(`cloudflared exited (${status}) before printing a tunnel URL${tail()}`));
+      reportExit({ status, output: lastLines.join('\n') });
     });
   });
 }

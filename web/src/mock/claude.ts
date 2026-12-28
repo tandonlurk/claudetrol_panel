@@ -390,6 +390,7 @@ export class ClaudeSim implements PaneSim {
         return;
       case 'BTab': this.cycleMode(); return;
       case 'BSpace': this.prompt = [...this.prompt].slice(0, -1).join(''); return;
+      case 'Space': this.prompt += ' '; return;
       case 'Tab': case 'Up': case 'Down': case 'Left': case 'Right': case 'C-d': return;
       default: this.prompt += key; // 1 2 3 y n
     }

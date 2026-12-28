@@ -2,6 +2,7 @@ import type { JSX } from 'react';
 import { SETTABLE_MODES } from '@claudetrol/shared';
 import type { ClaudeMode, PaneInfo, SettableMode } from '@claudetrol/shared';
 import { commands, useLatestAck } from '../data';
+import { labelFor } from '../lib/panes';
 import { sendGuard } from './guards';
 import { buzz, keepFocus, useRerenderAt } from './util';
 
@@ -82,7 +83,7 @@ export function ModeControl({ pane, enabled }: ModeControlProps): JSX.Element {
           })}
         </div>
         {extra && (
-          <span className={`ctl-mode-extra ${extra.cls}`} title={`Mode: ${MODE_NAME[selected]}`}>
+          <span className={`ctl-mode-extra ${extra.cls}`} title={`Mode: ${labelFor(MODE_NAME, selected, 'unknown')}`}>
             {extra.text}
           </span>
         )}
@@ -90,7 +91,7 @@ export function ModeControl({ pane, enabled }: ModeControlProps): JSX.Element {
       {failed && (
         <p className="ctl-mode-msg" role="alert">
           Couldn't switch to {failed.requestedMode ? MODE_NAME[failed.requestedMode] : 'that mode'} — still{' '}
-          {MODE_NAME[failed.mode ?? paneMode]}
+          {labelFor(MODE_NAME, failed.mode ?? paneMode, 'unknown')}
           {failed.error && <span className="ctl-mode-msg-detail"> ({failed.error})</span>}
         </p>
       )}

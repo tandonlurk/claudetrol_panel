@@ -1,4 +1,5 @@
-// Which dashboard the user last picked: the card list or the tmux layout (Round 3).
+// Which dashboard the user last picked: the card list or the tmux layout (Round 3). The layout is the
+// default until they pick the cards.
 import { useCallback, useState } from 'react';
 
 export type DashView = 'cards' | 'layout';
@@ -7,9 +8,9 @@ const KEY = 'ct.dashView';
 
 function load(): DashView {
   try {
-    return localStorage.getItem(KEY) === 'layout' ? 'layout' : 'cards';
+    return localStorage.getItem(KEY) === 'cards' ? 'cards' : 'layout';
   } catch {
-    return 'cards'; // storage blocked (private mode, sandboxed frame)
+    return 'layout'; // storage blocked (private mode, sandboxed frame)
   }
 }
 

@@ -32,6 +32,33 @@
 }
 .focus-back:active { background: var(--bg-elev-2, #1e2227); }
 
+/* Previous / next pane, at the right end of the top bar. */
+.focus-arrows {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding-right: 4px;
+}
+.focus-arrow {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border: 0;
+  border-radius: 10px;
+  background: none;
+  color: var(--text, #e6e6e6);
+}
+.focus-arrow:active { background: var(--bg-elev-2, #1e2227); }
+.focus-count {
+  min-width: 28px;
+  text-align: center;
+  font: 600 12px/1 var(--font-mono, monospace);
+  color: var(--text-dim, #a3a3ad);
+  font-variant-numeric: tabular-nums;
+}
+
 /* Horizontally scrollable tab strip, server order. */
 .tabs {
   position: relative;
@@ -81,6 +108,16 @@
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
+}
+/* The user's layout-view symbol (lib/decor.ts). */
+.tab-sym,
+.tile-sym {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.tile-sym {
+  font: 600 13px/1 var(--font-sans, system-ui, sans-serif);
+  color: var(--text, #e6e6e6);
 }
 .tab-target {
   flex-shrink: 0;

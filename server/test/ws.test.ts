@@ -1,4 +1,6 @@
-import { EventEmitter } from 'node:events';
+import { EventEmitter, once } from 'node:events';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -7,7 +9,8 @@ import WebSocket from 'ws';
 import type { ClaudeMode, Key, PaneInfo, ServerMsg, SettableMode } from '@claudetrol/shared';
 import { createAuth } from '../src/auth';
 import { createServer, type ClaudetrolServer, type ServerOptions } from '../src/http';
-import { historyReplyJson, MAX_HISTORY_REPLY_BYTES, originAllowed, parseClientMessage } from '../src/ws';
+import type { FilesService, RemoteHost } from '../src/files/service';
+import { attachWebSocket, historyReplyJson, MAX_HISTORY_REPLY_BYTES, originAllowed, parseClientMessage } from '../src/ws';
 import { createHostPolicy } from '../src/hosts';
 import type { Actions, Capture, HookEvent, PaneStore, ScreenSnapshot, ServerDeps, SetModeResult } from '../src/types';
 
@@ -754,5 +757,52 @@ describe('sessions on the socket (SECURITY-REVIEW F6, PROTOCOL.md P3)', () => {
     t += 5 * 60_000; // 11 minutes since sign-in, 5 since the accepted upgrade
     expect(await upgradeStatus({ cookie, origin })).toBe(401);
     expect(await upgradeStatus({ cookie: other, origin })).toBe('open');
+  });
+});
+
+describe('a hub that connected here (F60)', () => {
+  it('a key that is not a string is refused, not converted', () => {
+    const parsed = parseClientMessage('{"t":"keys","id":"1","pane":"%0","keys":[{"toString":1}]}');
+    expect(parsed).toMatchObject({ ok: false, error: 'keys: invalid key: object' });
+  });
+
+  it('survives a file error of the wrong type, and a handler that throws', async () => {
+    const server = http.createServer();
+    let remote: RemoteHost | undefined;
+    const files = Object.assign(new EventEmitter(), {
+      addRemote: (h: RemoteHost) => { remote = h; }, removeRemote() {},
+      snapshot: () => ({ t: 'transfers', self: 's', transfers: [], requests: [] }),
+    }) as unknown as FilesService;
+    const store = new FakeStore();
+    store.setInterest = () => { throw new Error('boom'); };
+    const a = createAuth({ token: TOKEN });
+    const handle = attachWebSocket(server, { store, actions: new FakeActions(), auth: a, serverVersion: 'x', files } as unknown as ServerDeps);
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const at = (server.address() as AddressInfo).port;
+    const ws = new WebSocket(`ws://127.0.0.1:${at}/ws`, {
+      headers: { Cookie: a.cookie(false).split(';')[0]!, Origin: `http://127.0.0.1:${at}` },
+    });
+    const got: any[] = [];
+    ws.on('message', (d) => got.push(JSON.parse(String(d))));
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await once(ws, 'open');
+      ws.send(JSON.stringify({ t: 'filesOffer', name: 'air' }));
+      await vi.waitFor(() => expect(remote).toBeDefined());
+      const reply = remote!.call({ op: 'host.space' });
+      const call = await vi.waitFor(() => { const m = got.find((x) => x.t === 'filesCall'); expect(m).toBeDefined(); return m!; });
+      ws.send(`{"t":"filesResult","id":"${call.id}","ok":false,"code":{"a":1},"error":{"toString":1}}`);
+      await expect(reply).rejects.toMatchObject({ code: 'failed', message: 'failed' });
+      ws.send(JSON.stringify({ t: 'subscribe', live: ['%0'], preview: [] }));
+      ws.send(JSON.stringify({ t: 'ping' }));
+      await vi.waitFor(() => expect(got.some((m) => m.t === 'pong')).toBe(true));
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('boom'));
+    } finally {
+      warn.mockRestore();
+      ws.terminate();
+      handle.close();
+      server.close();
+    }
   });
 });

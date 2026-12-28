@@ -5,9 +5,15 @@ import { STATUS_CODES } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { WebSocket, WebSocketServer, type RawData } from 'ws';
 import {
-  KEYS, MAX_HISTORY_LINES, MAX_INPUT_BYTES, PROTOCOL_VERSION, SETTABLE_MODES, WS_PATH,
+  FEATURE_FILES, KEYS, MAX_HISTORY_LINES, MAX_INPUT_BYTES, PROTOCOL_VERSION, SETTABLE_MODES, WS_PATH,
   type AckMsg, type ClientMsg, type Key, type PaneInfo, type ServerMsg, type SettableMode,
+  type FilesReplyMsg, type FilesResultMsg, type FilesRequest, type HostRequest, type TransfersMsg,
 } from '@claudetrol/shared';
+import { PEER_NAME_RE } from './config';
+import { describeError, FilesError } from './files/errors';
+import { parseFilesRequest, parseHostRequest } from './files/parse';
+import { remoteError } from './peers';
+import type { RemoteHost } from './files/service';
 import { createHostPolicy } from './hosts';
 import type { PaneEvent, ScreenSnapshot, ServerDeps } from './types';
 
@@ -38,13 +44,19 @@ export const MAX_HISTORY_REPLY_BYTES = 8 * 1024 * 1024;
 /** Generous: a 64 KiB text can grow ~6x when JSON-escaped. */
 const MAX_PAYLOAD_BYTES = 1024 * 1024;
 const MAX_ID_LEN = 128;
-const PANE_ID_RE = /^%\d{1,10}$/;
+/** `%3`, or `air:%3` for a pane on a peer (P15). The host part is checked against the peers when it's used. */
+const PANE_ID_RE = /^(?:[a-z0-9][a-z0-9_-]{0,31}:)?%\d{1,10}$/;
 const MAX_SUBSCRIBE_PANES = 256;
 const MAX_KEYS_PER_MSG = 64;
 /** Socket traffic counts as use of the session (idle expiry), at most this often. */
 const SESSION_TOUCH_MS = 60_000;
 /** Close code when the socket's session ended (logout, idle expiry): stop reconnecting (P3). */
 export const CLOSE_SIGNED_OUT = 4401;
+
+/** File requests one client may have running. */
+const MAX_FILES_REQUESTS = 16;
+/** A hub that doesn't answer a file request for this long. */
+const FILES_CALL_MS = 20_000;
 
 const KEY_SET: ReadonlySet<string> = new Set(KEYS);
 const MODE_SET: ReadonlySet<string> = new Set(SETTABLE_MODES);
@@ -134,6 +146,21 @@ export function parseClientMessage(raw: string): ParseResult {
     return { ok: true, msg: { t: 'subscribe', live, preview } };
   }
 
+  if (t === 'files') {
+    if (!isId(m.id)) return { ok: false, error: 'files: id must be a non-empty string' };
+    const req = parseFilesRequest(m.req) ?? parseHostRequest(m.req);
+    // Answered as a failed request, not an `error`, so the asker doesn't wait for a reply that never comes.
+    return { ok: true, msg: { t, id: m.id, req: req as FilesRequest | HostRequest } };
+  }
+  if (t === 'filesOffer') {
+    if (typeof m.name !== 'string' || !m.name || m.name.length > 64) return { ok: false, error: 'filesOffer: bad name' };
+    return { ok: true, msg: { t, name: m.name } };
+  }
+  if (t === 'filesResult') {
+    if (!isId(m.id)) return { ok: false, error: 'filesResult: id must be a non-empty string' };
+    return { ok: true, msg: m as unknown as FilesResultMsg };
+  }
+
   if (t !== 'input' && t !== 'keys' && t !== 'setMode' && t !== 'history') {
     return { ok: false, error: typeof t === 'string' ? `unknown message type: ${t.slice(0, 32)}` : 'missing message type' };
   }
@@ -155,7 +182,7 @@ export function parseClientMessage(raw: string): ParseResult {
       if (!Array.isArray(keys) || keys.length === 0) return fail('keys must be a non-empty array');
       if (keys.length > MAX_KEYS_PER_MSG) return fail('too many keys');
       for (const k of keys) {
-        if (typeof k !== 'string' || !KEY_SET.has(k)) return fail(`invalid key: ${String(k).slice(0, 16)}`);
+        if (typeof k !== 'string' || !KEY_SET.has(k)) return fail(`invalid key: ${typeof k === 'string' ? k.slice(0, 16) : typeof k}`);
       }
       return { ok: true, msg: { t, id, pane, keys: keys as Key[] } };
     }
@@ -185,6 +212,10 @@ interface Client {
   held: Set<string>;
   heldTimer?: NodeJS.Timeout;
   lastSeen: number;
+  /** File requests being handled. */
+  filesRunning: number;
+  /** P16: this client is another Mac's server that shares its files over this socket. */
+  hub?: { remote: RemoteHost; pending: Map<string, { resolve(v: unknown): void; reject(e: Error): void; timer: NodeJS.Timeout }> };
 }
 
 function rejectUpgrade(socket: Duplex, status: number): void {
@@ -229,7 +260,7 @@ export function historyReplyJson(pane: string, seq: number, lines: string[], max
 }
 
 export function attachWebSocket(server: Server, deps: ServerDeps, opts: WebSocketOptions = {}): WebSocketHandle {
-  const { store, actions, auth, serverVersion } = deps;
+  const { store, actions, auth, serverVersion, files } = deps;
   const idleTimeoutMs = opts.idleTimeoutMs ?? 60_000;
   const sweepIntervalMs = opts.sweepIntervalMs ?? Math.min(10_000, idleTimeoutMs);
   const hardMaxBuffered = opts.maxBufferedBytes ?? HARD_MAX_BUFFERED_BYTES;
@@ -286,7 +317,8 @@ export function attachWebSocket(server: Server, deps: ServerDeps, opts: WebSocke
 
   // ----- store fan-out -----
   const onPanes = (panes: PaneInfo[]): void => {
-    const json = JSON.stringify({ t: 'panes', panes } satisfies ServerMsg);
+    const hosts = store.getHosts?.();
+    const json = JSON.stringify({ t: 'panes', panes, ...(hosts ? { hosts } : {}) } satisfies ServerMsg);
     for (const c of clients) sendRaw(c, json);
   };
   const onScreen = (s: ScreenSnapshot): void => {
@@ -303,6 +335,59 @@ export function attachWebSocket(server: Server, deps: ServerDeps, opts: WebSocke
   store.on('panes', onPanes);
   store.on('screen', onScreen);
   store.on('event', onEvent);
+
+  // ----- files (P16) -----
+  const onTransfers = (msg: TransfersMsg): void => {
+    const json = JSON.stringify(msg satisfies ServerMsg);
+    for (const c of clients) sendRaw(c, json);
+  };
+  files?.on('transfers', onTransfers);
+
+  async function handleFiles(c: Client, id: string, req: FilesRequest | HostRequest | undefined): Promise<void> {
+    const reply = (r: Omit<FilesReplyMsg, 't' | 'id'>): void => send(c, { t: 'filesReply', id, ...r });
+    if (!files) return reply({ ok: false, code: 'off', error: 'file sharing is off: run "npm run files -- enable" on that Mac and restart Claudetrol' });
+    if (!req) return reply({ ok: false, code: 'bad_request', error: 'invalid request' });
+    if (c.filesRunning >= MAX_FILES_REQUESTS) return reply({ ok: false, code: 'failed', error: 'busy' });
+    c.filesRunning++;
+    try {
+      const result = req.op.startsWith('host.') ? await files.handleHost(req as HostRequest) : await files.handle(req as FilesRequest);
+      reply({ ok: true, result });
+    } catch (err) {
+      reply({ ok: false, ...describeError(err) });
+    } finally {
+      c.filesRunning--;
+    }
+  }
+
+  /** The other end of this socket is a hub that lets us read its files: requests to it go back over the socket. */
+  function acceptOffer(c: Client, rawName: string): void {
+    const name = rawName.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^[-_]+/, '').slice(0, 32);
+    if (!files || c.hub || !PEER_NAME_RE.test(name)) return;
+    const pending: NonNullable<Client['hub']>['pending'] = new Map();
+    const remote: RemoteHost = {
+      name,
+      device: () => ({ status: 'online', readOnly: true }),
+      call: (req) => new Promise((resolve, reject) => {
+        const id = randomUUID();
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          reject(new FilesError('offline', `${name} did not answer`));
+        }, FILES_CALL_MS).unref();
+        pending.set(id, { resolve: resolve as (v: unknown) => void, reject, timer });
+        send(c, { t: 'filesCall', id, req });
+      }),
+    };
+    c.hub = { remote, pending };
+    files.addRemote(remote);
+  }
+  function onResult(c: Client, msg: FilesResultMsg): void {
+    const p = c.hub?.pending.get(msg.id);
+    if (!p) return;
+    clearTimeout(p.timer);
+    c.hub!.pending.delete(msg.id);
+    if (msg.ok === true) p.resolve(msg.result);
+    else p.reject(remoteError(msg.code, msg.error));
+  }
 
   // ----- upgrade gate -----
   const onUpgrade = (req: IncomingMessage, socket: Duplex, head: Buffer): void => {
@@ -340,6 +425,7 @@ export function attachWebSocket(server: Server, deps: ServerDeps, opts: WebSocke
   function onConnection(ws: WebSocket, sessionId: string): void {
     const c: Client = {
       id: randomUUID(), ws, sessionId, lastTouch: Date.now(), panes: new Set(), held: new Set(), lastSeen: Date.now(),
+      filesRunning: 0,
     };
     clients.add(c);
     ws.on('error', () => { /* 'close' follows; nothing to do */ });
@@ -353,9 +439,16 @@ export function attachWebSocket(server: Server, deps: ServerDeps, opts: WebSocke
       }
       if (isBinary) return send(c, { t: 'error', message: 'binary messages are not supported' });
       const buf = Buffer.isBuffer(data) ? data : Array.isArray(data) ? Buffer.concat(data) : Buffer.from(data);
-      handleMessage(c, buf.toString('utf8'));
+      try {
+        handleMessage(c, buf.toString('utf8'));
+      } catch (err) {
+        // F60: a message that trips us up must not end the server.
+        console.warn(`[claudetrol] ignored a bad WebSocket message: ${errorMessage(err)}`);
+      }
     });
-    send(c, { t: 'hello', protocol: PROTOCOL_VERSION, serverVersion, panes: store.getPanes() });
+    const hosts = store.getHosts?.();
+    send(c, { t: 'hello', protocol: PROTOCOL_VERSION, serverVersion, panes: store.getPanes(), ...(hosts ? { hosts } : {}), ...(files ? { features: [FEATURE_FILES] } : {}) });
+    if (files) send(c, files.snapshot());
   }
 
   function handleMessage(c: Client, text: string): void {
@@ -367,6 +460,9 @@ export function attachWebSocket(server: Server, deps: ServerDeps, opts: WebSocke
     }
     const msg = parsed.msg;
     if (msg.t === 'ping') return send(c, { t: 'pong' });
+    if (msg.t === 'files') return void handleFiles(c, msg.id, msg.req);
+    if (msg.t === 'filesOffer') return acceptOffer(c, msg.name);
+    if (msg.t === 'filesResult') return onResult(c, msg);
     if (msg.t === 'subscribe') {
       const next = new Set([...msg.live, ...msg.preview]);
       const added = [...next].filter((p) => !c.panes.has(p));
@@ -423,6 +519,14 @@ export function attachWebSocket(server: Server, deps: ServerDeps, opts: WebSocke
     store.removeClient(c.id);
     c.held.clear();
     clearTimeout(c.heldTimer);
+    if (c.hub) {
+      files?.removeRemote(c.hub.remote);
+      for (const p of c.hub.pending.values()) {
+        clearTimeout(p.timer);
+        p.reject(new FilesError('offline', `${c.hub.remote.name} is offline`));
+      }
+      c.hub.pending.clear();
+    }
   }
   function closeSignedOut(c: Client): void {
     forget(c);
@@ -451,6 +555,7 @@ export function attachWebSocket(server: Server, deps: ServerDeps, opts: WebSocke
       store.off('panes', onPanes);
       store.off('screen', onScreen);
       store.off('event', onEvent);
+      files?.off('transfers', onTransfers);
       for (const c of [...clients]) {
         c.ws.terminate();
         forget(c);

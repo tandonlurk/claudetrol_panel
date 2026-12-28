@@ -119,6 +119,21 @@ describe.skipIf(!hasTmux())('tmux client (isolated server)', () => {
     }
   });
 
+  it('reports zoomed for every pane of a zoomed window, and only there', async () => {
+    const tl = tmuxIso('new-window', '-d', '-P', '-F', '#{pane_id}', '-t', 't:', 'sleep 60').trim();
+    const created = [tl];
+    try {
+      created.push(tmuxIso('split-window', '-d', '-h', '-P', '-F', '#{pane_id}', '-t', tl, 'sleep 60').trim());
+      tmuxIso('resize-pane', '-Z', '-t', tl);
+      const listed = await listUntil((l) => created.every((id) => l.some((p) => p.id === id)));
+      for (const p of listed) expect(p.zoomed).toBe(created.includes(p.id));
+      tmuxIso('resize-pane', '-Z', '-t', tl);
+      expect((await tmux.listPanes()).some((p) => p.zoomed)).toBe(false);
+    } finally {
+      for (const id of created) try { tmuxIso('kill-pane', '-t', id); } catch { /* already gone */ }
+    }
+  });
+
   it('sendLiteral + sendKeys(Enter) runs a command', async () => {
     await tmux.sendLiteral(first, 'echo hello-$((40+2))');
     await tmux.sendKeys(first, ['Enter']);
@@ -364,20 +379,20 @@ describe('capTitle', () => {
 
 describe('parsePaneList', () => {
   const N = '0123456789abcdef';
-  const NUMS = ['0', '1', '123', '80', '24', '1', '5', '7', '1']; // window, index, pid, width, height, active, left, top, window active
+  const NUMS = ['0', '1', '123', '80', '24', '1', '5', '7', '1', '0']; // window, index, pid, width, height, active, left, top, window active, zoomed
   const TEXT = ['t', 'host', 'bash', '/home/x']; // session, title, command, cwd
   const rec = (id: string, text = TEXT, nums = NUMS, nonce = N) => `${[nonce, id, ...nums, ...text, nonce].join('\x1f')}\n`;
   const withNum = (i: number, v: string) => NUMS.map((n, j) => (j === i ? v : n));
   const pane = (id: string, o: Partial<RawPane> = {}): RawPane => ({
     id, session: 't', window: 0, index: 1, title: 'host', cwd: '/home/x', command: 'bash', pid: 123, cols: 80, rows: 24,
-    active: true, left: 5, top: 7, windowActive: true, ...o,
+    active: true, left: 5, top: 7, windowActive: true, zoomed: false, ...o,
   });
 
   it('reads each record, numbers as numbers', () => {
-    const out = rec('%1') + rec('%2', ['s', '', 'claude', '/'], ['3', '0', '9', '100', '30', '0', '51', '0', '0']);
+    const out = rec('%1') + rec('%2', ['s', '', 'claude', '/'], ['3', '0', '9', '100', '30', '0', '51', '0', '0', '1']);
     expect(parsePaneList(out, N)).toEqual([
       pane('%1'),
-      pane('%2', { session: 's', window: 3, index: 0, title: '', cwd: '/', command: 'claude', pid: 9, cols: 100, rows: 30, active: false, left: 51, top: 0, windowActive: false }),
+      pane('%2', { session: 's', window: 3, index: 0, title: '', cwd: '/', command: 'claude', pid: 9, cols: 100, rows: 30, active: false, left: 51, top: 0, windowActive: false, zoomed: true }),
     ]);
     expect(parsePaneList('', N)).toEqual([]);
   });
@@ -401,12 +416,14 @@ describe('parsePaneList', () => {
       rec('%1', TEXT, withNum(2, '')), rec('%1', TEXT, withNum(5, '2')), rec('%1', TEXT.slice(1)),
       rec('%1', TEXT, withNum(6, 'x')), rec('%1', TEXT, withNum(7, '-1')), rec('%1', TEXT, withNum(7, '')),
       rec('%1', TEXT, withNum(8, '2')), rec('%1', TEXT, withNum(8, '')),
+      rec('%1', TEXT, withNum(9, '2')), rec('%1', TEXT, withNum(9, '')),
     ];
     for (const b of bad) expect(parsePaneList(b + rec('%1'), N)).toEqual([pane('%1')]);
-    // Another nonce, the pre-2c format, and the pre-P9 one (no left, top and window_active).
+    // Another nonce, the pre-2c format, the pre-P9 one (no left, top and window_active) and the one without zoomed.
     expect(parsePaneList(rec('%1', TEXT, NUMS, 'other'), N)).toEqual([]);
     expect(parsePaneList(`${['%1', 't', '0', '1', 'host', '/x', 'bash', '123', '80', '24', '1'].join('\x1f')}\n`, N)).toEqual([]);
     expect(parsePaneList(`${[N, '%1', '0', '1', '123', '80', '24', '1', ...TEXT, N].join('\x1f')}\n`, N)).toEqual([]);
+    expect(parsePaneList(rec('%1', TEXT, NUMS.slice(0, -1)), N)).toEqual([]);
   });
 
   it('lists an id once, as its first record', () => {

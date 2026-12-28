@@ -10,13 +10,23 @@ Only the latest commit on `main` is supported.
 ## What's protected, and against whom
 - **Main threat:** someone on the internet who knows or guesses the `*.trycloudflare.com` URL, but has no sign-in code, token or session.
 - **Also considered:** web pages and programs on other ports of the same Mac, other user accounts and sandboxed apps on it, and files an agent can write in the repo.
+- **With file sharing on:** also anyone on the same local network.
 - **Out of scope:** anyone who already has your session cookie, your access token (`~/.config/claudetrol/token`) or your macOS account. They can type into your terminals by design.
 
-The [README](README.md#security) summarizes the defenses. The full review is in [`docs/SECURITY-REVIEW.md`](docs/SECURITY-REVIEW.md): findings F1–F28, how each was tested, and how each was fixed and re-verified. It covers the code up to commit `5b5de33`. The status colors and the layout view, added later in `692075c`, haven't been reviewed yet.
+The [README](README.md#security) summarizes the defenses. The full review is in [`docs/SECURITY-REVIEW.md`](docs/SECURITY-REVIEW.md): findings F1–F97, how each was tested, and how each was fixed and checked. Rounds 1 and 2 cover the code up to commit `5b5de33`. Round 3 (2026-12-08) covers `692075c`, which added the status colors and the layout view. Round 4 (2026-12-27) covers file sharing and multiple Macs. Its fixes were re-checked by the reviewers, apart from a few listed in §9.1 of that document, and file sharing hasn't been tried on real devices.
 
 ## Known limitations
 None of these lets a remote attacker in without a sign-in.
+- **File sharing (off by default) opens a port on your local network** (53317, or the next free one; LocalSend over TLS). Anyone on that network can connect and ask to send you files. Nothing is accepted without a tap in the panel, except transfers between your own Macs that the panel or an agent started, and devices you chose to always accept. "Always accept" trusts the device's certificate, whatever name it uses later; `npm run files -- forget <name>` undoes it.
+- **Someone on your network with several addresses can get in the way of file sharing:** keep others from connecting, keep incoming requests on your screen, push your phone off the device list, or keep a large offer from an unknown device waiting. None of that gets a file accepted or opens your files to them, and the panel keeps working. But any device can call itself "iPhone": whatever you send to an impostor goes to it. (F52–F54, F69)
+- **With file sharing on, a signed-in phone can browse and copy your home folder** between your devices, minus hidden files, `~/Library` and files whose names look like keys or credentials. That filter is a best effort that goes by name: a password in `notes.txt` is shared like any other file, and so is a hard link to a hidden file, under its new name. (F47)
+- **"Agents can only look and fetch" is a limit of the `claudetrol-files` command, not a sandbox.** Any program running as you can read the access token, sign in, and send or delete like the app.
+- **A Mac you share with** (`npm run peer -- share <name> on`) can read what the filter above allows, and can have this Mac send any of it to any address, not only to itself. Each such send is logged in the server's terminal but isn't shown in the transfer list, and turning sharing off doesn't stop one that's already running; restarting the server does. A hub holds its peers' tokens, so it can do anything on them. (F63)
+- **Force-killing the server (SIGKILL) leaves `cloudflared` running,** so the tunnel's address keeps pointing at the port. Stop that `cloudflared` yourself.
 - **The cookie from a sign-in on this Mac** reaches every local port, because cookies ignore ports. A program listening on another local port could replay it. Sessions signed in on the Mac end after 1 hour idle or 12 hours, and with `--tunnel` the Mac's sign-in link is printed only with `--local-link`. Phones aren't affected. (F18)
-- **Bidirectional-text control characters** in pane titles, directory names or terminal output can make text display in a misleading order. (F28)
+- **Bidirectional-text control characters** are removed, or shown as `<U+202E>` in session names. Right-to-left letters themselves can still reorder the text around them. (F28, F38)
+- **Red alerts are read from the screen.** Text that a tool or Claude prints on an idle Claude pane, such as `API Error: 503`, can turn its card red. Open the pane before acting on one. (F33)
+- **The layout view keeps a few things in the browser after sign-out:** which view you picked, the symbols and border styles you gave panes, and the tmux targets they're attached to, which include session names. (F34)
+- **Pane symbols can move after a tmux server restart.** A symbol is tied to the pane's position and id, and ids start over when tmux restarts. (F35)
 - **Very long scrollback** can be cut short without saying so, and a single very large screen isn't capped. (F20)
 - **tmux older than 3.0** isn't refused at startup, though it isn't supported. (§7.1)

@@ -1,0 +1,256 @@
+/* Party mode squares. Only transform, filter and opacity animate. Full-square flashing is 2 Hz. */
+
+.lv[data-party] .lv-head { flex-wrap: wrap; transition: opacity 400ms ease; }
+.lv[data-party] .lv-head[data-hidden]:not(:has(:focus-visible)) {
+  opacity: 0;
+  pointer-events: none;
+}
+/* Fill the screen: the pane structure stays, the squares stretch to use every pixel. */
+.lv[data-party] .lv-board {
+  width: 100cqw;
+  height: 100cqh;
+}
+
+.lv[data-party] .lv-sq { border-radius: 16px; --line: 100%; touch-action: manipulation; }
+.lv[data-party] .lv-sq::after { content: none; }
+.lv[data-party] .lv-sq[data-mood='chill'] { --tone: #6d5aa8; --fill: 14%; }
+.lv[data-party] .lv-sq[data-mood='cooking'] { --tone: #ff8a1f; }
+.lv[data-party] .lv-sq[data-mood='ready'] { --tone: #35ff6b; }
+.lv[data-party] .lv-sq[data-mood='needs'] { --tone: var(--needs); }
+.lv[data-party] .lv-sq[data-mood='error'] { --tone: var(--err); }
+.lv[data-party] .lv-sym {
+  position: absolute;
+  z-index: 2;
+  right: 6px;
+  bottom: 4px;
+  font-size: 18cqmin;
+  text-shadow: 0 2px 4px #000;
+}
+.lv[data-party] .lv-idx,
+.lv[data-party][data-edit] .lv-sq::before { z-index: 2; color: #fff; text-shadow: 0 1px 3px #000; }
+.lv-dot[data-tone='ready'] { background: #35ff6b; animation: pty-blink 0.5s steps(1, end) infinite; }
+
+.pty {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  font-family: Impact, 'Arial Black', var(--font-sans), sans-serif;
+  font-weight: 900;
+  line-height: 1;
+}
+.pty > span { position: absolute; }
+
+/* ---------- backgrounds ---------- */
+
+/* Bigger than the square in every direction, so it can spin without showing corners. */
+.pty .pty-bg {
+  left: 50%;
+  top: 50%;
+  width: 150cqmax;
+  height: 150cqmax;
+  margin: -75cqmax 0 0 -75cqmax;
+}
+.pty[data-mood='chill'] .pty-bg {
+  background: radial-gradient(circle at 35% 40%, #3b2a7a 0, transparent 32%),
+    radial-gradient(circle at 66% 62%, #0f5b6e 0, transparent 34%);
+  animation: pty-spin 24s linear var(--d) infinite var(--dir);
+}
+.pty[data-mood='cooking'] .pty-bg {
+  background: conic-gradient(#ff3b3b, #ff8a1f, #ffe31f, #35ff6b, #1fd1ff, #7a5cff, #ff4fd8, #ff3b3b);
+  opacity: 0.5;
+  animation: pty-spin-hue 5s linear var(--d) infinite var(--dir);
+}
+.pty[data-mood='ready'] .pty-bg,
+.pty[data-mood='needs'] .pty-bg {
+  background: repeating-conic-gradient(rgb(255 255 255 / 0.55) 0 9deg, transparent 9deg 22deg);
+  z-index: 1;
+  opacity: 0.45;
+  animation: pty-spin 6s linear var(--d) infinite;
+}
+.pty .pty-flash { inset: 0; animation: pty-blink 0.5s steps(1, end) infinite; }
+.pty[data-mood='ready'] .pty-flash { background: #14e04c; }
+.pty[data-mood='needs'] .pty-flash { background: #ffc800; }
+.pty[data-mood='error'] .pty-bg {
+  background: radial-gradient(circle, #a31421 0, #3a070c 55%);
+  animation: pty-breathe 2.4s ease-in-out var(--d) infinite;
+}
+
+/* ---------- hero ---------- */
+
+.pty .pty-drift {
+  z-index: 1;
+  left: 50%;
+  top: 50%;
+  width: 62cqmin;
+  height: 62cqmin;
+  margin: -31cqmin 0 0 -31cqmin;
+}
+.pty-bob, .pty-hero { display: block; width: 100%; height: 100%; }
+.pty-hero { position: relative; }
+.pty-hero > svg, .pty-hero > img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  filter: drop-shadow(0 4px 6px rgb(0 0 0 / 0.5));
+}
+
+.pty[data-mood='chill'] .pty-drift { animation: pty-swirl 11s linear var(--d) infinite var(--dir); }
+.pty[data-mood='chill'] .pty-bob { animation: pty-headbob 2.4s ease-in-out var(--d) infinite; }
+.pty[data-mood='chill'] .pty-hero { filter: saturate(0.7) brightness(0.85); }
+
+.pty[data-mood='cooking'] .pty-drift { animation: pty-swirl 2.6s linear var(--d) infinite var(--dir); }
+.pty[data-mood='cooking'] .pty-bob { animation: pty-headbob 0.55s ease-in-out var(--d) infinite; }
+.pty[data-mood='cooking'] .pty-hero { animation: pty-hue 3s linear var(--d) infinite; }
+
+.pty[data-mood='ready'] .pty-bob { animation: pty-headbob 0.45s ease-in-out infinite; }
+.pty[data-mood='ready'] .pty-hero { animation: pty-360 2s cubic-bezier(0.6, 0, 0.3, 1) var(--d) infinite; }
+
+.pty[data-mood='needs'] .pty-drift { animation: pty-shake 0.4s linear infinite; }
+.pty[data-mood='needs'] .pty-bob { animation: pty-zoom 1s ease-in-out var(--d) infinite; }
+
+.pty[data-mood='error'] .pty-bob { animation: pty-slump 3s ease-in-out var(--d) infinite; }
+.pty[data-mood='error'] .pty-hero > img { filter: grayscale(1) brightness(0.8); }
+/* Clawd's eyes: a blink while idle, a look around while working. A pixel is 5 units. */
+.pty-clawd-eyes { transform-box: fill-box; transform-origin: center bottom; }
+.pty[data-mood='chill'] .pty-clawd-eyes { animation: pty-blink 4.5s steps(1) var(--d) infinite; }
+.pty[data-mood='cooking'] .pty-clawd-eyes { animation: pty-glance 2.4s steps(1) var(--d) infinite; }
+.pty-tear { animation: pty-tear 1.4s ease-in infinite; }
+.pty-tear--2 { animation-delay: 0.7s; }
+
+.pty-shades { animation: pty-deal 2s ease-out var(--d) infinite; }
+
+/* ---------- extras ---------- */
+
+.pty .pty-orbit { z-index: 1; left: 50%; top: 50%; width: 0; height: 0; animation: pty-spin 3.2s linear var(--d) infinite var(--dir); }
+.pty-orbit i {
+  position: absolute;
+  left: -0.6em;
+  top: -0.5em;
+  font-size: 11cqmin;
+  font-style: normal;
+}
+.pty-orbit i > img { display: block; width: 1.3em; height: 1.3em; object-fit: contain; }
+.pty-orbit i:has(> img) { left: -0.65em; top: -0.65em; }
+.pty-orbit i:nth-child(1) { transform: translate(0, -38cqmin); }
+.pty-orbit i:nth-child(2) { transform: translate(38cqmin, 0); }
+.pty-orbit i:nth-child(3) { transform: translate(0, 38cqmin); }
+.pty-orbit i:nth-child(4) { transform: translate(-38cqmin, 0); }
+
+.pty .pty-horn { z-index: 1; top: 50%; width: 27cqmin; height: 27cqmin; margin-top: -13cqmin; }
+.pty-horn svg, .pty-hit svg { width: 100%; height: 100%; }
+.pty .pty-horn--l { left: 2cqw; animation: pty-honk 0.5s ease-in-out infinite; }
+.pty .pty-horn--r { right: 2cqw; scale: -1 1; animation: pty-honk 0.5s ease-in-out 0.25s infinite; }
+
+.pty .pty-hit { z-index: 1; width: 16cqmin; height: 16cqmin; opacity: 0; animation: pty-hit 1.1s linear var(--d) infinite; }
+.pty .pty-hit--1 { left: 24%; top: 30%; }
+.pty .pty-hit--2 { left: 62%; top: 44%; animation-delay: 0.37s; }
+.pty .pty-hit--3 { left: 38%; top: 62%; animation-delay: 0.73s; }
+
+.pty .pty-shout {
+  z-index: 2;
+  left: 0;
+  right: 0;
+  text-align: center;
+  white-space: nowrap;
+  font-size: min(12cqmin, 8cqw);
+  color: #fff;
+  -webkit-text-stroke: 0.14em #000;
+  paint-order: stroke fill;
+}
+.pty .pty-shout--top { top: 6cqh; }
+.pty .pty-shout--bottom { bottom: 11cqh; }
+.pty[data-mood='ready'] .pty-shout--top { animation: pty-wobble 0.6s ease-in-out infinite; }
+.pty[data-mood='ready'] .pty-shout--bottom { color: #ff4fd8; animation: pty-hue 1.6s linear infinite, pty-zoom 0.6s ease-in-out infinite; }
+.pty[data-mood='needs'] .pty-shout--top { font-size: min(18cqmin, 12cqw); animation: pty-zoom 0.6s ease-in-out infinite; }
+.pty[data-mood='cooking'] .pty-shout--bottom { color: #ffe31f; animation: pty-wobble 0.9s ease-in-out var(--d) infinite; }
+
+.pty .pty-zzz { z-index: 1; right: 12%; top: 12%; font-size: 9cqmin; color: #cfc6ff; }
+.pty-zzz i { display: inline-block; font-style: normal; opacity: 0; animation: pty-zzz 3s ease-in-out var(--d) infinite; }
+.pty-zzz i:nth-child(2) { animation-delay: calc(var(--d) + 0.5s); font-size: 1.25em; }
+.pty-zzz i:nth-child(3) { animation-delay: calc(var(--d) + 1s); font-size: 1.55em; }
+
+.pty .pty-path {
+  z-index: 2;
+  left: 6px;
+  bottom: 3px;
+  max-width: calc(100% - 12px);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  /* The same as the pane number (.lv-idx). */
+  font: 500 10px/1.2 var(--font-mono);
+  color: var(--text-faint);
+  opacity: 0.8;
+}
+
+@keyframes pty-spin { to { transform: rotate(360deg); } }
+@keyframes pty-spin-hue { to { transform: rotate(360deg); filter: hue-rotate(360deg); } }
+@keyframes pty-hue { to { filter: hue-rotate(360deg); } }
+@keyframes pty-blink { 50% { opacity: 0.25; } }
+@keyframes pty-breathe { 50% { opacity: 0.65; } }
+@keyframes pty-swirl {
+  from { transform: rotate(0deg) translateX(6cqmin) rotate(0deg); }
+  50% { transform: rotate(180deg) translateX(6cqmin) rotate(-180deg) scale(1.06); }
+  to { transform: rotate(360deg) translateX(6cqmin) rotate(-360deg); }
+}
+@keyframes pty-headbob {
+  0%, 100% { transform: translateY(-4%) rotate(-9deg); }
+  25% { transform: translateY(6%) rotate(0deg) scale(1.04, 0.94); }
+  50% { transform: translateY(-4%) rotate(9deg); }
+  75% { transform: translateY(6%) rotate(0deg) scale(1.04, 0.94); }
+}
+@keyframes pty-360 {
+  0%, 35% { transform: rotate(0deg) scale(1); }
+  75% { transform: rotate(360deg) scale(1.25); }
+  100% { transform: rotate(360deg) scale(1); }
+}
+@keyframes pty-shake {
+  25% { transform: translate(-3cqmin, 1cqmin) rotate(-4deg); }
+  75% { transform: translate(3cqmin, -1cqmin) rotate(4deg); }
+}
+@keyframes pty-zoom { 50% { transform: scale(1.14); } }
+@keyframes pty-slump { 50% { transform: translateY(8%) rotate(-12deg); } }
+@keyframes pty-blink {
+  0%, 100% { transform: none; }
+  94% { transform: scaleY(0.5); }
+}
+@keyframes pty-glance {
+  0%, 100% { transform: none; }
+  25% { transform: translateX(-5px); }
+  50% { transform: none; }
+  75% { transform: translateX(5px); }
+}
+@keyframes pty-tear {
+  from { transform: translateY(0); opacity: 1; }
+  to { transform: translateY(20px); opacity: 0; }
+}
+@keyframes pty-deal {
+  0% { transform: translateY(-80%); opacity: 0; }
+  30%, 100% { transform: translateY(0); opacity: 1; }
+}
+@keyframes pty-honk { 50% { transform: scale(1.3) rotate(-10deg); } }
+@keyframes pty-hit {
+  0% { opacity: 1; transform: scale(1.6); }
+  18% { opacity: 1; transform: scale(1); }
+  30%, 100% { opacity: 0; transform: scale(1); }
+}
+@keyframes pty-wobble {
+  25% { transform: rotate(-3deg) scale(1.05); }
+  75% { transform: rotate(3deg) scale(1.05); }
+}
+@keyframes pty-zzz {
+  0% { opacity: 0; transform: translateY(0.4em); }
+  40% { opacity: 1; }
+  80%, 100% { opacity: 0; transform: translateY(-0.8em); }
+}
+
+/* Steady colors and still art. */
+@media (prefers-reduced-motion: reduce) {
+  .pty *, .pty .pty-bg, .lv-dot[data-tone='ready'] { animation: none !important; }
+  .pty .pty-flash { opacity: 0.6; }
+  .pty .pty-hit { display: none; }
+  .pty-zzz i { opacity: 1; }
+}

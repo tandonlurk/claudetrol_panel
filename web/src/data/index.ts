@@ -1,8 +1,8 @@
 // Public data API (see contracts.ts). B2 and B3 import from here.
 import { useSyncExternalStore } from 'react';
-import type { PaneId, PaneInfo } from '@claudetrol/shared';
+import type { HostInfo, PaneId, PaneInfo } from '@claudetrol/shared';
 import type {
-  AckEntry, CommandType, Commands, ConnState, PaneHistory, PaneScreen, Store, StoreState,
+  AckEntry, CommandType, Commands, ConnState, FilesState, PaneHistory, PaneScreen, Store, StoreState,
 } from '../contracts';
 import { createStore } from './store';
 import type { Transport } from './transport';
@@ -41,6 +41,11 @@ export function useStore<T>(selector: (s: StoreState) => T): T {
 }
 
 export const usePanes = (): PaneInfo[] => useStore((s) => s.panes);
+
+/** P15. The Macs behind the pane list; one entry (or none) unless the server has peers. */
+export const useHosts = (): HostInfo[] => useStore((s) => s.hosts);
+
+export const useFiles = (): FilesState => useStore((s) => s.files);
 
 export const usePane = (id: PaneId | undefined): PaneInfo | undefined =>
   useStore((s) => (id === undefined ? undefined : s.panes.find((p) => p.id === id)));

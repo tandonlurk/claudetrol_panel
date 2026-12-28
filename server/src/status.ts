@@ -25,6 +25,30 @@ export function stripAnsi(s: string): string {
 
 const CLAUDE_CMD_RE = /^(claude|\d+[._]\d+[._]\d+)$/i;
 const SHELL_CMD_RE = /^-?(zsh|bash|fish|sh|dash|ksh|mksh|tcsh|csh|nu|ash|xonsh|elvish|pwsh)$/i;
+// Other coding agents, whose screens and titles can pass for Claude's. Also the platform builds ("codex-aarch64-a").
+const CODEX_CMD_RE = /^codex(-[\w.-]*)?$/i;
+const AGY_CMD_RE = /^agy(-[\w.-]*)?$/i;
+
+/** The foreground command is another agent: the pane is not Claude, whatever its screen, title or hooks say. */
+export function isOtherAgent(command: string): boolean {
+  return otherAgent(command) !== undefined;
+}
+
+/** P13: which non-Claude agent the foreground command is. */
+export function otherAgent(command: string): 'codex' | 'agy' | undefined {
+  const cmd = command.trim();
+  return CODEX_CMD_RE.test(cmd) ? 'codex' : AGY_CMD_RE.test(cmd) ? 'agy' : undefined;
+}
+
+// The hint each CLI shows only while a turn runs. Codex: "• Working (5s • esc to interrupt)", tied to the
+// timer so its replies can't pass for it. agy has not been checked against a live screen.
+const BUSY_RE = { codex: /\(\d[^)]*esc to interrupt\)/i, agy: /\besc to (cancel|interrupt)\b/i } as const;
+const BUSY_LINES = 12;
+
+/** P13: whether a codex or agy screen (plain text) shows a running turn. */
+export function agentBusy(agent: 'codex' | 'agy', plainLines: string[]): boolean {
+  return lastNonEmpty(plainLines, BUSY_LINES).some((l) => BUSY_RE[agent].test(l));
+}
 
 /** Claude sets its terminal title to "✳ <topic>"; while working a braille spinner glyph replaces the ✳. */
 export function titleLooksLikeClaude(title: string): boolean {
@@ -41,6 +65,7 @@ export function detectKind(raw: RawPane): PaneKind {
   const cmd = raw.command.trim();
   if (CLAUDE_CMD_RE.test(cmd)) return 'claude';
   if (SHELL_CMD_RE.test(cmd)) return 'shell';
+  if (isOtherAgent(cmd)) return 'other';
   if (titleLooksLikeClaude(raw.title)) return 'claude';
   return 'other';
 }
@@ -60,6 +85,10 @@ const isPromptLine = (l: string): boolean => /^[❯>!#](\s|$)/.test(l);
 const SPINNER_RE = /^\s*[·✢✳✶✻✽*]\s+\S[^…]*…\s*\((\d|esc)/i;
 const INTERRUPT_RE = /esc to interrupt/i;
 const CLAUDE_HINT_RE = /shift\+tab to cycle|\? for shortcuts/i;
+// Codex CLI's input line. Its footer has the same hints as Claude's ("? for shortcuts"), but it draws no ruled
+// box, and Claude's prompt is "❯" or ">". This catches a Codex that tmux only knows as "node" (an npm install).
+const CODEX_PROMPT_RE = /^›(\s|$)/;
+const CODEX_LINES = 12;       // non-empty lines from the bottom searched for it (the input can be several lines)
 
 function modeFrom(lines: string[]): ClaudeMode | undefined {
   for (const l of lines) {
@@ -139,6 +168,16 @@ const withAlert = (s: ScreenStatus, alert: ClaudeAlert | undefined): ScreenStatu
 
 // Option line of a numbered dialog, optionally inside a "│ ... │" box: "❯ 1. Yes", "  2. No (esc)".
 const OPTION_RE = /^(\s*(?:│\s*)?)(❯\s*)?(\d{1,2})[.)]\s+\S/;
+// Option 1 of the usage-limit dialog: "❯ 1. Stop and wait for limit to reset". Permission and plan dialogs start
+// with a fixed "1. Yes…" instead.
+const LIMIT_OPTION_RE = /^Stop and wait\b/i;
+
+/** Whether `line`, the option-1 line of a dialog, is the limit dialog's "Stop and wait for limit to reset". */
+function isLimitOption(line: string): boolean {
+  const m = OPTION_RE.exec(line);
+  // The match ends with the first character of the option's text.
+  return !!m && LIMIT_OPTION_RE.test(line.slice(m[0].length - 1));
+}
 
 interface Option { line: number; n: number; col: number; selected: boolean }
 
@@ -174,7 +213,9 @@ function lastNonEmpty(lines: string[], n: number): string[] {
 
 /** Parse Claude's state and mode from a plain-text screen (one entry per screen line). */
 export function parseStatus(plainLines: string[]): ScreenStatus {
-  const lines = plainLines.map((l) => l.replace(/\s+$/, ''));
+  // Not /\s+$/: that regex is quadratic on a long run of spaces followed by a non-space, and capture-pane -J
+  // joins a wrapped line into one string of up to cols x rows cells (F29). trimEnd() strips the same characters.
+  const lines = plainLines.map((l) => l.trimEnd());
   while (lines.length && !lines[lines.length - 1]) lines.pop();
 
   const box = findPromptBox(lines);
@@ -185,8 +226,12 @@ export function parseStatus(plainLines: string[]): ScreenStatus {
   if (dialog >= 0) {
     // The status line is hidden while a dialog is open, so the mode usually can't be read.
     // A limit dialog ("You've hit your limit · resets 5pm" over "1. Stop and wait for limit to reset") keeps
-    // needs_input and adds the alert; other dialogs have none.
-    const alert = findAlert(lines.slice(Math.max(0, dialog - DIALOG_WINDOW), dialog), 'limit');
+    // needs_input and adds the alert; other dialogs have none. The option decides, not the text above it: a
+    // permission dialog shows the command, its description and file contents there, which the model and the
+    // files it reads choose, so a limit-like line there must not make the prompt look like a usage limit (F30).
+    const alert = isLimitOption(lines[dialog])
+      ? findAlert(lines.slice(Math.max(0, dialog - DIALOG_WINDOW), dialog), 'limit')
+      : undefined;
     return withAlert({ state: 'needs_input', mode: modeFrom(tail) ?? 'unknown', looksLikeClaude: true }, alert);
   }
 
@@ -198,8 +243,9 @@ export function parseStatus(plainLines: string[]): ScreenStatus {
     return withAlert({ state: working ? 'working' : 'idle', mode: modeFrom(status) ?? 'default', looksLikeClaude: true }, alert);
   }
 
-  const hinted = tail.some((l) => CLAUDE_HINT_RE.test(l));
-  const tailMode = modeFrom(tail);
+  const codex = lastNonEmpty(lines, CODEX_LINES).some((l) => CODEX_PROMPT_RE.test(l));
+  const hinted = !codex && tail.some((l) => CLAUDE_HINT_RE.test(l));
+  const tailMode = codex ? undefined : modeFrom(tail);
   const state: ClaudeState = tail.some((l) => INTERRUPT_RE.test(l)) ? 'working' : 'idle';
   const mode: ClaudeMode = tailMode ?? (hinted ? 'default' : 'unknown');
   return withAlert({ state, mode, looksLikeClaude: hinted || tailMode !== undefined }, state === 'working' ? undefined : findAlert(tail));

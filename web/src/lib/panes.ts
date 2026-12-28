@@ -48,20 +48,35 @@ const ALERT_LABELS: Record<ClaudeAlertKind, string> = {
   api_error: 'API error',
 };
 
-/** The pane's alert, unless Claude is working again (then it's stale). */
-export function paneAlert(pane: Pick<PaneInfo, 'claude'>): ClaudeAlert | undefined {
-  const c = pane.claude;
-  return c && c.state !== 'working' ? c.alert : undefined;
+/**
+ * `labels[key]` for the table's own keys only. The key is the server's: `__proto__` or `constructor`
+ * would find an object or a function on a plain object, and React can't render one (F37).
+ */
+export function labelFor(labels: Readonly<Record<string, string>>, key: string, fallback: string): string {
+  return Object.hasOwn(labels, key) ? labels[key] : fallback;
 }
 
-/** Claude panes: their state, with an alert winning over idle and needs input. Shells and others: the running command. */
+/**
+ * The alert the UI shows (red), if any. A working pane's alert is stale. A pane that waits for input
+ * shows that instead (F31): text above an ordinary permission dialog can read like a limit message,
+ * and a dialog needs an answer whatever its alert says.
+ */
+export function paneAlert(pane: Pick<PaneInfo, 'claude'>): ClaudeAlert | undefined {
+  const c = pane.claude;
+  return c && c.state !== 'working' && c.state !== 'needs_input' ? c.alert : undefined;
+}
+
+/**
+ * Claude panes: their state, with an alert winning over idle (not over needs input: see paneAlert).
+ * Shells and others: the running command.
+ */
 export function paneStatus(pane: Pick<PaneInfo, 'kind' | 'command' | 'claude'>): PaneStatus {
   if (pane.kind === 'claude') {
+    if (needsInput(pane)) return { tone: 'needs', label: 'needs input' };
     const alert = paneAlert(pane);
-    if (alert) return { tone: 'error', label: ALERT_LABELS[alert.kind] ?? 'error' };
+    if (alert) return { tone: 'error', label: labelFor(ALERT_LABELS, alert.kind, 'error') };
     switch (pane.claude?.state) {
       case 'working': return { tone: 'working', label: 'working' };
-      case 'needs_input': return { tone: 'needs', label: 'needs input' };
       case 'idle': return { tone: 'idle', label: 'idle' };
       default: return { tone: 'unknown', label: '—' };
     }
@@ -84,7 +99,7 @@ const MODE_LABELS: Record<ClaudeMode, string> = {
 
 /** Short chip label; '' for unknown. */
 export function modeLabel(mode: ClaudeMode | undefined): string {
-  return mode ? MODE_LABELS[mode] ?? '' : '';
+  return mode ? labelFor(MODE_LABELS, mode, '') : '';
 }
 
 /** needs input (yellow) first, then errors (red), then the rest in server order (stable). */
@@ -93,9 +108,9 @@ export function sortForDashboard<T extends Pick<PaneInfo, 'claude'>>(panes: read
   const errors: T[] = [];
   const rest: T[] = [];
   for (const p of panes) {
-    // Same precedence as paneStatus: an alert shows red even when Claude also waits for input.
-    if (paneAlert(p)) errors.push(p);
-    else if (needsInput(p)) needs.push(p);
+    // Same precedence as paneStatus: a pane waiting for input is yellow even with an alert (F31).
+    if (needsInput(p)) needs.push(p);
+    else if (paneAlert(p)) errors.push(p);
     else rest.push(p);
   }
   return needs.length || errors.length ? needs.concat(errors, rest) : rest;
@@ -103,20 +118,21 @@ export function sortForDashboard<T extends Pick<PaneInfo, 'claude'>>(panes: read
 
 export interface Summary {
   total: number;
+  /** Every needs_input pane, with or without an alert: the same count as the title and badge (F31). */
   needs: number;
   working: number;
-  /** Panes with an alert (red). Counted here instead of in `needs`, as paneStatus shows them. */
+  /** Panes showing an alert (red): idle or unknown ones, as paneStatus shows them. */
   errors: number;
 }
 
-export function summarize(panes: readonly Pick<PaneInfo, 'claude'>[]): Summary {
+export function summarize(panes: readonly Pick<PaneInfo, 'claude' | 'busy'>[]): Summary {
   let needs = 0;
   let working = 0;
   let errors = 0;
   for (const p of panes) {
-    if (p.claude?.state === 'working') working++;
+    if (p.claude?.state === 'working' || p.busy) working++;
+    else if (needsInput(p)) needs++;
     else if (paneAlert(p)) errors++;
-    else if (p.claude?.state === 'needs_input') needs++;
   }
   return { total: panes.length, needs, working, errors };
 }
@@ -254,4 +270,39 @@ export function sameIds(a: readonly PaneId[], b: readonly PaneId[]): boolean {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
   return true;
+}
+
+// Folders people keep projects in. Under the home directory the folder after one of these is the project.
+const PROJECT_HOMES: ReadonlySet<string> = new Set([
+  'documents', 'desktop', 'downloads', 'dev', 'developer', 'projects', 'project', 'code', 'src', 'repos',
+  'repo', 'work', 'workspace', 'workspaces', 'github', 'git', 'sites', 'sandbox', 'school', 'courses',
+]);
+
+/** Ids, timestamps and hashes ("949307943487", "3f9a1c0be2d4"): they say nothing about where you are. */
+const NOISE = /^(?:\d{5,}|[0-9a-f]{8,}|[0-9a-f]{8}-[0-9a-f-]{27})$/i;
+
+function lastSteps(rest: readonly string[]): string[] {
+  return rest.length > 2 ? ['…', ...rest.slice(-2)] : [...rest];
+}
+
+/**
+ * A pane's directory as a small label that says what it is: under the home directory the big folder
+ * ("dev", "Documents"), then the project folder inside it, then the last steps below that
+ * ("dev/claudetrol_panel/web/src"). A first folder that isn't a project holder is itself the project
+ * ("irontrack/app/api"). Elsewhere the top folder, then the last steps ("tmp/…/scratchpad/sim"), with
+ * macOS's /private dropped. Id-like folders are skipped everywhere. Empty for no cwd.
+ */
+export function shortPath(cwd: string | undefined): string {
+  if (!cwd) return '';
+  const home = /^\/(?:Users|home)\/[^/]+(?=\/|$)/.exec(cwd);
+  if (home) {
+    const parts = cwd.slice(home[0].length).split('/').filter((p) => p && !NOISE.test(p));
+    if (!parts.length) return '~';
+    const holder = PROJECT_HOMES.has(parts[0]!.toLowerCase());
+    const head = holder ? parts.slice(0, 2) : parts.slice(0, 1);
+    return [...head, ...lastSteps(parts.slice(head.length))].join('/');
+  }
+  const parts = cwd.replace(/^\/private(?=\/)/, '').split('/').filter((p) => p && !NOISE.test(p));
+  if (!parts.length) return '/';
+  return [parts[0]!, ...lastSteps(parts.slice(1))].join('/');
 }

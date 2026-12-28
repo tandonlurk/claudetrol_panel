@@ -1,0 +1,8 @@
+› first line of a long note
+  second line
+  third line
+  fourth line
+  fifth line
+
+  Plan mode (shift+tab to cycle)
+  ? for shortcuts

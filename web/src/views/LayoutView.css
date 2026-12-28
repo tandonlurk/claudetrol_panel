@@ -37,8 +37,11 @@
 /* ---------- header ---------- */
 
 .lv-head {
+  position: relative;
+  z-index: 3;
   flex-shrink: 0;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px 14px;
   padding: calc(var(--pt) + 8px) calc(var(--pr) + 12px) 6px calc(var(--pl) + 12px);
@@ -56,6 +59,38 @@
   gap: 8px;
   margin-left: auto;
 }
+.lv-gear { min-width: 44px; padding: 0 12px; }
+.lv-btn--danger {
+  border-color: var(--err);
+  background: color-mix(in srgb, var(--err) 20%, var(--bg-elev));
+  color: var(--text);
+}
+
+/* The header's counts: orange for needs-input here, and a quiet zero. */
+.lv-head .count[data-tone='needs'] { --tone: #ff9f2e; }
+.lv-head .count[data-zero] { --tone: var(--text-faint); }
+
+/* Settings and the sign-out confirm drop down from the header's right edge. */
+.lv-menu, .lv-pop {
+  position: absolute;
+  right: calc(var(--pr) + 12px);
+  top: 100%;
+  z-index: 4;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 190px;
+  max-width: min(320px, calc(100% - 24px));
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--bg-elev);
+  box-shadow: 0 10px 30px rgb(0 0 0 / 0.5);
+}
+.lv-menu .lv-btn { width: 100%; justify-content: flex-start; }
+.lv-pop p { margin: 0; font-size: 13px; line-height: 1.35; color: var(--text-dim); }
+.lv-pop--err { color: var(--err); }
+.lv-pop-row { display: flex; gap: 8px; justify-content: flex-end; }
 
 /* 34px to look at, 44px to hit. */
 .lv-btn {
@@ -170,6 +205,54 @@
   50% { opacity: 0.22; }
 }
 
+/* The default look: each square a solid block of its status color. Party mode (party.css) paints its own. */
+.lv:not([data-party]) .lv-sq {
+  --ink: #111114;
+  border-color: transparent;
+  background: var(--tone);
+  color: var(--ink);
+}
+.lv:not([data-party]) .lv-sq[data-tone='neutral'] { --tone: #2e2e35; --ink: var(--text-dim); }
+.lv:not([data-party]) .lv-sq[data-tone='needs']::after { content: none; }
+.lv:not([data-party]) .lv-sq:is([data-border='solid'], [data-border='dashed'], [data-border='dotted'], [data-border='double']) {
+  border-color: color-mix(in srgb, var(--ink) 65%, transparent);
+}
+.lv:not([data-party]) .lv-idx,
+.lv:not([data-party])[data-edit] .lv-sq::before { color: inherit; opacity: 0.65; }
+
+/* The empty sixth cell of a five-pane window (keepSix). */
+.lv-spare {
+  position: absolute;
+  display: grid;
+  place-items: center;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--idle) 5%, var(--bg));
+  container-type: size;
+  pointer-events: none;
+}
+.lv[data-party] .lv-spare { border-radius: 16px; }
+.lv-spare-bob {
+  display: block;
+  width: 50cqmin;
+  height: 50cqmin;
+  animation: lv-bob 2.4s ease-in-out infinite;
+}
+.lv-spare-bob > svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  filter: drop-shadow(0 4px 6px rgb(0 0 0 / 0.5));
+}
+.lv-spare .pty-clawd-eyes { animation: lv-blink 4.5s steps(1) infinite; }
+@keyframes lv-bob {
+  0%, 100% { transform: translateY(4%); }
+  50% { transform: translateY(-6%); }
+}
+@keyframes lv-blink {
+  0%, 100% { transform: none; }
+  94% { transform: scaleY(0.5); }
+}
+
 .lv-sym {
   font-size: 50cqmin;
   line-height: 1;
@@ -178,6 +261,15 @@
 }
 .lv-sym[data-len='2'] { font-size: 36cqmin; }
 .lv-sym[data-len='3'] { font-size: 26cqmin; }
+
+.lv-icon {
+  display: block;
+  width: 62cqmin;
+  height: 62cqmin;
+  pointer-events: none;
+  filter: drop-shadow(0 2px 6px rgb(0 0 0 / 0.5));
+}
+.lv-icon > svg, .lv-icon > img { display: block; width: 100%; height: 100%; object-fit: contain; }
 
 .lv-idx {
   position: absolute;
@@ -256,6 +348,7 @@
 }
 .lv-ed-borders {
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
 }
 .lv-ed-border {
@@ -291,8 +384,15 @@
   height: 44px;
   border: 1px solid transparent;
   border-radius: 10px;
-  font-size: 22px;
-  line-height: 1;
+  padding: 4px;
+}
+.lv-ed-pick > svg, .lv-ed-pick > img { display: block; width: 100%; height: 100%; object-fit: contain; }
+.lv-ed-note {
+  align-self: center;
+  flex-shrink: 0;
+  padding-left: 6px;
+  font-size: 12px;
+  color: var(--text-faint);
 }
 .lv-ed-pick:active { background: var(--bg-elev-2); }
 .lv-ed-pick[aria-pressed='true'] {
@@ -300,6 +400,89 @@
   background: color-mix(in srgb, var(--accent) 16%, var(--bg));
 }
 
+/* Fancy borders: an overlay, so they also sit on top of the party art. */
+.lv-sq:is([data-border='neon'], [data-border='rainbow'], [data-border='ants'], [data-border='hazard'], [data-border='gold'], [data-border='pixel']) {
+  border-color: transparent;
+}
+.lv-fx {
+  position: absolute;
+  inset: -3px;
+  z-index: 3;
+  padding: 9px;
+  border-radius: inherit;
+  pointer-events: none;
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0);
+}
+.lv-fx[data-fx='neon'] {
+  padding: 0;
+  border: 3px solid #eaffff;
+  box-shadow: inset 0 0 6px 2px #18f0ff, inset 0 0 26px 4px #18f0ff;
+  -webkit-mask: none;
+  mask: none;
+  animation: lv-flicker 2.8s ease-in-out infinite;
+}
+:is(.lv-fx[data-fx='rainbow'], .lv-ed-border[data-border='rainbow'] span) {
+  background: conic-gradient(#ff3b3b, #ffe31f, #35ff6b, #1fd1ff, #7a5cff, #ff4fd8, #ff3b3b);
+}
+.lv-fx[data-fx='rainbow'] { animation: lv-hue 3s linear infinite; }
+:is(.lv-fx[data-fx='ants'], .lv-ed-border[data-border='ants'] span) {
+  background: repeating-linear-gradient(45deg, #fff 0 8px, #111 8px 16px) 0 0 / 22.6px 22.6px;
+}
+.lv-fx[data-fx='ants'] { animation: lv-march 0.8s linear infinite; }
+:is(.lv-fx[data-fx='hazard'], .lv-ed-border[data-border='hazard'] span) {
+  background: repeating-linear-gradient(-45deg, #ffd400 0 14px, #161616 14px 28px);
+}
+:is(.lv-fx[data-fx='gold'], .lv-ed-border[data-border='gold'] span) {
+  background: linear-gradient(135deg, #7a5200, #ffe68a, #b8860b, #fff3c4, #8a6100, #ffd75e, #7a5200);
+}
+.lv-fx[data-fx='gold'] { animation: lv-shine 2.4s ease-in-out infinite; }
+:is(.lv-fx[data-fx='pixel'], .lv-ed-border[data-border='pixel'] span) {
+  background: repeating-conic-gradient(#ff4fd8 0 25%, #35ff6b 0 50%) 0 0 / 14px 14px;
+}
+.lv-fx[data-fx='pixel'] { animation: lv-hue 2s steps(4, end) infinite; }
+/* The editor's samples: the same paint, as a ring. */
+.lv-ed-border:is([data-border='neon'], [data-border='rainbow'], [data-border='ants'], [data-border='hazard'], [data-border='gold'], [data-border='pixel']) span {
+  padding: 5px;
+  border: 0;
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0);
+}
+.lv-ed-border[data-border='neon'] span { background: #18f0ff; }
+@keyframes lv-hue { to { filter: hue-rotate(360deg); } }
+@keyframes lv-flicker { 50% { opacity: 0.6; } }
+@keyframes lv-march { to { background-position: 22.6px 0; } }
+@keyframes lv-shine { 50% { filter: brightness(1.45); } }
+
 @media (prefers-reduced-motion: reduce) {
+  .lv-fx, .lv-spare-bob, .lv-spare .pty-clawd-eyes { animation: none !important; }
   .lv-sq[data-tone='needs']::after { animation: none; opacity: 0.12; }
 }
+
+/* ---------- party style panel ---------- */
+
+.lv-style { max-height: 55%; overflow-y: auto; }
+.lv-style-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.lv-style-name { flex: 0 0 56px; font-weight: 600; font-size: 13px; color: var(--text-dim); }
+.lv-style-preview { flex: 0 0 40px; width: 40px; height: 40px; }
+.lv-style-preview > * { width: 100%; height: 100%; object-fit: contain; }
+.lv-style select {
+  flex: 1 1 130px;
+  min-width: 0;
+  height: 44px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg);
+  color: var(--text);
+  font: 500 14px var(--font-sans);
+}
+.lv-style .lv-btn { margin-left: auto; }
+

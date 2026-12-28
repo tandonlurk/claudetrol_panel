@@ -15,7 +15,7 @@
 //   --safe-top --safe-right --safe-bottom --safe-left   (env(safe-area-inset-*))
 //   --app-height  (visual viewport height in px, kept up to date by B1; fallback 100dvh)
 import type {
-  ClaudeMode, Cursor, EventMsg, Key, PaneId, PaneInfo, SettableMode,
+  ClaudeMode, Cursor, EventMsg, FilesErrorCode, FilesRequest, HostInfo, IncomingRequest, Key, PaneId, PaneInfo, SettableMode, Transfer,
 } from '@claudetrol/shared';
 
 // ---------- connection ----------
@@ -94,10 +94,32 @@ export interface Sent {
 
 // ---------- store ----------
 
+/** P16. File sharing, as far as the server pushes it. */
+export interface FilesState {
+  /** The server has file sharing on. */
+  on: boolean;
+  /** Running and recent transfers, newest first. */
+  transfers: readonly Transfer[];
+  /** Nearby devices asking to send something. */
+  requests: readonly IncomingRequest[];
+}
+
+/** What a failed `files()` rejects with. */
+export class FilesFailure extends Error {
+  readonly code: FilesErrorCode;
+  constructor(code: FilesErrorCode, message: string) {
+    super(message);
+    this.code = code;
+  }
+}
+
 export interface StoreState {
   conn: ConnState;
   /** Full list in server order, replaced on every hello/panes. */
   panes: PaneInfo[];
+  /** P15. The Macs behind the pane list, this one first; empty with a server that has no peers. */
+  hosts: HostInfo[];
+  files: FilesState;
   screens: Readonly<Record<PaneId, PaneScreen>>;
   history: Readonly<Record<PaneId, PaneHistory>>;
   /** Most recent ~100 acks by id. */
@@ -115,6 +137,8 @@ export interface Commands {
   /** Ask for up to `lines` lines of scrollback (max 5000). Result lands in state.history[pane]. */
   requestHistory(pane: PaneId, lines: number): Sent;
   clearHistory(pane: PaneId): void;
+  /** P16. Asks the server about files; rejects with a FilesFailure. The result type goes with the op (protocol.ts). */
+  files<T>(req: FilesRequest): Promise<T>;
   /** Skip the backoff wait and reconnect now. While signed out or rate-limited: check the session once. */
   reconnectNow(): void;
   /** POST /api/logout (P3). On success, or if the session had already ended, the store goes to 'unauthorized'. */
@@ -154,6 +178,11 @@ export interface Store extends Commands {
 
 // ---------- routing (hash based, so ?mock=1 in location.search survives) ----------
 // Dashboard: '' or '#/'.  Focused pane: '#/p/<encodeURIComponent(paneId)>'.  B2 owns the router.
+
+// Files (P16): '#/files/<host>/<path>', both encoded.
+
+export const filesHref = (host?: string, path = ''): string =>
+  `#/files${host ? `/${encodeURIComponent(host)}${path ? `/${encodeURIComponent(path)}` : ''}` : ''}`;
 
 export const paneHref = (id: PaneId): string => `#/p/${encodeURIComponent(id)}`;
 

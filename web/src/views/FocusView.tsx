@@ -2,7 +2,9 @@ import { memo, useEffect, useRef, useState } from 'react';
 import type { ReactNode, TouchEvent as ReactTouchEvent } from 'react';
 import type { PaneId, PaneInfo } from '@claudetrol/shared';
 import { PaneControls } from '../controls';
-import { useConn, usePanes } from '../data';
+import { useConn, useHosts, usePanes } from '../data';
+import { paneTarget } from '../lib/hosts';
+import { decorFor, usePaneDecor } from '../lib/decor';
 import { displayTitle, needsInput } from '../lib/panes';
 import { ModeChip, StatusDot, StatusPill } from './PaneBadges';
 import { PaneTerminal } from './PaneTerminal';
@@ -60,9 +62,34 @@ export function FocusView({ activeId, tileIds }: FocusViewProps) {
           </svg>
         </button>
         <TabStrip panes={panes} activeId={activeId} tileIds={tileIds} />
+        <PaneArrows panes={panes} activeId={activeId} />
       </div>
       <div className="focus-body">{body}</div>
       {active && <PaneControls paneId={activeId} />}
+    </div>
+  );
+}
+
+// ---------------- previous / next pane ----------------
+
+/** Arrows that step through the panes in tab order, past the last one back to the first. */
+function PaneArrows({ panes, activeId }: { panes: PaneInfo[]; activeId: PaneId }) {
+  const idx = panes.findIndex((p) => p.id === activeId);
+  if (panes.length < 2 || idx < 0) return null;
+  const step = (d: number) => switchPane(panes[(idx + d + panes.length) % panes.length]!.id);
+  return (
+    <div className="focus-arrows" role="group" aria-label="Switch pane">
+      <button type="button" className="focus-arrow" aria-label="Previous pane" onClick={() => step(-1)}>
+        <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden>
+          <path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      </button>
+      <span className="focus-count" aria-hidden>{idx + 1}/{panes.length}</span>
+      <button type="button" className="focus-arrow" aria-label="Next pane" onClick={() => step(1)}>
+        <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden>
+          <path d="M9 5l7 7-7 7" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      </button>
     </div>
   );
 }
@@ -72,6 +99,7 @@ export function FocusView({ activeId, tileIds }: FocusViewProps) {
 function TabStrip({ panes, activeId, tileIds }: { panes: PaneInfo[]; activeId: PaneId; tileIds: PaneId[] }) {
   const ref = useRef<HTMLDivElement>(null);
   const first = useRef(true);
+  const [decors] = usePaneDecor();
 
   // Keep the active tab in view (centered when possible).
   useEffect(() => {
@@ -87,14 +115,21 @@ function TabStrip({ panes, activeId, tileIds }: { panes: PaneInfo[]; activeId: P
   return (
     <div className="tabs" ref={ref} role="tablist" aria-label="Panes">
       {panes.map((p) => (
-        <Tab key={p.id} pane={p} active={p.id === activeId} shown={tileIds.length > 1 && tileIds.includes(p.id)} />
+        <Tab
+          key={p.id}
+          pane={p}
+          symbol={decorFor(decors, p)?.symbol}
+          active={p.id === activeId}
+          shown={tileIds.length > 1 && tileIds.includes(p.id)}
+        />
       ))}
     </div>
   );
 }
 
 const Tab = memo(
-  function Tab({ pane, active, shown }: { pane: PaneInfo; active: boolean; shown: boolean }) {
+  function Tab({ pane, symbol, active, shown }: { pane: PaneInfo; symbol?: string; active: boolean; shown: boolean }) {
+    const hosts = useHosts();
     return (
       <button
         type="button"
@@ -108,9 +143,10 @@ const Tab = memo(
       >
         <span className="tab-chip">
           <StatusDot pane={pane} />
+          {symbol && <span className="tab-sym">{symbol}</span>}
           <span className="tab-title">{displayTitle(pane)}</span>
           {/* Titles are the program's to set; the target says which pane this really is. */}
-          {active && <span className="tab-target">{pane.target}</span>}
+          {active && <span className="tab-target">{paneTarget(pane, hosts)}</span>}
         </span>
       </button>
     );
@@ -118,9 +154,11 @@ const Tab = memo(
   (a, b) =>
     a.active === b.active &&
     a.shown === b.shown &&
+    a.symbol === b.symbol &&
     (a.pane === b.pane ||
       (a.pane.title === b.pane.title &&
         a.pane.target === b.pane.target &&
+        a.pane.host === b.pane.host &&
         a.pane.cwd === b.pane.cwd &&
         a.pane.kind === b.pane.kind &&
         a.pane.command === b.pane.command &&
@@ -249,18 +287,20 @@ function SwipeArea({ panes, activeId, children }: { panes: PaneInfo[]; activeId:
 
 function TileGrid({ panes, tileIds, activeId }: { panes: PaneInfo[]; tileIds: PaneId[]; activeId: PaneId }) {
   const byId = new Map(panes.map((p) => [p.id, p]));
+  const [decors] = usePaneDecor();
   return (
     <div className="tiles" data-count={tileIds.length}>
       {tileIds.map((id) => {
         const p = byId.get(id);
-        return p ? <Tile key={id} pane={p} active={id === activeId} /> : null;
+        return p ? <Tile key={id} pane={p} symbol={decorFor(decors, p)?.symbol} active={id === activeId} /> : null;
       })}
     </div>
   );
 }
 
 const Tile = memo(
-  function Tile({ pane, active }: { pane: PaneInfo; active: boolean }) {
+  function Tile({ pane, symbol, active }: { pane: PaneInfo; symbol?: string; active: boolean }) {
+    const hosts = useHosts();
     return (
       <section
         className={active ? 'tile is-active' : 'tile'}
@@ -269,8 +309,9 @@ const Tile = memo(
         onClick={active ? undefined : () => switchPane(pane.id)}
       >
         <header className="tile-head">
+          {symbol && <span className="tile-sym">{symbol}</span>}
           <span className="tile-title">{displayTitle(pane)}</span>
-          <span className="tile-target">{pane.target}</span>
+          <span className="tile-target">{paneTarget(pane, hosts)}</span>
           <span className="tile-badges">
             <ModeChip pane={pane} />
             <StatusPill pane={pane} />
@@ -282,10 +323,12 @@ const Tile = memo(
   },
   (a, b) =>
     a.active === b.active &&
+    a.symbol === b.symbol &&
     (a.pane === b.pane ||
       (a.pane.id === b.pane.id &&
         a.pane.title === b.pane.title &&
         a.pane.target === b.pane.target &&
+        a.pane.host === b.pane.host &&
         a.pane.cwd === b.pane.cwd &&
         a.pane.kind === b.pane.kind &&
         a.pane.command === b.pane.command &&

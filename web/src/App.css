@@ -25,4 +25,11 @@
 
 /* While the banner shows, it owns the top safe-area inset. */
 .view-root[data-banner] .dash-head { padding-top: 12px; }
+.view-root[data-banner] .fl-head { padding-top: 6px; }
 .view-root[data-banner] .focus-top { padding-top: 0; }
+
+/* An incoming request (P16) must stay tappable: toasts go below it instead of over its buttons. */
+.view-banner:has(> .fl-asks) { position: relative; }
+.view-banner:has(> .fl-asks) > .ctl-toasts { position: absolute; top: calc(100% + 8px); }
+/* Something above it already owns the top safe-area inset. */
+.view-banner > :is(.ctl-mock-strip, .ctl-banner, .hn) ~ .fl-asks > .fl-ask { padding-top: 12px; }

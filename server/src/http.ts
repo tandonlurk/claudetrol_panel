@@ -5,10 +5,14 @@ import { chmod, realpath, rm, stat } from 'node:fs/promises';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import net, { type AddressInfo } from 'node:net';
 import path from 'node:path';
-import { PROTOCOL_VERSION, WS_PATH, type SessionInfo } from '@claudetrol/shared';
+import { pipeline } from 'node:stream';
+import { PROTOCOL_VERSION, WS_PATH, type MemeList, type SessionInfo } from '@claudetrol/shared';
 import { isLoopbackAddress, safeEqual } from './auth';
 import { MAX_SOCKET_PATH } from './config';
+import { describeError } from './files/errors';
+import { parseAgentRequest } from './files/parse';
 import { createHostPolicy } from './hosts';
+import { defaultMemesDir, findMeme, scanMemes } from './memes';
 import type { ServerDeps } from './types';
 import { attachWebSocket, originAllowed, type WebSocketOptions } from './ws';
 
@@ -59,6 +63,9 @@ const CONTENT_TYPES: Record<string, string> = {
   '.webp': 'image/webp',
   '.avif': 'image/avif',
   '.ico': 'image/x-icon',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.m4a': 'audio/mp4',
   '.woff': 'font/woff',
   '.woff2': 'font/woff2',
   '.ttf': 'font/ttf',
@@ -189,6 +196,7 @@ export function createServer(deps: ServerDeps, opts: ServerOptions = {}): Claude
   const hosts = deps.hosts ?? createHostPolicy({ bindHost: '127.0.0.1' });
   const staticRoot = path.resolve(deps.staticDir);
   let realRoot: string | undefined;
+  const memesDir = deps.memesDir ?? defaultMemesDir();
 
   const server = http.createServer((req, res) => {
     handle(req, res).catch((err: unknown) => {
@@ -244,24 +252,18 @@ export function createServer(deps: ServerDeps, opts: ServerOptions = {}): Claude
     }
     if (p === '/api/session') {
       if (method !== 'GET') return methodNotAllowed(res, 'GET');
-      if (!auth.isAuthed(req.headers.cookie, req.headers.host)) {
-        // A wrong cookie is a failed attempt; no cookie at all is just "not signed in" (F5). The wrong one is
-        // cleared, so the browser stops sending it and later checks don't count (F16).
-        if (auth.hasCookie(req.headers.cookie)) {
-          const clear = { 'Set-Cookie': auth.clearCookie(requestIsSecure(req)) };
-          const ip = auth.clientIp(req.headers, req.socket.remoteAddress);
-          if (auth.isRateLimited(ip)) return tooManyAttempts(res, clear);
-          auth.recordFailure(ip);
-          return sendJson(res, 401, { ok: false, error: 'unauthorized' }, clear);
-        }
-        return sendJson(res, 401, { ok: false, error: 'unauthorized' });
-      }
+      if (!requireSession(req, res)) return;
       const info: SessionInfo = { ok: true, serverVersion, protocol: PROTOCOL_VERSION };
       return sendJson(res, 200, info);
     }
     if (p === '/api/logout') {
       if (method !== 'POST') return methodNotAllowed(res, 'POST');
       return handleLogout(req, res);
+    }
+    if (p === '/api/memes' || p.startsWith('/api/memes/')) {
+      if (method !== 'GET' && method !== 'HEAD') return methodNotAllowed(res, 'GET, HEAD');
+      if (!requireSession(req, res)) return;
+      return serveMemes(req, res, p);
     }
     if (p === '/api' || p.startsWith('/api/') || p.startsWith('/auth/')) {
       return sendJson(res, 404, { ok: false, error: 'not found' });
@@ -271,6 +273,43 @@ export function createServer(deps: ServerDeps, opts: ServerOptions = {}): Claude
     }
     if (method !== 'GET' && method !== 'HEAD') return methodNotAllowed(res, 'GET, HEAD');
     return serveStatic(req, res, p);
+  }
+
+  /**
+   * The signed-in check shared by every /api route that needs one, so none of them is an unlimited way to
+   * guess cookies. False once it has answered 401 or 429.
+   */
+  function requireSession(req: IncomingMessage, res: ServerResponse): boolean {
+    if (auth.isAuthed(req.headers.cookie, req.headers.host)) return true;
+    // A wrong cookie is a failed attempt; no cookie at all is just "not signed in" (F5). The wrong one is
+    // cleared, so the browser stops sending it and later checks don't count (F16).
+    if (auth.hasCookie(req.headers.cookie)) {
+      const clear = { 'Set-Cookie': auth.clearCookie(requestIsSecure(req)) };
+      const ip = auth.clientIp(req.headers, req.socket.remoteAddress);
+      if (auth.isRateLimited(ip)) tooManyAttempts(res, clear);
+      else {
+        auth.recordFailure(ip);
+        sendJson(res, 401, { ok: false, error: 'unauthorized' }, clear);
+      }
+    } else sendJson(res, 401, { ok: false, error: 'unauthorized' });
+    return false;
+  }
+
+  /** P12: the meme list, or one file from the meme folder. The caller has checked the session. */
+  async function serveMemes(req: IncomingMessage, res: ServerResponse, pathname: string): Promise<void> {
+    if (pathname === '/api/memes') {
+      const list: MemeList = { ok: true, files: (await scanMemes(memesDir)).files };
+      return sendJson(res, 200, list);
+    }
+    let name: string;
+    try {
+      name = decodeURIComponent(pathname.slice('/api/memes/'.length));
+    } catch {
+      return sendText(res, 400, 'Bad Request');
+    }
+    const meme = await findMeme(memesDir, name);
+    if (!meme) return sendJson(res, 404, { ok: false, error: 'not found' });
+    sendFile(req, res, meme.file, meme.st, 'private, no-cache');
   }
 
   function tooManyAttempts(res: ServerResponse, headers: Record<string, string> = {}): void {
@@ -327,7 +366,7 @@ export function createServer(deps: ServerDeps, opts: ServerOptions = {}): Claude
       req.resume();
       return sendText(res, 400, 'Bad Request');
     }
-    if (p !== '/api/hook') {
+    if (p !== '/api/hook' && p !== '/api/files') {
       req.resume();
       return sendJson(res, 404, { ok: false, error: 'not found' });
     }
@@ -342,6 +381,7 @@ export function createServer(deps: ServerDeps, opts: ServerOptions = {}): Claude
       req.resume();
       return sendJson(res, 403, { ok: false, error: 'bad hook secret' });
     }
+    if (p === '/api/files') return handleAgentFiles(req, res);
     const body = await readBody(req, HOOK_BODY_LIMIT);
     if (!body.ok) {
       if (body.tooLarge) return sendJson(res, 413, { ok: false, error: 'payload too large' });
@@ -352,6 +392,23 @@ export function createServer(deps: ServerDeps, opts: ServerOptions = {}): Claude
     store.applyHook(result.event);
     res.writeHead(204);
     res.end();
+  }
+
+  /** P16: file requests from agents on this Mac. The caller has checked the secret. */
+  async function handleAgentFiles(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const body = await readBody(req, 64 * 1024);
+    if (!body.ok) return sendJson(res, 400, { ok: false, code: 'bad_request', error: 'bad request body' });
+    if (!deps.files) return sendJson(res, 200, { ok: false, code: 'off', error: 'file sharing is off on this Mac' });
+    let parsed;
+    try {
+      parsed = parseAgentRequest(JSON.parse(body.body));
+    } catch { /* not JSON */ }
+    if (!parsed) return sendJson(res, 400, { ok: false, code: 'bad_request', error: 'invalid request' });
+    try {
+      return sendJson(res, 200, { ok: true, result: await deps.files.handleAgent(parsed) });
+    } catch (err) {
+      return sendJson(res, 200, { ok: false, ...describeError(err) });
+    }
   }
 
   async function serveStatic(req: IncomingMessage, res: ServerResponse, pathname: string): Promise<void> {
@@ -404,13 +461,13 @@ export function createServer(deps: ServerDeps, opts: ServerOptions = {}): Claude
       'Cache-Control': cache,
       'Last-Modified': st.mtime.toUTCString(),
     });
-    if (req.method === 'HEAD') {
+    if (req.method === 'HEAD' || st.size === 0) {
       res.end();
       return;
     }
-    const stream = createReadStream(file);
-    stream.on('error', () => res.destroy());
-    stream.pipe(res);
+    // No further than the Content-Length, even if the file grows while it's being sent.
+    // pipeline, not pipe: a client that goes away mid-download would otherwise leave the file open.
+    pipeline(createReadStream(file, { end: st.size - 1 }), res, () => {});
   }
 
   return {

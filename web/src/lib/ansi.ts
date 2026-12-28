@@ -1,5 +1,6 @@
 // ANSI helpers for tmux `capture-pane -e -J` output. Pure; no DOM.
 import { AnsiUp } from 'ansi_up';
+import { stripBidi } from './bidi';
 
 // CSI (incl. SGR), OSC (BEL or ST terminated) and other two-byte escapes.
 const ANSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[@-Z\\-_]/g;
@@ -106,7 +107,8 @@ export function renderAnsiLines(lines: readonly string[]): RenderedLine[] {
   au.ansi_to_html('\x1b[0m');
   const out: RenderedLine[] = new Array(lines.length);
   for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
+    // Bidi controls first (F28): removing one afterwards could join up a new OSC 8 introducer.
+    const line = stripBidi(lines[i]);
     const html = au.ansi_to_html(stripHyperlinks(line));
     const plain = stripAnsi(line);
     const rule = ruleStyle(plain);

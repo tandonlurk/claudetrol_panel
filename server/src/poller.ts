@@ -4,7 +4,7 @@ import { EventEmitter } from 'node:events';
 import { hostname } from 'node:os';
 import { basename } from 'node:path';
 import type { PaneEventKind } from '@claudetrol/shared';
-import { detectKind, parseStatus, stripAnsi, titleLooksLikeClaude } from './status.js';
+import { detectKind, agentBusy, isOtherAgent, otherAgent, parseStatus, stripAnsi, titleLooksLikeClaude } from './status.js';
 import type {
   ClaudeMode, ClaudeState, HookEvent, PaneEvent, PaneId, PaneInfo, PaneKind, PaneStore, PaneStoreOptions,
   RawPane, ScreenSnapshot, ScreenStatus, TmuxClient,
@@ -32,6 +32,8 @@ interface PaneRec {
   state?: ClaudeState;          // last merged state, for transition events
   inFlight?: Promise<ScreenSnapshot | undefined>;
   lastPollAt: number;           // start time of the last capture
+  busy?: boolean;               // P13: codex/agy turn running
+  idleSeen?: boolean;           // P13: one idle capture since busy
   confirmTimer?: NodeJS.Timeout;
 }
 
@@ -144,7 +146,8 @@ class PaneStoreImpl extends EventEmitter implements PaneStore {
       if (c.live.has(id)) rate = Math.min(rate, this.iv.live);
       else if (c.preview.has(id)) rate = Math.min(rate, this.iv.preview);
     }
-    if (rate === Infinity && (this.kindOf(rec) === 'claude' || titleLooksLikeClaude(rec.raw.title))) {
+    const claudeTitle = titleLooksLikeClaude(rec.raw.title) && !isOtherAgent(rec.raw.command);
+    if (rate === Infinity && (this.kindOf(rec) === 'claude' || claudeTitle || otherAgent(rec.raw.command))) {
       rate = this.iv.background;
     }
     return rate;
@@ -200,6 +203,7 @@ class PaneStoreImpl extends EventEmitter implements PaneStore {
       rec.snapshot = { pane: id, seq: rec.seq, lines };
       this.emit('screen', rec.snapshot);
     }
+    this.acceptBusy(rec, lines);
     this.acceptStatus(rec, rec.parsed, startedAt);
     return rec.snapshot;
   }
@@ -244,6 +248,22 @@ class PaneStoreImpl extends EventEmitter implements PaneStore {
     this.emitPanesIfChanged();
   }
 
+  /** P13. Busy shows at once; idle needs a second capture, so a half-drawn frame can't end the turn. */
+  private acceptBusy(rec: PaneRec, lines: string[]): void {
+    const agent = otherAgent(rec.raw.command);
+    if (!agent) {
+      rec.busy = rec.idleSeen = undefined;
+    } else if (agentBusy(agent, lines.map(stripAnsi))) {
+      rec.busy = true;
+      rec.idleSeen = false;
+    } else if (rec.busy && !rec.idleSeen) {
+      rec.idleSeen = true;
+      this.scheduleConfirm(rec);
+    } else {
+      rec.busy = false;
+    }
+  }
+
   private scheduleConfirm(rec: PaneRec): void {
     if (rec.confirmTimer || this.stopped) return;
     rec.confirmTimer = setTimeout(() => {
@@ -255,6 +275,8 @@ class PaneStoreImpl extends EventEmitter implements PaneStore {
   // ---------- status merge ----------
 
   private kindOf(rec: PaneRec): PaneKind {
+    // Keys go to the foreground program. A Claude it started (hooks) or text on its screen doesn't change that.
+    if (isOtherAgent(rec.raw.command)) return rec.baseKind;
     if (rec.baseKind === 'claude') return 'claude';
     if (this.hooks.get(rec.raw.id)?.active) return 'claude';
     if (rec.status?.looksLikeClaude) return 'claude';
@@ -432,16 +454,24 @@ class PaneStoreImpl extends EventEmitter implements PaneStore {
       cols: r.cols,
       rows: r.rows,
       active: r.active,
-      left: r.left,
-      top: r.top,
+      // In a zoomed window one pane covers the others, whose positions are still those of the hidden layout, so
+      // the rectangles would overlap. Without positions the web app draws the window's panes as a grid (F36).
+      ...(r.zoomed ? {} : { left: r.left, top: r.top }),
       windowActive: r.windowActive,
     };
+    const other = otherAgent(r.command);
+    if (other) {
+      info.agent = other;
+      info.busy = rec.busy ?? false;
+    }
     if (kind === 'claude') {
       const h = this.hooks.get(r.id);
       const state = this.mergedState(rec);
       info.claude = { state, mode: this.mergedMode(rec) };
-      // Hooks can say a turn is active while the screen still shows the last turn's alert.
-      if (state !== 'working' && rec.status?.alert) info.claude.alert = rec.status.alert;
+      // The screen's alert only goes out with the state it was read with (idle, or needs_input on the limit
+      // dialog). Hooks can say a turn is active, or that a permission prompt is open, while the screen still
+      // shows the last turn's alert; then it is stale, and a prompt must not look like an error (F30).
+      if (rec.status?.alert && state === rec.status.state) info.claude.alert = rec.status.alert;
       if (h?.active && h.sessionId) info.claude.sessionId = h.sessionId;
       if (h?.lastEventAt !== undefined) info.claude.lastEventAt = h.lastEventAt;
     }

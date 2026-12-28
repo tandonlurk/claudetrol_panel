@@ -13,8 +13,9 @@
 //   tunnel.ts  (A2) startTunnel(port: number): Promise<{ url: string; stop(): void }>
 import type { EventEmitter } from 'node:events';
 import type {
-  ClaudeAlert, ClaudeMode, ClaudeState, Cursor, Key, PaneEventKind, PaneId, PaneInfo, PaneKind, SettableMode,
+  ClaudeAlert, ClaudeMode, ClaudeState, Cursor, HostInfo, Key, PaneEventKind, PaneId, PaneInfo, PaneKind, SettableMode,
 } from '@claudetrol/shared';
+import type { FilesService } from './files/service';
 import type { HostPolicy } from './hosts';
 
 // ---------- tmux (A1) ----------
@@ -40,6 +41,7 @@ export interface RawPane {
   left: number;        // #{pane_left}
   top: number;         // #{pane_top}
   windowActive: boolean; // #{window_active}
+  zoomed: boolean;     // #{window_zoomed_flag}: true for every pane of a zoomed window
 }
 
 export interface CaptureOptions {
@@ -124,7 +126,7 @@ export interface PaneEvent {
 /**
  * Status merge rules (A1 implements in applyHook + the poller):
  *  - kind: 'claude' if detectKind(raw) says so, OR any hook event has arrived for that pane
- *    (until SessionEnd), OR the screen looksLikeClaude.
+ *    (until SessionEnd), OR the screen looksLikeClaude. Never while another agent (Codex) is the foreground command.
  *  - state: if the screen says 'working' or 'needs_input' -> use the screen.
  *    Otherwise a Notification hook whose message mentions permission/approval -> 'needs_input' until the
  *    next UserPromptSubmit/Stop hook or a screen change to working. UserPromptSubmit -> 'working' until Stop.
@@ -146,6 +148,8 @@ export interface PaneStore extends EventEmitter {
   refresh(pane: PaneId): Promise<ScreenSnapshot | undefined>;
   applyHook(ev: HookEvent): void;
   hasPane(pane: PaneId): boolean;
+  /** P15. Present only with peers: the Macs behind the pane list. Sent with every `panes` message. */
+  getHosts?(): HostInfo[];
   // events: 'panes' (PaneInfo[]), 'screen' (ScreenSnapshot), 'event' (PaneEvent)
 }
 
@@ -263,6 +267,10 @@ export interface ServerDeps {
   serverVersion: string;
   /** Host header allow-list (F10). Default: loopback names only. */
   hosts?: HostPolicy;
+  /** The folder behind /api/memes (P12). Default: <repo root>/memes, or CLAUDETROL_MEMES_DIR. */
+  memesDir?: string;
+  /** P16. Absent when file sharing is off. */
+  files?: FilesService;
 }
 
 export type { ClaudeMode, ClaudeState, Key, PaneId, PaneInfo, PaneKind, SettableMode };

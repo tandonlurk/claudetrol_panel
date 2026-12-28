@@ -8,6 +8,8 @@ export interface HostPolicy {
   allows(hostHeader: string | undefined): boolean;
   /** Allow one more exact hostname, e.g. the quick tunnel's `xyz.trycloudflare.com` once it's known. */
   addHost(hostname: string): void;
+  /** Stop allowing an added hostname (a dead tunnel's). Loopback names and the bind address stay. */
+  removeHost(hostname: string): void;
 }
 
 export interface HostPolicyOptions {
@@ -51,7 +53,8 @@ function normalize(name: string): string {
 }
 
 export function createHostPolicy(opts: HostPolicyOptions): HostPolicy {
-  const allowed = new Set(LOOPBACK_NAMES);
+  const allowed = new Set(LOOPBACK_NAMES); // this server's own names, for as long as it runs
+  const added = new Set<string>();
   const bind = normalize(opts.bindHost);
   const wildcard = WILDCARDS.has(opts.bindHost.trim()) || WILDCARDS.has(bind);
   if (!wildcard && bind) allowed.add(bind);
@@ -64,18 +67,21 @@ export function createHostPolicy(opts: HostPolicyOptions): HostPolicy {
       allowed.add(name.endsWith('.local') ? name : `${name}.local`);
     }
   }
-  for (const h of opts.extraHosts ?? []) allowed.add(normalize(h));
+  for (const h of opts.extraHosts ?? []) added.add(normalize(h));
 
   return {
     allows(hostHeader) {
       const h = hostOf(hostHeader);
       if (h === undefined) return false;
-      if (allowed.has(h)) return true;
+      if (allowed.has(h) || added.has(h)) return true;
       return wildcard && isIP(h) !== 0;
     },
     addHost(name) {
       const n = normalize(name);
-      if (n) allowed.add(n);
+      if (n) added.add(n);
+    },
+    removeHost(name) {
+      added.delete(normalize(name));
     },
   };
 }

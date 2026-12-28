@@ -26,7 +26,7 @@ export function configDir(): string {
  * Write `data` to `file` as a fresh 0600 file: a new temp file in the same dir, then a rename over `file`.
  * Rewriting in place would leave the data, for a moment, under whatever mode an existing file had.
  */
-function writePrivateFile(file: string, data: string): void {
+export function writePrivateFile(file: string, data: string): void {
   const tmp = `${file}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`;
   try {
     writeFileSync(tmp, data, { mode: 0o600, flag: 'wx' });
@@ -88,3 +88,161 @@ export function hookSocketPath(tmuxSocket = 'default', dir = configDir()): strin
 
 /** Longest Unix socket path (sun_path is 104 bytes on macOS, 108 on Linux, including the NUL). */
 export const MAX_SOCKET_PATH = 103;
+
+// ---------- peers (P15): other Macs whose panes this server lists ----------
+
+export interface PeerConfig {
+  /** Short label, also the pane-id prefix: `air:%3`. */
+  name: string;
+  /** Where that Mac's Claudetrol server listens, e.g. `http://air.local:7777`. Origin only. */
+  url: string;
+  /** That server's access token (its `<config dir>/token`). */
+  token: string;
+  /** P16: that Mac may browse and fetch this Mac's files over the connection this server opens to it. */
+  share?: boolean;
+}
+
+export interface PeersFile {
+  /** What to call this Mac in the panes list. Default: its hostname. */
+  name?: string;
+  peers: PeerConfig[];
+}
+
+export const PEER_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+
+/** `http(s)://host[:port]` as an origin, or undefined for anything else (credentials, paths and queries are dropped). */
+export function normalizePeerUrl(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  try {
+    const u = new URL(raw.trim());
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return undefined;
+    if (!u.hostname) return undefined;
+    return u.origin;
+  } catch {
+    return undefined;
+  }
+}
+
+const peersFile = () => join(configDirPath(), 'peers.json');
+
+/**
+ * Reads `<config dir>/peers.json`. Bad entries are skipped and described in `problems` (never thrown), so one
+ * typo can't stop the server. A missing file means no peers.
+ */
+export function readPeers(): { file: PeersFile; problems: string[] } {
+  const problems: string[] = [];
+  const out: PeersFile = { peers: [] };
+  let raw: string;
+  try {
+    raw = readFileSync(peersFile(), 'utf8');
+  } catch {
+    return { file: out, problems };
+  }
+  let data: unknown;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    return { file: out, problems: ['peers.json is not valid JSON'] };
+  }
+  if (typeof data !== 'object' || data === null || Array.isArray(data)) {
+    return { file: out, problems: ['peers.json must be an object'] };
+  }
+  const d = data as Record<string, unknown>;
+  if (typeof d.name === 'string' && d.name.trim()) out.name = d.name.trim().slice(0, 32);
+  const seen = new Set<string>();
+  for (const p of Array.isArray(d.peers) ? d.peers : []) {
+    const e = (p ?? {}) as Record<string, unknown>;
+    const name = typeof e.name === 'string' ? e.name.toLowerCase() : '';
+    const url = normalizePeerUrl(e.url);
+    const token = typeof e.token === 'string' ? e.token.trim() : '';
+    if (!PEER_NAME_RE.test(name)) problems.push(`peer ${JSON.stringify(e.name)}: name must be a-z, 0-9, - or _ (max 32)`);
+    else if (!url) problems.push(`peer ${name}: url must be http:// or https://`);
+    else if (!/^[0-9a-f]{64}$/.test(token)) problems.push(`peer ${name}: token must be the 64 hex characters from that Mac's token file`);
+    else if (seen.has(name)) problems.push(`peer ${name}: listed twice`);
+    else {
+      seen.add(name);
+      out.peers.push({ name, url, token, ...(e.share === true ? { share: true } : {}) });
+    }
+  }
+  return { file: out, problems };
+}
+
+/** Adds or replaces a peer in `peers.json` (mode 0600). */
+export function savePeer(peer: PeerConfig): void {
+  const { file } = readPeers();
+  const peers = file.peers.filter((p) => p.name !== peer.name);
+  peers.push(peer);
+  configDir();
+  writePrivateFile(peersFile(), JSON.stringify({ ...(file.name ? { name: file.name } : {}), peers }, null, 2) + '\n');
+}
+
+export function removePeer(name: string): boolean {
+  const { file } = readPeers();
+  const peers = file.peers.filter((p) => p.name !== name);
+  if (peers.length === file.peers.length) return false;
+  configDir();
+  writePrivateFile(peersFile(), JSON.stringify({ ...(file.name ? { name: file.name } : {}), peers }, null, 2) + '\n');
+  return true;
+}
+
+// ---------- files (P16) ----------
+
+export interface TrustedDevice {
+  /** SHA-256 of the device's certificate, uppercase hex. */
+  fingerprint: string;
+  name: string;
+}
+
+export interface FilesConfig {
+  enabled: boolean;
+  /** Most bytes the received-files folder may hold. */
+  maxInboxBytes: number;
+  /** Bytes a transfer must leave free on the disk. */
+  keepFreeBytes: number;
+  /** LocalSend's port. If it's taken, the next free one is used. */
+  port: number;
+  /** LocalSend devices whose files are accepted without asking. */
+  trusted: TrustedDevice[];
+}
+
+export const GB = 1_000_000_000;
+export const DEFAULT_FILES_CONFIG: FilesConfig = {
+  enabled: false, maxInboxBytes: 20 * GB, keepFreeBytes: 10 * GB, port: 53317, trusted: [],
+};
+export const FINGERPRINT_RE = /^[0-9A-F]{64}$/;
+
+const filesFile = () => join(configDirPath(), 'files.json');
+
+/** `<config dir>/files.json`. Missing means off; a bad value falls back to its default. */
+export function readFilesConfig(): FilesConfig {
+  let d: Record<string, unknown>;
+  try {
+    const v: unknown = JSON.parse(readFileSync(filesFile(), 'utf8'));
+    if (typeof v !== 'object' || v === null) return { ...DEFAULT_FILES_CONFIG };
+    d = v as Record<string, unknown>;
+  } catch {
+    return { ...DEFAULT_FILES_CONFIG };
+  }
+  const bytes = (v: unknown, dflt: number): number => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : dflt);
+  const trusted: TrustedDevice[] = [];
+  for (const t of Array.isArray(d.trusted) ? d.trusted : []) {
+    const e = (t ?? {}) as Record<string, unknown>;
+    if (typeof e.fingerprint === 'string' && FINGERPRINT_RE.test(e.fingerprint)) {
+      trusted.push({ fingerprint: e.fingerprint, name: typeof e.name === 'string' ? e.name.slice(0, 64) : 'device' });
+    }
+  }
+  return {
+    enabled: d.enabled === true,
+    maxInboxBytes: bytes(d.maxInboxBytes, DEFAULT_FILES_CONFIG.maxInboxBytes),
+    keepFreeBytes: bytes(d.keepFreeBytes, DEFAULT_FILES_CONFIG.keepFreeBytes),
+    port: Number.isInteger(d.port) && (d.port as number) >= 0 && (d.port as number) < 65536 ? (d.port as number) : DEFAULT_FILES_CONFIG.port,
+    trusted,
+  };
+}
+
+export function saveFilesConfig(patch: Partial<FilesConfig>): FilesConfig {
+  const next = { ...readFilesConfig(), ...patch };
+  configDir();
+  writePrivateFile(filesFile(), JSON.stringify(next, null, 2) + '\n');
+  return next;
+}

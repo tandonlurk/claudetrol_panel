@@ -5,6 +5,7 @@ import type { PaneId, PaneKind } from '@claudetrol/shared';
 import type { AckEntry } from '../contracts';
 import { commands, store } from '../data';
 import { composerKey, sendGuard } from './guards';
+import { registerInserter, spliceAt } from './insert';
 import { describeAckError, formatBytes, keepFocus, useRerenderAt, utf8Length } from './util';
 
 const ERROR_MS = 5000;
@@ -117,6 +118,24 @@ export function Composer({ paneId, kind, enabled }: ComposerProps): JSX.Element 
     el.style.height = `${el.scrollHeight + el.offsetHeight - el.clientHeight}px`;
   }, []);
   useLayoutEffect(grow, [text, grow]);
+  // Snippet row: insert at the caret (or replace the selection), then put the caret after it.
+  const caret = useRef<number | undefined>(undefined);
+  useEffect(() => registerInserter(paneId, (ins) => {
+    const el = ref.current;
+    const cur = el?.value ?? drafts.get(paneId) ?? '';
+    const r = spliceAt(cur, el?.selectionStart ?? cur.length, el?.selectionEnd ?? cur.length, ins);
+    caret.current = r.caret;
+    setText(r.text);
+    saveDraft(paneId, r.text);
+    setError(undefined);
+    setArmed(undefined);
+    el?.focus();
+  }), [paneId]);
+  useLayoutEffect(() => {
+    if (caret.current === undefined) return;
+    ref.current?.setSelectionRange(caret.current, caret.current);
+    caret.current = undefined;
+  }, [text]);
   useEffect(() => {
     window.addEventListener('resize', grow);
     return () => window.removeEventListener('resize', grow);

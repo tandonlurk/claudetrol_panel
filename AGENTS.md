@@ -9,8 +9,9 @@ Requires Node 22.12+ and tmux 3.0+ (the pane list uses tmux's regex `s///` forma
 |---|---|
 | `shared/src/protocol.ts` | The WebSocket contract between `server/` and `web/`. A change needs both sides and a note in `docs/PROTOCOL.md`. |
 | `docs/PROTOCOL.md` | Protocol semantics the types can't express; append new sections at the end |
-| `server/` | tmux bridge, status parser, poller, HTTP/WS, auth, tunnel, actions, hook ingest |
-| `hooks/`, `scripts/` | Claude Code hook script, the `hooks:install` script |
+| `server/` | tmux bridge, status parser, poller, HTTP/WS, auth, tunnel, actions, hook ingest; `peers.ts` + `composite.ts` merge other Macs' panes in (P15, `peers.json`) |
+| `server/src/files/` | File sharing (P16): `scope.ts` is the only gate to the disk, `localsend/` speaks LocalSend v2 with Node built-ins |
+| `hooks/`, `scripts/` | Claude Code hook script, the agents' `claudetrol-files.mjs`, and the scripts that install them |
 | `web/` | Vite + React + TS app (`ansi_up` for ANSI → HTML) |
 
 When several agents work in this checkout at once, each one edits only the files its task names.
@@ -21,8 +22,11 @@ The internal server interfaces are in `server/src/types.ts`, and the on-disk con
 - **Never send input to the user's real tmux server in automated tests or verification.** The real server is the default socket, and one of its panes is a live Claude session. Typing into it corrupts that session. Always use an isolated tmux server: `tmux -L ct-test …`, with `--socket ct-test` on the Claudetrol server. Read-only `list-panes` and `capture-pane` on the real server are fine.
 - **Dependencies are already installed. Do not run `npm install`.** Agents working here in parallel share one `node_modules` and lockfile, and installs running at the same time corrupt them. If you truly need a package, stop and ask the user.
 - Don't commit unless the user asks.
+- `media-dropbox/` (gitignored) is where the user drops images, sounds and notes for you to implement: look there when they say "check the dropbox". `memes/` is different: it holds files the app serves.
+- Stylesheets are global: give each component its own class prefix and grep for it first (`.pt` is the pane terminal; party art is `.pty`). Check new UI in a browser, since tests run without a DOM.
 - Ports: the server on `7777`, the Vite dev server on `5173`.
 - Server modules use `execFile` for tmux, never a shell string.
+- A regex or loop over outside text (names, screens, messages) must be linear and length-capped, since it blocks the whole server. Time it on a 4,000-character run of spaces and of a repeated match.
 
 ## Commands
 ```bash
@@ -48,7 +52,10 @@ Everything lives in `~/.config/claudetrol/`, mode 0700:
 | File | What |
 |---|---|
 | `token` | The access token |
+| `peers.json` | Other Macs whose panes this server lists (`npm run peer -- add|remove|list`) |
 | `hook-secret` | Secret the hook sends with each event |
+| `files.json`, `localsend.pem` | File sharing settings and trusted devices; this Mac's LocalSend certificate |
+| `claudetrol-files` | The installed read-only copy of `hooks/claudetrol-files.mjs` (`npm run files:install` after changing it) |
 | `runtime.json` | Port, pid and tunnel URL. Informational only; removed on shutdown. |
 | `hook-<tmux server>.sock` | The server's hook listener |
 | `claudetrol-hook.sh` | The installed read-only copy of `hooks/claudetrol-hook.sh` |
@@ -56,6 +63,9 @@ Everything lives in `~/.config/claudetrol/`, mode 0700:
 Set `CLAUDETROL_CONFIG_DIR` to use a temporary directory in tests.
 
 Hooks reach the server only through that Unix socket, never over TCP. The hook script picks the socket from the basename of the tmux socket in `$TMUX`: `default`, or the `-L` name. So a server started with `--socket ct-test` only gets hooks from panes of that tmux server. After changing `hooks/claudetrol-hook.sh`, re-run `npm run hooks:install`; Claude Code runs the installed copy, not the repo file.
+
+## Testing file sharing
+Two servers on one Mac can pose as two Macs: give each its own `CLAUDETROL_CONFIG_DIR`, `--socket`, `--port` and `CLAUDETROL_FILES_ROOT` (a stand-in home folder; the inbox goes inside it), run `npm run files -- enable` in both, and add one as a peer of the other. Start them inside the `ct-test` tmux server: macOS may deny Local Network access to an agent's own shell, and multicast then fails with `EHOSTUNREACH`. `?mock=1&full=1` (no room on air), `&nofiles=1` (sharing off) and `__ctMock.incoming()` cover the UI.
 
 ## Test end to end safely
 ```bash
@@ -65,6 +75,6 @@ npm start -- --socket ct-test      # note the printed http://127.0.0.1:7777/auth
 # frontend: open that link on :7777 (built) or on localhost:5173 (dev), at a 390x844 viewport
 tmux -L ct-test kill-server        # clean up
 ```
-Frontend-only work: `npm run dev:web`, then open `http://localhost:5173/?mock=1`. The in-browser mock implements the full protocol, so no server is needed. `?mock=1&signedOut=1` and `?mock=1&limited=1` open the signed-out and rate-limited screens, as do `__ctMock.unauthorized()` and `rateLimited()` in the console. `__ctMock.alert('%1', 'limit' | 'api_error' | 'interrupted')` turns a Claude pane red (P9), and `__ctMock.needsInput('%0')` turns one yellow. The mock, these URLs and the `window.__ctMock` / `__ctStore` helpers exist only on the dev server: the production build drops them.
+Frontend-only work: `npm run dev:web`, then open `http://localhost:5173/?mock=1`. The in-browser mock implements the full protocol, so no server is needed. `?mock=1&signedOut=1` and `?mock=1&limited=1` open the signed-out and rate-limited screens, as do `__ctMock.unauthorized()` and `rateLimited()` in the console. `__ctMock.alert('%1', 'limit' | 'api_error' | 'interrupted')` turns a Claude pane red (P9), and `__ctMock.needsInput('%0')` turns one yellow. `?mock=1&six=1` gives a 3×2 layout, where `%2` and `%3` pose as codex and agy (`__ctMock.busy('%2', true)`). `?mock=1&five=1` is that layout with its last pane closed: the layout view keeps the 3×2 grid and puts Clawd in the empty cell. The mock, these URLs and the `window.__ctMock` / `__ctStore` helpers exist only on the dev server: the production build drops them.
 
 Real-phone end-to-end test (the user does this): `npm run build && npm run tunnel`, then scan the QR code.

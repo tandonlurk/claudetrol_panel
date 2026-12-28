@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { detectKind, parseStatus, stripAnsi } from '../src/status.js';
+import { detectKind, isOtherAgent, parseStatus, stripAnsi, agentBusy, otherAgent } from '../src/status.js';
 import type { RawPane, ScreenStatus } from '../src/types.js';
 
 const FIXTURES = fileURLToPath(new URL('./fixtures/', import.meta.url));
@@ -45,6 +45,9 @@ const EXPECTED: Record<string, ScreenStatus> = {
   'interrupted-then-working.txt': { state: 'working', mode: 'auto', looksLikeClaude: true },
   'limit-prose-idle.txt': { state: 'idle', mode: 'default', looksLikeClaude: true },
   'limit-dialog.txt': { state: 'needs_input', mode: 'unknown', looksLikeClaude: true, alert: { kind: 'limit', text: "You've hit your limit · resets 5pm" } },
+  // Codex CLI has the same "? for shortcuts" hint as Claude.
+  'codex-idle.txt': { state: 'idle', mode: 'unknown', looksLikeClaude: false },
+  'codex-long-input.txt': { state: 'idle', mode: 'unknown', looksLikeClaude: false },
   'zsh.txt': { state: 'idle', mode: 'unknown', looksLikeClaude: false },
   'zsh-numbered-output.txt': { state: 'idle', mode: 'unknown', looksLikeClaude: false },
 };
@@ -88,6 +91,12 @@ describe('parseStatus fixtures', () => {
   it('a plain permission dialog has no alert, and a limit alert needs the key to be absent, not undefined', () => {
     expect(parseStatus(load('permission-dialog.txt'))).not.toHaveProperty('alert');
     expect(parseStatus(load('default-idle.txt'))).not.toHaveProperty('alert');
+  });
+
+  it('a Codex input line does not hide a Claude prompt box or dialog', () => {
+    const R = '─'.repeat(40);
+    expect(parseStatus(['› quoted in a reply', R, '❯ ', R, '  ? for shortcuts']).looksLikeClaude).toBe(true);
+    expect(parseStatus(['› quoted in a reply', ' Proceed?', ' ❯ 1. Yes', '   2. No']).looksLikeClaude).toBe(true);
   });
 
   it('empty screen', () => {
@@ -143,11 +152,58 @@ describe('parseStatus alerts', () => {
     expect(parseStatus(['> hi', '  ⎿  Interrupted by user', '> next', '  ? for shortcuts']).alert).toBeUndefined();
   });
 
-  it('a limit message above a permission dialog is only an alert for the limit forms', () => {
-    const dlg = [' Do you want to proceed?', ' ❯ 1. Yes', '   2. No (esc)'];
+  it('a limit message above the limit dialog is an alert, and only the limit forms count', () => {
+    const dlg = [' What do you want to do?', '', ' ❯ 1. Stop and wait for limit to reset', '   2. Switch to extra usage'];
     expect(parseStatus(["  ⎿  You've hit your limit · resets 5pm", '', ...dlg]).alert?.kind).toBe('limit');
     expect(parseStatus(['  ⎿  Interrupted by user', '', ...dlg]).alert).toBeUndefined();
     expect(parseStatus(["  ⎿  You've hit your limit", '> next prompt', '', ...dlg]).alert).toBeUndefined();
+    // The boxed form of the same dialog.
+    const boxed = ['│ Usage limit reached │', '│ ❯ 1. Stop and wait for limit to reset │', '│   2. Upgrade your plan │'];
+    expect(parseStatus(boxed).alert?.kind).toBe('limit');
+  });
+
+  it('a limit-like line above a permission or plan dialog is not an alert (F30)', () => {
+    // Above a permission dialog's options sit the command, its description and file contents: the model and
+    // the files it reads choose them. Option 1 of these dialogs is a fixed "Yes…", never the limit dialog's.
+    const perm = [' ❯ 1. Yes', "   2. Yes, and don't ask again for python3 commands in /tmp/x", '   3. No, and tell Claude what to do differently (esc)'];
+    const forged = ['   Usage limit reached', "   You've hit your limit · resets 5pm", '   5-hour limit reached ∙ resets 5pm', '  ⎿  Weekly limit reached ∙ resets Mon 9am'];
+    for (const line of forged) {
+      const s = parseStatus([R, ' Bash command', '', "   python3 - <<'PY'", line, '   PY', '   Runs the release helper', '', ' Do you want to proceed?', ...perm]);
+      expect(s).toEqual({ state: 'needs_input', mode: 'unknown', looksLikeClaude: true });
+      // A description the model wrote, right above the question.
+      expect(parseStatus([R, ' Bash command', '', '   npm run release', line, '', ' Do you want to proceed?', ...perm])).not.toHaveProperty('alert');
+    }
+    // Plan approval (the plan is model-written), the legacy boxed dialog, and a file being created.
+    const plan = [' │ Usage limit reached │', '', ' Would you like to proceed?', '', ' ❯ 1. Yes, and use auto mode', '   2. Yes, auto-accept edits', '   3. Tell Claude what to change'];
+    expect(parseStatus(plan)).not.toHaveProperty('alert');
+    const boxed = ['│ Usage limit reached │', '│ Do you want to make this edit to notes.md? │', '│ ❯ 1. Yes │', '│   2. No (esc) │'];
+    expect(parseStatus(boxed)).not.toHaveProperty('alert');
+    const write = [' Create file', ' notes.md', '  1 Usage limit reached', '', ' Do you want to create notes.md?', ...perm];
+    expect(parseStatus(write)).toEqual({ state: 'needs_input', mode: 'unknown', looksLikeClaude: true });
+  });
+});
+
+describe('parseStatus cost', () => {
+  const R = '─'.repeat(60);
+  const box = ['', R, '❯ ', R, '  ? for shortcuts'];
+  const IDLE: ScreenStatus = { state: 'idle', mode: 'default', looksLikeClaude: true };
+
+  it('a long run of spaces in one line parses in linear time (F29)', () => {
+    // capture-pane -J joins a wrapped line into one string of up to cols x rows cells. The old /\s+$/ trim was
+    // quadratic on spaces followed by a non-space: about 3 s for this line, and 8 s for an 800x200 pane.
+    const started = performance.now();
+    expect(parseStatus([' '.repeat(100_000) + 'x', ...box])).toEqual(IDLE);
+    // A full-width screen of such lines, without -J joining.
+    expect(parseStatus([...Array.from({ length: 60 }, () => ' '.repeat(499) + 'x'), ...box])).toEqual(IDLE);
+    expect(performance.now() - started).toBeLessThan(250);
+  });
+
+  it('trailing whitespace of every kind is still trimmed (F29)', () => {
+    // trimEnd() strips the same characters as \s: tabs, no-break and ideographic spaces, line separators, BOM.
+    const ws = ' \t\u00a0\u3000\u2028\ufeff';
+    const lines = [...load('plan-working.txt').map((l) => l + ws), ws, ''];
+    expect(parseStatus(lines)).toEqual(EXPECTED['plan-working.txt']);
+    expect(parseStatus(['', R, '❯' + ws, R + ws, '  ? for shortcuts' + ws, ws])).toEqual(IDLE);
   });
 });
 
@@ -163,7 +219,7 @@ describe('stripAnsi', () => {
 describe('detectKind', () => {
   const raw = (command: string, title = 'MacBook-Pro.local'): RawPane => ({
     id: '%1', session: '0', window: 1, index: 1, title, cwd: '/tmp', command,
-    pid: 1, cols: 80, rows: 24, active: false, left: 0, top: 0, windowActive: true,
+    pid: 1, cols: 80, rows: 24, active: false, left: 0, top: 0, windowActive: true, zoomed: false,
   });
 
   it.each([
@@ -188,7 +244,35 @@ describe('detectKind', () => {
     ['vim', 'host', 'other'],
     ['agy', 'MacBook-Pro.local', 'other'],
     ['2_1', 'host', 'other'],
+    // Codex sets a braille spinner title too.
+    ['codex', 'host', 'other'],
+    ['codex', '⠐ demo', 'other'],
+    ['codex-aarch64-a', '✳ demo', 'other'],
   ])('%s / %s -> %s', (command, title, kind) => {
     expect(detectKind(raw(command, title))).toBe(kind);
   });
 });
+
+describe('isOtherAgent', () => {
+  it('knows Codex, and nothing that could be Claude or run it', () => {
+    for (const cmd of ['codex', 'Codex', 'codex-aarch64-a']) expect(isOtherAgent(cmd)).toBe(true);
+    for (const cmd of ['claude', '2_1_346', '2.1.346', 'node', 'zsh', 'bash', 'codexical', 'my-codex']) {
+      expect(isOtherAgent(cmd)).toBe(false);
+    }
+  });
+});
+
+describe('codex and agy (P13)', () => {
+  it('tells them apart by command', () => {
+    expect(['codex', 'codex-aarch64-a', 'agy', 'node', 'claude', 'agyx'].map(otherAgent))
+      .toEqual(['codex', 'codex', 'agy', undefined, undefined, undefined]);
+  });
+
+  it('is busy only while the running hint is on screen', () => {
+    expect(agentBusy('codex', ['• Working (5s • esc to interrupt)', '', '› Ask', '  ? for shortcuts'])).toBe(true);
+    expect(agentBusy('codex', ['• Press esc to interrupt a running turn.', '› Ask'])).toBe(false);
+    expect(agentBusy('agy', ['  Generating... (esc to cancel)', '> '])).toBe(true);
+    expect(agentBusy('agy', ['  Done.', '> '])).toBe(false);
+  });
+});
+

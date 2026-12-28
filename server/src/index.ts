@@ -6,24 +6,31 @@ import qrcode from 'qrcode-terminal';
 import { DEFAULT_PORT } from '@claudetrol/shared';
 import { createActions } from './actions';
 import { createAuth } from './auth';
+import { createCompositeActions, createCompositeStore } from './composite';
+import { createPeerLink } from './peers';
+import { hostname } from 'node:os';
 import {
-  hookSocketPath, loadOrCreateSecret, removeRuntimeInfo, rotateSecret, writeRuntimeInfo, type RuntimeInfo,
+  hookSocketPath, loadOrCreateSecret, readFilesConfig, readPeers, removeRuntimeInfo, rotateSecret, writeRuntimeInfo, type RuntimeInfo,
 } from './config';
+import { startFiles } from './files';
 import { parseHookRequest } from './hooks';
 import { createHostPolicy } from './hosts';
 import { createServer } from './http';
 import { loginLines, showsLocalLink } from './links';
+import { defaultMemesDir, scanMemes } from './memes';
 import { createPaneStore } from './poller';
 import { parseStatus } from './status';
+import { superviseTunnel, type TunnelSupervisor } from './supervisor';
 import { createTmuxClient } from './tmux';
-import { startTunnel, type Tunnel } from './tunnel';
+import { startTunnel } from './tunnel';
 
 const USAGE = `Usage: npm start -- [options]
 
   --port <n>        Port to listen on (default ${DEFAULT_PORT})
   --host <addr>     Address to bind (default 127.0.0.1; anything else exposes terminal control to the network)
   --socket <name>   Use an isolated tmux server (tmux -L <name>) instead of your default one
-  --tunnel          Start a cloudflared quick tunnel and print a QR code for your phone
+  --tunnel          Start a cloudflared quick tunnel and print a QR code for your phone; if it
+                    drops, restart it (at a new address) and print a new one
   --local-link      With --tunnel, also print a sign-in link for this Mac (always printed without --tunnel)
   --rotate-token    Generate a new access token (signs out every device)
   -h, --help        Show this help
@@ -89,20 +96,32 @@ async function main(): Promise<void> {
   }
 
   const tmux = createTmuxClient({ socket: cli.socket });
-  const store = createPaneStore({ tmux });
-  const actions = createActions({
+  const localStore = createPaneStore({ tmux });
+  const localActions = createActions({
     tmux,
     readMode: async (p) => parseStatus((await tmux.capture(p, { ansi: false })).lines).mode,
-    refresh: (p) => store.refresh(p),
+    refresh: (p) => localStore.refresh(p),
   });
+  // P15: other Macs listed in peers.json join this server's pane list. With none, nothing changes.
+  const { file: peersFile, problems: peerProblems } = readPeers();
+  for (const problem of peerProblems) console.warn(`claudetrol: peers.json: ${problem}`);
+  const localName = peersFile.name ?? hostname().replace(/\.local$/i, '');
+  const peers = peersFile.peers
+    .filter((p) => p.name !== localName.toLowerCase())
+    .map((p) => createPeerLink({ config: () => readPeers().file.peers.find((x) => x.name === p.name) }));
+  const store = peers.length ? createCompositeStore({ local: localStore, localName, peers }) : localStore;
+  const actions = peers.length ? createCompositeActions(localActions, peers) : localActions;
   const token = (cli.rotateToken ? rotateSecret : loadOrCreateSecret)('token');
   const hookSecret = loadOrCreateSecret('hook-secret');
   const auth = createAuth({ token });
-  // Requests must name this server in Host (F10); the tunnel's hostname is added once it's known.
+  // Requests must name this server in Host (F10); the tunnel's hostname is added while the tunnel is up.
   const hosts = createHostPolicy({ bindHost: cli.host });
-  const server = createServer({ store, actions, auth, hookSecret, parseHookRequest, staticDir, serverVersion, hosts });
-
-  let tunnel: Tunnel | undefined;
+  const memesDir = defaultMemesDir();
+  // Set as startup gets to them: shutdown may run before that.
+  let files: Awaited<ReturnType<typeof startFiles>> | undefined;
+  let server: ReturnType<typeof createServer> | undefined;
+  let supervisor: TunnelSupervisor | undefined;
+  let tunnelUrl: string | undefined; // set while the tunnel is up
   let localBase: string | undefined; // set once listening
   let shuttingDown = false;
   const shutdown = async (code: number): Promise<void> => {
@@ -110,16 +129,18 @@ async function main(): Promise<void> {
     shuttingDown = true;
     setTimeout(() => process.exit(code), 3000).unref();
     removeRuntimeInfo(process.pid);
-    tunnel?.stop();
+    supervisor?.stop();
     store.stop();
-    await server.close().catch(() => {});
+    await files?.service.stop().catch(() => {});
+    await server?.close().catch(() => {});
+    await supervisor?.done; // cloudflared takes a while to go, and would outlive us
     process.exit(code);
   };
   // Sign-in links carry one-time codes, never the long-lived token (F7). SIGUSR1 prints fresh ones without
   // a restart. The server never reads its terminal: a background job that does is stopped (F19).
   const printLogin = (): void => {
     const lines = loginLines({
-      localBase, tunnel: cli.tunnel, localLink: cli.localLink, tunnelUrl: tunnel?.url, pid: process.pid,
+      localBase, tunnel: cli.tunnel, localLink: cli.localLink, tunnelUrl, pid: process.pid,
       issueCode: () => auth.issueCode().code,
     });
     for (const line of lines) {
@@ -129,14 +150,32 @@ async function main(): Promise<void> {
     }
   };
   // Before the first await: until it has a handler, SIGUSR1 starts Node's inspector, and SIGHUP (the
-  // terminal closing) would skip the cleanup (F21).
+  // terminal closing) would skip the cleanup (F21). A shutdown can run half-way through what follows, so
+  // it takes whatever exists by then, and startup stops after the await it was in.
   process.on('SIGINT', () => void shutdown(0));
   process.on('SIGTERM', () => void shutdown(0));
   process.on('SIGHUP', () => void shutdown(0));
   process.on('SIGUSR1', printLogin);
   process.on('exit', () => removeRuntimeInfo(process.pid));
 
+  // P16: opt-in, because it opens a port on the network. A failure to start it leaves the rest working.
+  let filesNote = 'Files: off (npm run files -- enable)';
+  if (readFilesConfig().enabled) {
+    try {
+      files = await startFiles({ name: localName.toLowerCase(), peers });
+      filesNote = `Files: on, receiving on port ${files.port} into ${files.inbox}`;
+    } catch (err) {
+      filesNote = `Files: OFF (${err instanceof Error ? err.message : String(err)})`;
+    }
+  }
+  if (shuttingDown) return;
+  server = createServer({
+    store, actions, auth, hookSecret, parseHookRequest, staticDir, serverVersion, hosts, memesDir,
+    ...(files ? { files: files.service } : {}),
+  });
+
   await store.start();
+  if (shuttingDown) return;
   const port = await server.listen(cli.port, cli.host);
   const hookSock = hookSocketPath(cli.socket);
   let hooksNote = `Claude hooks: listening on ${hookSock}`;
@@ -146,6 +185,7 @@ async function main(): Promise<void> {
     hooksNote = `Claude hooks: OFF for this server (${err instanceof Error ? err.message : String(err)}). `
       + 'Status still comes from the screen.';
   }
+  if (shuttingDown) return;
   const runtime: RuntimeInfo = { port, pid: process.pid, startedAt: Date.now() };
   writeRuntimeInfo(runtime);
 
@@ -153,41 +193,40 @@ async function main(): Promise<void> {
   console.log(`\nClaudetrol ${serverVersion} listening on ${cli.host}:${port}`
     + (cli.socket ? ` (tmux socket: ${cli.socket})` : ''));
   console.log(`Panes: ${panes}`);
+  if (peers.length) console.log(`Peers: ${peers.map((p) => p.name).join(', ')} (this Mac is "${localName}")`);
   console.log(hooksNote);
+  console.log(filesNote);
+  const memes = await scanMemes(memesDir);
+  if (memes.files.length || memes.skipped) {
+    console.log(`Memes: ${memes.files.length} from ${memesDir}`
+      + (memes.skipped ? ` (${memes.skipped} skipped: see memes/README.md for the limits)` : ''));
+  }
 
   localBase = `http://${urlHost(cli.host)}:${port}`;
   if (showsLocalLink(cli)) printLogin(); // with --tunnel alone, the first link is the phone's, once it's up
 
-  if (cli.tunnel) {
-    // Cloudflare rate-limits quick-tunnel creation per IP (HTTP 429 "Tunnelstore request failed"),
-    // which is easy to hit after a few restarts. Retry with backoff; the local server keeps running.
-    const backoffSec = [15, 30, 60, 120, 240];
-    for (let attempt = 0; !tunnel; attempt++) {
-      console.log(attempt === 0 ? 'Starting cloudflared quick tunnel...' : `Retrying tunnel (attempt ${attempt + 1})...`);
-      try {
-        tunnel = await startTunnel(port);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        const rateLimited = /status 429|Tunnelstore|Too Many Requests|rate.?limit/i.test(msg);
-        const retryable = !/not installed/i.test(msg);
-        if (!retryable || attempt >= backoffSec.length || shuttingDown) {
-          console.error(`claudetrol: tunnel failed: ${msg}`);
-          await shutdown(1);
-          return;
-        }
-        const wait = backoffSec[attempt]!;
-        console.error(rateLimited
-          ? `claudetrol: Cloudflare is rate-limiting new quick tunnels from this IP (429). Retrying in ${wait}s...`
-          : `claudetrol: tunnel failed (${msg.split('\n').pop()}). Retrying in ${wait}s...`);
-        console.error(`  The local server is still up at ${localBase}`);
-        await new Promise((r) => setTimeout(r, wait * 1000));
-        if (shuttingDown) return;
-      }
-    }
-    hosts.addHost(new URL(tunnel.url).hostname);
-    console.log(`\nPublic URL: ${tunnel.url} (it may take a few seconds before it's reachable)`);
-    printLogin();
-    writeRuntimeInfo({ ...runtime, tunnelUrl: tunnel.url });
+  if (cli.tunnel && !shuttingDown) {
+    // Cloudflare rate-limits quick-tunnel creation per IP (HTTP 429 "Tunnelstore request failed"), which
+    // is easy to hit after a few restarts, so starts are retried with backoff. The local server keeps running.
+    supervisor = superviseTunnel({
+      start: (signal) => startTunnel(port, { signal }),
+      hosts,
+      localBase,
+      publish: (url) => {
+        tunnelUrl = url;
+        writeRuntimeInfo(url === undefined ? runtime : { ...runtime, tunnelUrl: url });
+      },
+      announce: (url, restarted) => {
+        console.log(`\n${restarted ? 'Tunnel restarted. New public URL' : 'Public URL'}: ${url} `
+          + '(it may take a few seconds before it\'s reachable)');
+        if (restarted) console.log('The old address is gone: sign in again with the new link or QR code.');
+        printLogin();
+      },
+      giveUp: (msg) => {
+        console.error(`claudetrol: tunnel failed: ${msg}`);
+        void shutdown(1);
+      },
+    });
   }
 }
 
