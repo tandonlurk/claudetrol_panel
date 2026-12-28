@@ -5,6 +5,7 @@ import type { StoreImpl } from '../src/data/store';
 import { crumbs, formatBytes, isReceived, percent, spaceBar, transferPhrase } from '../src/lib/files';
 import { parseRoute } from '../src/lib/route';
 import { MockFiles } from '../src/mock/files';
+import { current, target, type Load } from '../src/views/files/load';
 import { connectStore, type FakeSocket } from './fakes';
 
 const T: Transfer = {
@@ -28,6 +29,9 @@ describe('file helpers', () => {
     expect(percent({ ...T, bytes: 0, state: 'done' })).toBe(100);
     expect(transferPhrase(T)).toBe('500 B of 2.0 kB');
     expect(transferPhrase({ ...T, state: 'failed', error: 'air is offline' })).toBe('Failed: air is offline');
+    expect(transferPhrase({ ...T, state: 'done', done: 2000 })).toBe('Done · 2.0 kB');
+    expect(transferPhrase({ ...T, state: 'done', error: 'it took only 1 of 2 files' }))
+      .toBe('Done · 500 B of 2.0 kB: it took only 1 of 2 files');
     expect(formatBytes(NaN)).toBe('0 B');
     expect(crumbs('a/b').map((c) => c.path)).toEqual(['a', 'a/b']);
     const s = { free: 100, keepFree: 20, used: 20, cap: 1000, available: 80, inbox: '' };
@@ -39,6 +43,22 @@ describe('file helpers', () => {
     expect(isReceived('claudetrol-inbox/air/x.pdf')).toBe(true);
     expect(isReceived('claudetrol-inbox/air')).toBe(false);
     expect(isReceived('Documents/air/x.pdf')).toBe(false);
+  });
+});
+
+describe('what the list shows while waiting', () => {
+  const ready = (of: string): Load<string> => ({ state: 'ready', for: of, data: of });
+
+  it('never shows one folder or a search under another', () => {
+    expect(current(ready(target('a', '')), target('a', ''))).toEqual(ready('/a'));
+    expect(current(ready('/a'), target('b', ''))).toEqual({ state: 'loading' });
+    expect(current(ready('/a'), target('a', 'x'))).toEqual({ state: 'loading' });
+    expect(current(ready('?x'), target('a', ''))).toEqual({ state: 'loading' });
+    expect(current({ state: 'failed', for: '?x', error: 'no' }, '?xy')).toEqual({ state: 'loading' });
+  });
+
+  it('keeps the last results while a longer search is on its way', () => {
+    expect(current(ready('?rep'), target('', 'repo'))).toEqual(ready('?rep'));
   });
 });
 
@@ -82,6 +102,15 @@ describe('files in the store', () => {
 });
 
 describe('the mock', () => {
+  it('keeps every incoming request until it is answered or expires', () => {
+    const f = new MockFiles(() => {}, () => {}, false);
+    f.incoming();
+    f.incoming();
+    expect(f.snapshot().requests).toHaveLength(2);
+    f.handle({ op: 'answer', request: f.snapshot().requests[0]!.id, answer: 'decline' });
+    expect(f.snapshot().requests).toHaveLength(1);
+  });
+
   it('refuses what does not fit', () => {
     const f = new MockFiles(() => {}, () => {}, true);
     const req = { from: 'studio', to: 'air', paths: ['Movies/party.mov'] };

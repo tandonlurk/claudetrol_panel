@@ -15,6 +15,9 @@ export function describeError(err: unknown): { code: FilesErrorCode; error: stri
   if (code === 'ENOENT' || code === 'ENOTDIR') return { code: 'not_found', error: 'not found' };
   if (code === 'EACCES' || code === 'EPERM') return { code: 'denied', error: 'macOS did not allow reading it (see Privacy & Security > Files and Folders)' };
   if (code === 'ENOSPC') return { code: 'no_space', error: 'the disk is full' };
+  if (code === 'EPIPE' || code === 'ECONNRESET') return { code: 'failed', error: 'the connection was lost' };
+  // Node puts paths in many of its messages (ELOOP, ENAMETOOLONG, …), so only the code goes out.
+  if (typeof code === 'string') return { code: 'failed', error: `it failed (${code})` };
   return { code: 'failed', error: err instanceof Error ? err.message.slice(0, 200) : 'failed' };
 }
 

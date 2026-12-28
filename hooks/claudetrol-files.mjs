@@ -65,9 +65,12 @@ const size = (n) => {
   while (n >= 1000 && i < u.length - 1) { n /= 1000; i++; }
   return `${i && n < 10 ? n.toFixed(1) : Math.round(n)} ${u[i]}`;
 };
-/** Names come from another Mac's disk: no control characters in the terminal. */
-const clean = (s) => String(s).replace(/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '?');
-const row = (host, e) => `${host}:~/${clean(e.path)}${e.dir ? '/' : ''}\t${e.dir ? 'folder' : size(e.size)}\t${new Date(e.mtime).toISOString().slice(0, 10)}`;
+/** Names and error texts can come from another Mac: no control characters in the terminal. */
+const clean = (s) => (typeof s === 'string' || typeof s === 'number' ? String(s) : '?').replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g, '?');
+// A listing from another Mac arrives as it was sent: any value in it may be of any type.
+const day = (t) => (typeof t === 'number' && Math.abs(t) <= 8.64e15 ? new Date(t).toISOString().slice(0, 10) : '?');
+const row = (host, e) => `${clean(host)}:~/${clean(e.path)}${e.dir ? '/' : ''}\t${e.dir ? 'folder' : size(typeof e.size === 'number' ? e.size : 0)}\t${day(e.mtime)}`;
+const entries = (l) => (Array.isArray(l?.entries) ? l.entries.filter((e) => e && typeof e === 'object') : []);
 
 /** "air:~/x" -> ['air', '~/x']; without a Mac, this one. */
 async function target(arg, needHost) {
@@ -80,7 +83,7 @@ async function target(arg, needHost) {
 async function main([cmd, ...args]) {
   if (!cmd || cmd === '-h' || cmd === '--help') return void console.log(USAGE);
   if (cmd === 'hosts') {
-    for (const d of await ask({ op: 'devices' })) console.log(`${d.id}\t${d.local ? 'this Mac' : d.status}${d.error ? ` (${clean(d.error)})` : ''}`);
+    for (const d of await ask({ op: 'devices' })) console.log(`${clean(d.id)}\t${d.local ? 'this Mac' : clean(d.status)}${d.error ? ` (${clean(d.error)})` : ''}`);
   } else if (cmd === 'find') {
     const i = args.indexOf('--host');
     const only = i >= 0 ? args.splice(i, 2)[1] : undefined;
@@ -97,17 +100,18 @@ async function main([cmd, ...args]) {
         console.error(`${host}: could not search: ${clean(a.reason.message)}`);
         return;
       }
-      for (const e of a.value.entries.slice(0, 50)) console.log(row(host, e));
-      found += a.value.entries.length;
-      if (a.value.partial || a.value.entries.length > 50) console.error(`${host}: there may be more matches; use a longer name`);
+      const matches = entries(a.value);
+      for (const e of matches.slice(0, 50)) console.log(row(host, e));
+      found += matches.length;
+      if (a.value?.partial || matches.length > 50) console.error(`${host}: there may be more matches; use a longer name`);
     });
     if (!found) throw new Failure(unsure ? 'no match on the Macs that answered' : 'no match on any Mac', unsure ? 'offline' : 'not_found');
   } else if (cmd === 'ls') {
     const [host, path] = await target(args[0] ?? '~', false);
     const l = await ask({ op: 'list', host, path });
-    for (const e of l.entries) console.log(row(host, e));
+    for (const e of entries(l)) console.log(row(host, e));
     if (l.truncated) console.error('(only the first entries are shown)');
-    if (l.hidden) console.error(`(${l.hidden} hidden or protected entries not shown)`);
+    if (typeof l.hidden === 'number' && l.hidden > 0) console.error(`(${l.hidden} hidden or protected entries not shown)`);
   } else if (cmd === 'get') {
     if (args.length !== 1) throw new Failure('get one <mac>:<path> at a time', 'bad_request');
     const [host, path] = await target(args[0], true);
@@ -116,7 +120,11 @@ async function main([cmd, ...args]) {
     let told = Date.now();
     for (;;) {
       const t = await ask({ op: 'transfer', transfer: r.transfer });
-      if (t.state === 'done') return void t.saved.forEach((p) => console.log(p));
+      if (t.state === 'done') {
+        t.saved.forEach((p) => console.log(clean(p)));
+        if (t.error) console.error(`claudetrol-files: not everything arrived: ${clean(t.error)}`);
+        return;
+      }
       if (t.state === 'failed' || t.state === 'cancelled') throw new Failure(clean(t.error ?? t.state), /Not enough room|disk is full/.test(t.error ?? '') ? 'no_space' : 'failed');
       if (Date.now() - told > 10_000 && t.bytes > 50e6) {
         told = Date.now();
@@ -127,11 +135,12 @@ async function main([cmd, ...args]) {
   } else if (cmd === 'space') {
     const me = (await ask({ op: 'devices' })).find((d) => d.local).id;
     const s = await ask({ op: 'space', host: me });
-    console.log(`${size(s.available)} available for received files (${size(s.used)} of ${size(s.cap)} used, ${size(s.free)} free on the disk)\n${s.inbox}`);
-  } else throw new Failure(`unknown command: ${cmd}\n\n${USAGE}`, 'bad_request');
+    console.log(`${size(s.available)} available for received files (${size(s.used)} of ${size(s.cap)} used, ${size(s.free)} free on the disk)\n${clean(s.inbox)}`);
+  } else throw Object.assign(new Failure(`unknown command: ${cmd}`, 'bad_request'), { usage: true });
 }
 
 main(process.argv.slice(2)).catch((e) => {
-  console.error(`claudetrol-files: ${e.code === 'ENOENT' ? 'Claudetrol has not been set up on this Mac' : e.message}`);
+  console.error(`claudetrol-files: ${e.code === 'ENOENT' ? 'Claudetrol has not been set up on this Mac' : clean(e.message)}`);
+  if (e.usage) console.error(`\n${USAGE}`);
   process.exitCode = e.exit ?? 1;
 });

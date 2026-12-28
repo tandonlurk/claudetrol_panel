@@ -11,10 +11,12 @@ interface Props {
   chosen: FileEntry[];
   onClose: () => void;
   onSent: () => void;
+  /** Connected to the server; the space check is asked again after a reconnect. */
+  online: boolean;
 }
 
 /** Pick where the files go; shows whether they fit before anything is sent (P16). */
-export function SendSheet({ from, devices, chosen, onClose, onSent }: Props): JSX.Element {
+export function SendSheet({ from, devices, chosen, onClose, onSent, online }: Props): JSX.Element {
   const targets = devices.filter((d) => d.id !== from.id && !d.readOnly && (d.kind === 'mac' || from.local));
   const only = targets.filter((d) => d.status === 'online');
   const [to, setTo] = useState<string | undefined>(() => (only.length === 1 ? only[0]!.id : undefined));
@@ -24,10 +26,31 @@ export function SendSheet({ from, devices, chosen, onClose, onSent }: Props): JS
   const paths = chosen.map((e) => e.path);
   const key = paths.join('\n');
   const sheetRef = useRef<HTMLDivElement>(null);
-  useEffect(() => { sheetRef.current?.focus(); }, []);
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+  // A modal: focus moves in, Tab stays inside (or on an incoming request above it), Escape closes it
+  // from wherever focus went, and closing gives focus back.
+  useEffect(() => {
+    const opener = document.activeElement as HTMLElement | null;
+    sheetRef.current?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') closeRef.current();
+      if (e.key !== 'Tab') return;
+      e.preventDefault();
+      const all = [...document.querySelectorAll<HTMLElement>('.fl-ask button, .fl-sheet button:not(:disabled)')];
+      const at = all.indexOf(document.activeElement as HTMLElement);
+      const next = at < 0 ? (e.shiftKey ? all.length - 1 : 0) : (at + (e.shiftKey ? all.length - 1 : 1)) % all.length;
+      all[next]?.focus();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      opener?.focus();
+    };
+  }, []);
 
   useEffect(() => {
-    if (!to) return;
+    if (!to || !online) return;
     let live = true;
     setCheck({ to });
     setError(undefined);
@@ -37,11 +60,13 @@ export function SendSheet({ from, devices, chosen, onClose, onSent }: Props): JS
     );
     return () => { live = false; };
     // `paths` is new on every render; `key` says when it differs.
-  }, [from.id, to, key]);
+  }, [from.id, to, key, online]);
 
   const target = targets.find((d) => d.id === to);
   const r = check?.to === to ? check?.result : undefined;
-  const ready = !!target && r?.fits === true && !busy;
+  // It may have gone offline, or left, since it was picked.
+  const gone = !!to && target?.status !== 'online';
+  const ready = !!target && !gone && r?.fits === true && !busy;
   const send = () => {
     if (!ready) return;
     setBusy(true);
@@ -54,8 +79,8 @@ export function SendSheet({ from, devices, chosen, onClose, onSent }: Props): JS
 
   return (
     <div className="fl-shade" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div className="fl-sheet" role="dialog" aria-modal="true" aria-label="Send files" tabIndex={-1} ref={sheetRef} onKeyDown={(e) => { if (e.key === 'Escape') onClose(); }}>
-        <h2 className="fl-sheet-title">Send {chosen.length === 1 ? showBidi(chosen[0]!.name) : `${chosen.length} items`} to</h2>
+      <div className="fl-sheet" role="dialog" aria-modal="true" aria-label="Send files" tabIndex={-1} ref={sheetRef}>
+        <h2 className="fl-sheet-title">Send {chosen.length === 1 ? <bdi>{showBidi(chosen[0]!.name)}</bdi> : `${chosen.length} items`} to</h2>
         <div className="fl-targets" role="radiogroup" aria-label="Device">
           {targets.map((d) => (
             <button
@@ -88,9 +113,10 @@ export function SendSheet({ from, devices, chosen, onClose, onSent }: Props): JS
                 )}
                 {!r.fits ? <p className="fl-err">{r.reason}</p>
                   : r.space && <p className="fl-sub">{formatBytes(r.space.available - r.bytes)} left for received files afterwards</p>}
-                {target?.kind === 'nearby' && <p className="fl-sub">You’ll have to accept on {showBidi(target.name)}.</p>}
+                {target?.kind === 'nearby' && <p className="fl-sub">You’ll have to accept on <bdi>{showBidi(target.name)}</bdi>.</p>}
               </>
             )}
+            {gone && <p className="fl-err">That device is no longer available.</p>}
           </div>
         )}
         {error && <p className="fl-err" role="alert">{error}</p>}

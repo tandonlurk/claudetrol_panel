@@ -7,9 +7,16 @@ import type {
 } from '@claudetrol/shared';
 import { describeError, FilesError } from './errors';
 import { SHARED_OPS, type HostCall, type LocalHost, type NearbyReceive } from './host';
+import { cleanText } from './localsend/protocol';
+import { capSaved, parseJob, parseJobStatus, parseManifest, parseReceived, parseRelease, parseSpace, parseTicket } from './parse';
 import { spaceProblem } from './space';
 
 const KEEP = 50;
+/** Most transfers and prompts shown from one other Mac (F65). */
+const REMOTE_KEEP = 20;
+const REMOTE_REQUESTS = 4;
+/** Sends running at once for shared peers: fewer than host.ts allows in all, so this Mac's own still start (F83). */
+const SHARED_JOBS = 8;
 const EMIT_MS = 500;
 const POLL_MS = 400;
 /** A Mac that can't be asked how far it is for this long has lost the transfer. */
@@ -55,7 +62,15 @@ interface Running extends Transfer { cancel?: () => void }
 
 export function titleOf(names: string[]): string {
   const tops = [...new Set(names.map((n) => n.split('/')[0]!))];
-  return tops.length > 1 ? `${tops[0]} and ${tops.length - 1} more` : tops[0] ?? 'files';
+  const first = cleanText(tops[0] ?? '', 120) || 'files'; // a name is its sender's text (F55)
+  return tops.length > 1 ? `${first} and ${tops.length - 1} more` : first;
+}
+
+/** A Mac's answer is data (F60, F62): checked before anything here uses or keeps it. */
+async function ask<T>(mac: { name: string; call: HostCall }, req: HostRequest, parse: (v: unknown) => T | undefined): Promise<T> {
+  const answer = parse(await mac.call(req));
+  if (answer === undefined) throw new FilesError('failed', `${mac.name} sent an answer this Mac can't use`);
+  return answer;
 }
 
 export function createFilesService(local: LocalHost): FilesService {
@@ -71,11 +86,16 @@ export function createFilesService(local: LocalHost): FilesService {
   function changed(): void {
     emitTimer ??= setTimeout(() => {
       emitTimer = undefined;
-      const snap = snapshot();
-      const json = JSON.stringify(snap);
-      if (json === last) return; // also what stops two Macs that list each other from echoing
-      last = json;
-      ee.emit('transfers', snap);
+      try {
+        const snap = snapshot();
+        const json = JSON.stringify(snap);
+        if (json === last) return; // also what stops two Macs that list each other from echoing
+        last = json;
+        ee.emit('transfers', snap);
+      } catch (err) {
+        // Nothing catches a throw from a timer: the server would end (F80).
+        console.warn(`[claudetrol] files: couldn't send the transfer list (${describeError(err).error})`);
+      }
     }, EMIT_MS).unref();
   }
 
@@ -88,11 +108,19 @@ export function createFilesService(local: LocalHost): FilesService {
       if (!m) continue;
       // Only what that Mac runs itself, under the names used here.
       const label = (n: string): string => (n === m.self ? h.name : n);
-      for (const t of m.transfers) if (!t.id.includes(':')) transfers.push({ ...t, id: `${h.name}:${t.id}`, from: label(t.from), to: label(t.to) });
-      for (const r of m.requests) if (!r.id.includes(':')) requests.push({ ...r, id: `${h.name}:${r.id}`, host: h.name });
+      // Running ones first, so a long history can't push them out.
+      const theirs = m.transfers.filter((t) => !t.id.includes(':'))
+        .sort((a, b) => Number(a.endedAt !== undefined) - Number(b.endedAt !== undefined)).slice(0, REMOTE_KEEP);
+      for (const t of theirs) transfers.push({ ...t, id: `${h.name}:${t.id}`, from: label(t.from), to: label(t.to) });
+      for (const r of m.requests.filter((r) => !r.id.includes(':')).slice(0, REMOTE_REQUESTS)) requests.push({ ...r, id: `${h.name}:${r.id}`, host: h.name });
     }
     transfers.sort((a, b) => b.startedAt - a.startedAt);
-    return { t: 'transfers', self: local.name, transfers: transfers.slice(0, KEEP), requests };
+    // Ours that are still running always stay, whatever start times another Mac claims (F65).
+    const ours = new Set(list.filter((t) => t.endedAt === undefined).map((t) => t.id));
+    let room = KEEP - ours.size;
+    const shown = transfers.filter((t) => ours.has(t.id) || room-- > 0)
+      .map((t) => (t.saved ? { ...t, saved: capSaved(t.saved) } : t));
+    return { t: 'transfers', self: local.name, transfers: shown, requests };
   }
 
   function syncNearby(r: NearbyReceive): void {
@@ -101,7 +129,8 @@ export function createFilesService(local: LocalHost): FilesService {
     t.done = r.done;
     if (!r.ended) return;
     nearby.delete(r.id);
-    finish(t, r.ended.error === undefined ? 'done' : r.ended.error === 'cancelled' ? 'cancelled' : 'failed', r.ended.error);
+    const { error } = r.ended;
+    finish(t, error === undefined ? 'done' : error === 'cancelled' || error === 'cancelled by the sender' ? 'cancelled' : 'failed', error);
     t.saved = r.ended.saved;
   }
 
@@ -116,8 +145,8 @@ export function createFilesService(local: LocalHost): FilesService {
     t.state = state;
     t.endedAt = Date.now();
     delete t.cancel;
-    if (state === 'done') t.done = t.bytes;
-    else if (error !== undefined) t.error = error;
+    if (state === 'done' && error === undefined) t.done = t.bytes; // with a note, `done` stays at what was sent
+    else if (error !== undefined) t.error = cleanText(error, 500); // may be the other side's words (F55)
     changed();
   }
 
@@ -159,8 +188,8 @@ export function createFilesService(local: LocalHost): FilesService {
   async function plan(from: string, paths: string[], to: string) {
     if (from === to) throw new FilesError('bad_request', 'the files are already there');
     const dest = destination(to);
-    const manifest = await mac(from).call({ op: 'host.manifest', paths });
-    const space: SpaceInfo | undefined = to.startsWith('near:') ? undefined : await mac(to).call({ op: 'host.space' });
+    const manifest = await ask(mac(from), { op: 'host.manifest', paths }, parseManifest);
+    const space: SpaceInfo | undefined = to.startsWith('near:') ? undefined : await ask(mac(to), { op: 'host.space' }, parseSpace);
     const reason = space && spaceProblem(space, manifest.bytes, dest.name);
     return { dest, manifest, space, reason };
   }
@@ -201,28 +230,28 @@ export function createFilesService(local: LocalHost): FilesService {
       let job: string;
       if (to.startsWith('near:')) job = local.pushNearby(files, nearbyTarget(to).target);
       else {
-        ticket = await mac(to).call({ op: 'host.receive', from, fingerprint, files: files.map(({ name, size }) => ({ name, size })) });
-        ({ job } = await mac(from).call({ op: 'host.push', files, ticket }));
+        ticket = await ask(mac(to), { op: 'host.receive', from, fingerprint, files: files.map(({ name, size }) => ({ name, size })) }, parseTicket);
+        ({ job } = await ask(mac(from), { op: 'host.push', files, ticket }, parseJob));
       }
-      await follow(t, from, job, signal);
+      const note = await follow(t, from, job, signal);
       if (ticket) {
-        t.saved = (await mac(to).call({ op: 'host.received', ticket: ticket.id })).saved;
+        t.saved = (await ask(mac(to), { op: 'host.received', ticket: ticket.id }, parseReceived)).saved;
         ticket = undefined;
       }
-      return finish(t, 'done');
+      return finish(t, 'done', note);
     } catch (err) {
       error = describeError(err).error;
     }
     // Cancelled just as the last byte arrived: the files are there, so say so.
     if (ticket && signal.aborted) {
-      const got = await mac0(to)?.call({ op: 'host.received', ticket: ticket.id }).catch(() => undefined);
+      const got = parseReceived(await mac0(to)?.call({ op: 'host.received', ticket: ticket.id }).catch(() => undefined));
       if (got) {
         t.saved = got.saved;
         return finish(t, 'done');
       }
     }
     // The receiving side knows best why it stopped (disk full, say); the sender only sees a broken connection.
-    const why = ticket ? await mac0(to)?.call({ op: 'host.release', ticket: ticket.id }).catch(() => undefined) : undefined;
+    const why = ticket ? parseRelease(await mac0(to)?.call({ op: 'host.release', ticket: ticket.id }).catch(() => undefined)) : undefined;
     if (signal.aborted) finish(t, 'cancelled');
     else finish(t, 'failed', why?.error ?? error);
   }
@@ -231,7 +260,8 @@ export function createFilesService(local: LocalHost): FilesService {
     try { return mac(id); } catch { return undefined; }
   }
 
-  async function follow(t: Running, from: string, job: string, signal: AbortSignal): Promise<void> {
+  /** Waits for the job to finish. A done one may come with a note: the receiver took only some of the files (F56). */
+  async function follow(t: Running, from: string, job: string, signal: AbortSignal): Promise<string | undefined> {
     let heard = Date.now();
     let wake = (): void => {};
     const stop = (): void => {
@@ -242,7 +272,7 @@ export function createFilesService(local: LocalHost): FilesService {
     for (;;) {
       let s;
       try {
-        s = await mac(from).call({ op: 'host.job', job });
+        s = await ask(mac(from), { op: 'host.job', job }, parseJobStatus);
         heard = Date.now();
       } catch (err) {
         if (signal.aborted) throw err;
@@ -254,7 +284,7 @@ export function createFilesService(local: LocalHost): FilesService {
           if (s.state === 'sending') t.state = 'sending';
           changed();
         }
-        if (s.state === 'done') return;
+        if (s.state === 'done') return s.error;
         if (s.state === 'failed' || s.state === 'cancelled') throw new FilesError('failed', s.error ?? s.state);
       }
       await new Promise<void>((r) => {
@@ -297,6 +327,24 @@ export function createFilesService(local: LocalHost): FilesService {
     }
   }
 
+  const sharedJobs = new Set<string>();
+  let sharedStarting = 0;
+  async function sharedPush(req: Extract<HostRequest, { op: 'host.push' }>): Promise<unknown> {
+    for (const job of [...sharedJobs]) {
+      const s = await local.call({ op: 'host.job', job }).catch(() => undefined);
+      if (s?.state !== 'waiting' && s?.state !== 'sending') sharedJobs.delete(job);
+    }
+    if (sharedJobs.size + sharedStarting >= SHARED_JOBS) throw new FilesError('failed', 'too many transfers are running: try again when one ends');
+    sharedStarting++;
+    try {
+      const started = await local.call(req);
+      sharedJobs.add(started.job);
+      return started;
+    } finally {
+      sharedStarting--;
+    }
+  }
+
   /** "~/x", "/Users/me/x" or "x" as a home-relative path on the given Mac. */
   function agentPath(host: string, p: string): string {
     if (p === '~') return '';
@@ -311,7 +359,7 @@ export function createFilesService(local: LocalHost): FilesService {
     handle,
     async handleHost(req: HostRequest, shared = false) {
       if (shared && !SHARED_OPS.has(req.op)) throw new FilesError('denied', `${local.name} only shares its files for reading`);
-      return local.call(req);
+      return shared && req.op === 'host.push' ? sharedPush(req) : local.call(req);
     },
     async handleAgent(req: AgentRequest) {
       switch (req.op) {

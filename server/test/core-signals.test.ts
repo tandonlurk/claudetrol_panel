@@ -2,12 +2,12 @@
 // sign-in links, and SIGHUP (the terminal closing) cleans up like SIGTERM. On macOS it runs in a pty, so its
 // stdin is a terminal, as with `npm start &`. Isolated tmux server and config dir; never --tunnel.
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync, writeSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, '../..');
@@ -130,5 +130,75 @@ describe(`server process and its terminal${PTY ? ' (in a pty)' : ''}`, () => {
     expect(await exited).toBe(0);
     expect(existsSync(runtimeFile)).toBe(false);
     expect(existsSync(sock)).toBe(false);
+  });
+});
+
+// A signal while startup is still in file sharing. The server is held there for certain, not by timing: it
+// reads its certificate from a named pipe, which blocks until the test writes one.
+describe('a signal before startup has finished', () => {
+  let dir = '';
+  let child: ChildProcess | undefined;
+  afterEach(() => {
+    if (child && child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  });
+
+  /** All of `data` into the non-blocking `fd`, as fast as the other end reads it. */
+  async function feed(fd: number, data: Buffer) {
+    const end = Date.now() + 20_000;
+    for (let at = 0; at < data.length;) {
+      try {
+        at += writeSync(fd, data, at);
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== 'EAGAIN' || Date.now() > end) throw e;
+        await new Promise((r) => setImmediate(r));
+      }
+    }
+  }
+
+  /** Sends `signal` while the server is blocked, then lets it go on. */
+  async function signalledEarly(signal: NodeJS.Signals) {
+    dir = mkdtempSync(join(tmpdir(), 'ct-early-'));
+    const pem = execFileSync('/usr/bin/openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=t', '-days', '1',
+      '-keyout', '/dev/stdout', '-out', '/dev/stdout'], { stdio: ['ignore', 'pipe', 'ignore'] });
+    const fifo = join(dir, 'localsend.pem');
+    execFileSync('mkfifo', [fifo]);
+    mkdirSync(join(dir, 'files-root'));
+    writeFileSync(join(dir, 'files.json'), JSON.stringify({ enabled: true, port: 0 }));
+    let said = '';
+    child = spawn(process.execPath, ['--inspect-port=0', '--import', 'tsx', 'server/src/index.ts', '--socket', `${SOCKET}-early`, '--port', '0'], {
+      cwd: root,
+      env: { ...process.env, CLAUDETROL_CONFIG_DIR: dir, CLAUDETROL_FILES_ROOT: join(dir, 'files-root'), CLAUDETROL_FILES_BIND: '127.0.0.1' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    child.stdout!.on('data', (d) => (said += d));
+    child.stderr!.on('data', (d) => (said += d));
+    const done = new Promise<[number | null, string | null]>((res) => child!.on('exit', (code, sig) => res([code, sig])));
+    // Opening the writing end succeeds as soon as the server is inside open().
+    const fd = await waitFor(() => {
+      try { return openSync(fifo, constants.O_WRONLY | constants.O_NONBLOCK); } catch { return undefined; }
+    }, 20_000, 'the server to read its certificate');
+    // A signal that interrupts open() makes it start over, after we have written and gone: it would wait for
+    // ever. So first get more into the pipe than it can hold (blank lines, which the certificate's reader
+    // skips): once that is accepted, the server is past open() and reading.
+    await feed(fd, Buffer.alloc(1024 * 1024, '\n'));
+    child.kill(signal);
+    try { await feed(fd, pem); } catch { /* it died of the signal */ }
+    closeSync(fd);
+    return { done, said: () => said };
+  }
+
+  it('SIGHUP exits cleanly, without going on to listen', async () => {
+    const s = await signalledEarly('SIGHUP');
+    expect(await s.done).toEqual([0, null]);
+    expect(s.said()).not.toContain('listening on');
+  });
+
+  it('SIGUSR1 is answered, not left to open the inspector', async () => {
+    const s = await signalledEarly('SIGUSR1');
+    await waitFor(() => (s.said().includes('still starting') ? true : undefined), 10_000, 'the answer to SIGUSR1');
+    expect(s.said()).not.toContain('Debugger listening');
+    child!.kill('SIGHUP');
+    expect(await s.done).toEqual([0, null]);
   });
 });

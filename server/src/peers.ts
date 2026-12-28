@@ -6,11 +6,13 @@ import { WebSocket, type RawData } from 'ws';
 import { MAX_INPUT_BYTES, WS_PATH } from '@claudetrol/shared';
 import { FEATURE_FILES } from '@claudetrol/shared';
 import type {
-  ClientMsg, FilesRequest, HostInfo, HostRequest, Key, PaneInfo, ServerMsg, SettableMode, TransfersMsg,
+  ClientMsg, FilesErrorCode, FilesRequest, HostInfo, HostRequest, IncomingRequest, Key, PaneInfo, ServerMsg, SettableMode,
+  Transfer, TransfersMsg,
 } from '@claudetrol/shared';
 import type { PeerConfig } from './config';
 import { describeError, FilesError } from './files/errors';
-import { parseHostRequest } from './files/parse';
+import { cleanText } from './files/localsend/protocol';
+import { capSaved, parseHostRequest } from './files/parse';
 import type { Capture, PaneId, ScreenSnapshot, SetModeResult } from './types';
 
 const PING_MS = 20_000;
@@ -25,6 +27,12 @@ const REFUSED_RETRY_MS = 60_000;
 /** File requests from the peer handled at once. */
 const MAX_SERVING = 8;
 const PEER_PANE_RE = /^%\d{1,10}$/;
+/** More scrollback lines than a history reply can have. */
+const MAX_PEER_LINES = 20_000;
+const MAX_PEER_PANES = 1000;
+const ERROR_CODES: ReadonlySet<unknown> = new Set<FilesErrorCode>([
+  'off', 'not_found', 'denied', 'no_space', 'offline', 'unsupported', 'too_many', 'bad_request', 'failed',
+]);
 
 export type PeerStatus = HostInfo['status'];
 
@@ -78,18 +86,90 @@ function describe(err: unknown): string {
   return err instanceof Error ? err.message.slice(0, 120) : String(err).slice(0, 120);
 }
 
-/** Everything the peer sends is data: keep only well-formed panes, with ids this server can namespace. */
+// Everything the peer sends is data (F60): each object is rebuilt field by field, so a wrong type or a deeply
+// nested extra can't reach a `JSON.stringify`, a sort or a string conversion later. Unknown fields are dropped.
+type Raw = Record<string, unknown>;
+const obj = (v: unknown): Raw | undefined => (typeof v === 'object' && v !== null && !Array.isArray(v) ? v as Raw : undefined);
+const str = (v: unknown, max: number): string | undefined => (typeof v === 'string' ? v.slice(0, max) : undefined);
+const num = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
+const count = (v: unknown): number => Math.max(0, num(v) ?? 0);
+/** An id is kept whole or not at all. */
+const isId = (v: unknown): v is string => typeof v === 'string' && v !== '' && v.length <= 200;
+const lines = (v: unknown[]): string[] => v.slice(-MAX_PEER_LINES).map((l) => (typeof l === 'string' ? l : ''));
+const each = <T>(v: unknown[], clean: (o: Raw) => T | undefined): T[] => v.flatMap((x) => {
+  const o = obj(x);
+  const y = o && clean(o);
+  return y ? [y] : [];
+});
+/** Drops the keys that have no value. */
+const defined = <T extends object>(o: T): T => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined)) as T;
+
+/** A file error another Mac sent: `code` and `error` may be anything. */
+export function remoteError(code: unknown, error: unknown): FilesError {
+  return new FilesError(ERROR_CODES.has(code) ? code as FilesErrorCode : 'failed',
+    (typeof error === 'string' && cleanText(error, 500)) || 'failed');
+}
+
+function cleanClaude(v: unknown): PaneInfo['claude'] {
+  const c = obj(v);
+  if (!c) return undefined;
+  const alert = obj(c.alert);
+  const kind = str(alert?.kind, 32);
+  const text = str(alert?.text, 200);
+  return defined({
+    state: (str(c.state, 32) ?? 'unknown') as NonNullable<PaneInfo['claude']>['state'],
+    mode: (str(c.mode, 32) ?? 'unknown') as NonNullable<PaneInfo['claude']>['mode'],
+    alert: kind !== undefined && text !== undefined ? { kind: kind as 'limit', text } : undefined,
+    sessionId: str(c.sessionId, 200),
+    lastEventAt: num(c.lastEventAt),
+  });
+}
+
+/** Only well-formed panes, with ids this server can namespace. */
 export function cleanPeerPanes(v: unknown): PaneInfo[] {
   if (!Array.isArray(v)) return [];
-  const out: PaneInfo[] = [];
-  for (const p of v) {
-    const o = p as Partial<PaneInfo> | null;
-    if (!o || typeof o !== 'object' || typeof o.id !== 'string' || !PEER_PANE_RE.test(o.id)) continue; // also drops a peer's own peers' panes
-    if (typeof o.kind !== 'string' || typeof o.cols !== 'number' || typeof o.rows !== 'number') continue;
-    const { host: _host, ...rest } = o as PaneInfo;
-    out.push(rest);
-  }
-  return out;
+  return each(v.slice(0, MAX_PEER_PANES), (o): PaneInfo | undefined => {
+    if (typeof o.id !== 'string' || !PEER_PANE_RE.test(o.id)) return undefined; // also drops a peer's own peers' panes
+    const cols = num(o.cols);
+    const rows = num(o.rows);
+    if (typeof o.kind !== 'string' || cols === undefined || rows === undefined) return undefined;
+    return defined({
+      id: o.id, kind: o.kind.slice(0, 16) as PaneInfo['kind'],
+      cols: Math.min(10_000, Math.max(0, cols)), rows: Math.min(10_000, Math.max(0, rows)),
+      target: str(o.target, 200) ?? '', session: str(o.session, 200) ?? '', window: count(o.window), index: count(o.index),
+      title: str(o.title, 500) ?? '', cwd: str(o.cwd, 4096) ?? '', command: str(o.command, 200) ?? '',
+      active: o.active === true,
+      left: num(o.left), top: num(o.top),
+      windowActive: typeof o.windowActive === 'boolean' ? o.windowActive : undefined,
+      claude: cleanClaude(o.claude),
+      agent: str(o.agent, 16) as PaneInfo['agent'],
+      busy: typeof o.busy === 'boolean' ? o.busy : undefined,
+    });
+  });
+}
+
+function cleanTransfer(o: Raw): Transfer | undefined {
+  const startedAt = num(o.startedAt);
+  if (!isId(o.id) || typeof o.state !== 'string' || startedAt === undefined) return undefined;
+  return defined({
+    id: o.id, from: str(o.from, 200) ?? '', to: str(o.to, 200) ?? '', title: cleanText(str(o.title, 500) ?? '', 200) || 'files',
+    files: count(o.files), bytes: count(o.bytes), done: count(o.done),
+    state: o.state.slice(0, 16) as Transfer['state'],
+    error: typeof o.error === 'string' ? cleanText(o.error, 500) : undefined,
+    by: (str(o.by, 16) ?? 'panel') as Transfer['by'],
+    startedAt, endedAt: num(o.endedAt),
+    saved: Array.isArray(o.saved) ? capSaved(o.saved.filter((p): p is string => typeof p === 'string')) : undefined,
+  });
+}
+
+function cleanRequest(o: Raw): IncomingRequest | undefined {
+  const expiresAt = num(o.expiresAt);
+  if (!isId(o.id) || expiresAt === undefined) return undefined;
+  return {
+    id: o.id, host: str(o.host, 200) ?? '', device: cleanText(str(o.device, 500) ?? '', 120) || 'device',
+    names: Array.isArray(o.names) ? o.names.filter((n): n is string => typeof n === 'string').slice(0, 5).map((n) => cleanText(n, 120)) : [],
+    files: count(o.files), bytes: count(o.bytes), expiresAt,
+  };
 }
 
 export function createPeerLink(opts: PeerLinkOptions): PeerLink {
@@ -142,6 +222,12 @@ export function createPeerLink(opts: PeerLinkOptions): PeerLink {
       const req = parseHostRequest(raw);
       if (!shares()) throw new FilesError('denied', 'files are not shared with this Mac');
       if (!req) throw new FilesError('bad_request', 'invalid request');
+      // F63: this shows up in no transfer list, so at least say it here.
+      if (req.op === 'host.push') {
+        const names = req.files.slice(0, 3).map((f) => cleanText(f.path, 120)).join(', ');
+        log(`peer ${name}: asked this Mac to send ${req.files.length} file(s) to ${req.ticket.addresses.join(' or ')} port ${req.ticket.port}: `
+          + `${names}${req.files.length > 3 ? ', …' : ''}`);
+      }
       sendRaw({ t: 'filesResult', id, ok: true, result: await serve!.handler(req) });
     } catch (err) {
       sendRaw({ t: 'filesResult', id, ok: false, ...describeError(err) });
@@ -251,7 +337,13 @@ export function createPeerLink(opts: PeerLinkOptions): PeerLink {
       } catch {
         return;
       }
-      handle(msg);
+      // F60: whatever a peer sends, this server stays up.
+      if (typeof msg !== 'object' || msg === null) return;
+      try {
+        handle(msg);
+      } catch (err) {
+        log(`peer ${name}: ignored a bad message (${describe(err)})`);
+      }
     });
     sock.on('unexpected-response', (_req, res) => {
       closeOnce(res.statusCode === 401 ? 'session refused' : `upgrade answered ${res.statusCode}`, res.statusCode === 401 || res.statusCode === 429);
@@ -267,6 +359,10 @@ export function createPeerLink(opts: PeerLinkOptions): PeerLink {
     return true;
   }
 
+  function keepListedScreens(): void {
+    for (const id of [...screens.keys()]) if (!panes.some((p) => p.id === id)) screens.delete(id);
+  }
+
   function sendInterest(): void {
     sendRaw({ t: 'subscribe', live: interest.live, preview: interest.preview });
   }
@@ -276,7 +372,8 @@ export function createPeerLink(opts: PeerLinkOptions): PeerLink {
       case 'hello': {
         attempt = 0;
         panes = cleanPeerPanes(msg.panes);
-        features = Array.isArray(msg.features) ? msg.features.filter((f) => typeof f === 'string') : [];
+        features = Array.isArray(msg.features) ? msg.features.filter((f) => typeof f === 'string').slice(0, 32) : [];
+        keepListedScreens();
         setStatus('online');
         if (features.includes(FEATURE_FILES) && shares()) sendRaw({ t: 'filesOffer', name: serve!.self });
         sendInterest();
@@ -285,28 +382,32 @@ export function createPeerLink(opts: PeerLinkOptions): PeerLink {
       }
       case 'panes':
         panes = cleanPeerPanes(msg.panes);
-        for (const id of [...screens.keys()]) if (!panes.some((p) => p.id === id)) screens.delete(id);
+        keepListedScreens();
         ee.emit('panes');
         return;
       case 'screen': {
         if (typeof msg.pane !== 'string' || !PEER_PANE_RE.test(msg.pane) || !Array.isArray(msg.lines)) return;
         if (msg.history) {
           for (const p of pending.values()) {
-            if (p.history?.pane === msg.pane && !p.history.lines) { p.history.lines = msg.lines; break; }
+            if (p.history?.pane === msg.pane && !p.history.lines) { p.history.lines = lines(msg.lines); break; }
           }
           return;
         }
+        if (!panes.some((p) => p.id === msg.pane)) return; // F64: a screen is kept only for a listed pane
         // This server numbers the screens itself, so a peer that restarted (its seq starts over) can't look stale.
         const seq = (seqs.get(msg.pane) ?? 0) + 1;
         seqs.set(msg.pane, seq);
-        const snap: ScreenSnapshot = { pane: msg.pane, seq, lines: msg.lines, ...(msg.cursor ? { cursor: msg.cursor } : {}) };
+        const x = num(msg.cursor?.x);
+        const y = num(msg.cursor?.y);
+        const snap: ScreenSnapshot = { pane: msg.pane, seq, lines: lines(msg.lines), ...(x !== undefined && y !== undefined ? { cursor: { x, y } } : {}) };
         screens.set(msg.pane, snap);
         ee.emit('screen', snap);
         return;
       }
       case 'event':
-        if (typeof msg.pane === 'string' && PEER_PANE_RE.test(msg.pane)) {
-          ee.emit('event', { pane: msg.pane, kind: msg.kind, at: msg.at, ...(msg.message !== undefined ? { message: msg.message } : {}) });
+        if (typeof msg.pane === 'string' && PEER_PANE_RE.test(msg.pane) && typeof msg.kind === 'string') {
+          const message = str(msg.message, 2000);
+          ee.emit('event', { pane: msg.pane, kind: msg.kind.slice(0, 32), at: num(msg.at) ?? Date.now(), ...(message !== undefined ? { message } : {}) });
         }
         return;
       case 'ack': {
@@ -314,7 +415,7 @@ export function createPeerLink(opts: PeerLinkOptions): PeerLink {
         if (!p) return;
         clearTimeout(p.timer);
         pending.delete(msg.id);
-        p.resolve(msg);
+        p.resolve(defined({ t: 'ack', id: msg.id, ok: msg.ok === true, error: str(msg.error, 500), mode: str(msg.mode, 32) as typeof msg.mode }));
         return;
       }
       case 'filesReply': {
@@ -323,15 +424,14 @@ export function createPeerLink(opts: PeerLinkOptions): PeerLink {
         clearTimeout(p.timer);
         filesPending.delete(msg.id);
         if (msg.ok) p.resolve(msg.result);
-        else p.reject(new FilesError(msg.code ?? 'failed', String(msg.error ?? 'failed').slice(0, 500)));
+        else p.reject(remoteError(msg.code, msg.error));
         return;
       }
       case 'transfers':
         if (typeof msg.self !== 'string' || !Array.isArray(msg.transfers) || !Array.isArray(msg.requests)) return;
         transfers = {
-          ...msg,
-          transfers: msg.transfers.filter((t) => typeof t?.id === 'string'),
-          requests: msg.requests.filter((r) => typeof r?.id === 'string'),
+          t: 'transfers', self: msg.self.slice(0, 200),
+          transfers: each(msg.transfers, cleanTransfer), requests: each(msg.requests, cleanRequest),
         };
         ee.emit('transfers');
         return;

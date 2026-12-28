@@ -35,7 +35,8 @@ export function parseInfo(v: unknown): DeviceInfo | undefined {
   const port = o.port ?? LOCALSEND_PORT;
   if (!Number.isInteger(port) || (port as number) < 1 || (port as number) > 65535) return undefined;
   return {
-    alias: cleanText(o.alias, 64) || 'device',
+    // Shown where a name is expected, and used as a folder name: it must not read as a path (F50).
+    alias: cleanText(o.alias.slice(0, 256).replace(/[/\\]/g, '_'), 64) || 'device',
     version: typeof o.version === 'string' ? o.version.slice(0, 16) : '2.0',
     ...(typeof o.deviceModel === 'string' ? { deviceModel: cleanText(o.deviceModel, 64) } : {}),
     ...(typeof o.deviceType === 'string' ? { deviceType: o.deviceType.slice(0, 16) } : {}),
@@ -48,7 +49,8 @@ export function parseInfo(v: unknown): DeviceInfo | undefined {
 
 /** One line of someone else's text: no control characters, no bidi tricks. */
 export function cleanText(s: string, max: number): string {
-  return [...s.replace(/[\0-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, ' ').trim()].slice(0, max).join('');
+  // Cut before spreading: `s` can be megabytes.
+  return [...s.slice(0, max * 4).replace(/[\0-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, ' ').trim()].slice(0, max).join('');
 }
 
 /** Offered files by id, or undefined if any of them is malformed. */

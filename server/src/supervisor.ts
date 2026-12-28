@@ -34,7 +34,7 @@ export interface SuperviseOptions {
 export interface TunnelSupervisor {
   /** Kill cloudflared and never start another. Safe to call more than once. */
   stop(): void;
-  /** Resolves once supervision has ended: after stop() or giveUp. */
+  /** Resolves once supervision has ended, after stop() or giveUp, and cloudflared has exited. */
   done: Promise<void>;
 }
 
@@ -94,6 +94,7 @@ export function superviseTunnel(o: SuperviseOptions): TunnelSupervisor {
       }
       if (signal.aborted) {
         tunnel.stop();
+        await tunnel.exited;
         return;
       }
 

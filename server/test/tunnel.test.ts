@@ -161,7 +161,22 @@ describe('startTunnel (fake cloudflared)', () => {
     const child = await pid();
     abort.abort();
     await failed;
-    expect(await gone(child)).toBe(true);
+    expect(alive(child)).toBe(false); // rejects only once it's gone
+  });
+
+  it('stop() SIGKILLs a cloudflared that does not exit on SIGTERM', async () => {
+    const { fake, pid } = withPid('draining', `
+      process.on('SIGTERM', () => {});
+      process.stderr.write('INF https://drains.trycloudflare.com\\n');
+      setTimeout(() => {}, 30_000); // ends by itself, should the test fail
+    `);
+    const listeners = process.listenerCount('exit');
+    const t = await startTunnel(1, { bin: process.execPath, binArgs: [fake], timeoutMs: 5000, killGraceMs: 100 });
+    const child = await pid();
+    t.stop();
+    expect((await t.exited).status).toBe('SIGKILL');
+    expect(alive(child)).toBe(false);
+    expect(process.listenerCount('exit')).toBe(listeners);
   });
 
   it('rejects after the timeout', async () => {

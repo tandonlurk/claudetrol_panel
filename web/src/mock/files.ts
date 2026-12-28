@@ -142,7 +142,7 @@ export class MockFiles {
   /** A nearby phone asks to send something. */
   incoming(): void {
     const id = `r${++this.n}`;
-    this.requests = [{
+    this.requests = [...this.requests, {
       id, host: 'studio', device: 'Landon’s iPhone', names: ['IMG_2041.HEIC', 'IMG_2042.HEIC', 'IMG_2043.MOV'], files: 3, bytes: 212_000_000,
       expiresAt: Date.now() + 60_000,
     }];

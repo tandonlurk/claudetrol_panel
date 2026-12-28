@@ -26,6 +26,7 @@ The internal server interfaces are in `server/src/types.ts`, and the on-disk con
 - Stylesheets are global: give each component its own class prefix and grep for it first (`.pt` is the pane terminal; party art is `.pty`). Check new UI in a browser, since tests run without a DOM.
 - Ports: the server on `7777`, the Vite dev server on `5173`.
 - Server modules use `execFile` for tmux, never a shell string.
+- A regex or loop over outside text (names, screens, messages) must be linear and length-capped, since it blocks the whole server. Time it on a 4,000-character run of spaces and of a repeated match.
 
 ## Commands
 ```bash

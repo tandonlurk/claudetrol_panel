@@ -1,11 +1,12 @@
 # Claudetrol security review
 
-- **Date:** 2026-12-04 (server review, F1–F13); 2026-12-05 (`web/` review, F14–F17; re-verification of F1–F17 against the fixes, and new findings F18–F21; in round 2, an independent review of B-front's round-1 `web/` changes, F22–F24; then a re-verification of F14–F24 against round 2's fixes, and a review of the new round-2 work, F25–F28); 2026-12-08 (round 3: a review of `692075c`, the status colours and the layout view, F29–F39, §8)
+- **Date:** 2026-12-04 (server review, F1–F13); 2026-12-05 (`web/` review, F14–F17; re-verification of F1–F17 against the fixes, and new findings F18–F21; in round 2, an independent review of B-front's round-1 `web/` changes, F22–F24; then a re-verification of F14–F24 against round 2's fixes, and a review of the new round-2 work, F25–F28); 2026-12-08 (round 3: a review of `692075c`, the status colours and the layout view, F29–F39, §8); 2026-12-27 (round 4: the first review of file sharing and peers, F40–F97, §9)
 - **Scope:**
   - Server review: `server/src/*.ts`, `hooks/claudetrol-hook.sh`, `scripts/install-hooks.ts`. Also read for context: `AGENTS.md`, `docs/PROTOCOL.md`, `shared/src/protocol.ts`, `server/src/types.ts`, `web/vite.config.ts`, `web/src/lib/ansi.ts`, `web/src/views/TerminalView.tsx`, `web/index.html`.
   - `web/` review: everything under `web/src`, plus `web/index.html`, `web/public/manifest.webmanifest`, `web/vite.config.ts` and the production build in `web/dist`.
   - Round 2's re-verification: the round-2 changes in `server/`, `scripts/` and `web/` (`git diff 1d522bb 5b5de33`), and P6–P8 in `docs/PROTOCOL.md`.
   - Round 3's review: `git show 692075c`, and the code it newly exposes (§8.1).
+  - Round 4's review: file sharing (P16) and peers (P15) at `17d7723`, and the fixes to them (§9.1).
 - **Code state:** the server review used the working tree at 18:30 on 2026-12-04 (newest source change 18:14). The `web/` review used the tree at 06:30 on 2026-12-05, before any B-front change. Other groups were still editing, so line numbers may drift.
   - The re-verification (2026-12-05) used server files last changed at 06:28 (`hooks/claudetrol-hook.sh` 06:13, `scripts/install-hooks.ts` 06:25), and the `web/` tree with B-front's changes as of 07:10.
   - The round-2 independent review (§3.6) used commit `1d522bb`. Its links point at the working tree, where the cited lines hadn't moved.
@@ -29,6 +30,8 @@
     - agents or tools that can write files in this repo.
 
 ## 1. Bottom line
+
+**Update, 2026-12-27 (round 4, §9).** File sharing and peers have had their first security review. It found two High issues (F50: the name a nearby device gave itself could put received files outside the inbox; F67: one request from the network ended the server), two Medium (F51: an unauthenticated request stalled the server; F60: a message from a peer ended it), fourteen Low and twenty-two Info. The High, Medium and Low ones are fixed, except that F70's fix has only its author's check, F52–F54 and F69 are still possible for someone with several addresses on the network, and F42 can still show a hidden file's size and date. F67 was introduced by one of the fixes. The fixes to these findings were re-checked by the reviewers; a few other fixes from the same day were not (§9.1). Nothing has been tried on real devices (§9.5). The statements below describe rounds 1–3, which didn't cover file sharing or peers.
 
 **Update, 2026-12-13.** F28 and F35–F38 are fixed, and cloudflared is now restarted if it exits (P11). These changes have tests but no independent security review. F18, F33, F34 and F39 are still open. The statements below, and the finding texts, describe the code before these changes.
 
@@ -1554,6 +1557,19 @@ None of these blocks a test on a real phone. The owners follow round 2's split o
 14. **F37: label lookups** (web): use `Object.hasOwn`, or maps with a null prototype.
 15. **Optional** (ws): an independent check of F29 and F30, which only their author checked (§8.1).
 
+**Added by round 4 (2026-12-27, §9).** None of these lets anyone in without a sign-in.
+
+16. **Real devices** (the user): the file sharing steps in [REMOTE-TESTING.md](REMOTE-TESTING.md).
+17. **An independent check** of what only its author or the coordinator has checked (§9.1).
+18. **F63, the rest:** show sends made for a shared peer in the transfer list, stop them when `share` goes off, and perhaps accept only private-network addresses in their tickets.
+19. **F52–F54 and F69** with several addresses on the same network (§9.3).
+20. **F42, F44:** a listing can still show a hidden file's size and date under a swap race, and a link straight to a missing excluded file answers "not found". Unconfirmed: the `.key` content check still opens by path ([scope.ts:79](../server/src/files/scope.ts#L79)).
+21. **Uncaught errors:** `index.ts` has no `uncaughtException` handler, so a throw from any timer or listener still ends the server. One that logs and carries on is worth considering while the panel is the only way in.
+22. **Listings and search results from another Mac** are passed to the app as received. They can't end the server, but a malformed one could break the Files screen.
+23. **A hard kill** (SIGKILL) of the server leaves cloudflared running (§9.3, B1). It needs a watchdog, or a check at the next start.
+24. **Smaller:** F93; only 20 running transfers from one other Mac are shown, so any beyond that can't be cancelled from the hub; a Mac receiving from a hub that it doesn't list as a peer shows no transfer, so it can't cancel there; F95–F97; and, from reading only, an upload that fails on a file system error puts the absolute path in the transfer list.
+25. **A timing-sensitive test:** "SIGUSR1 is answered…" in [server/test/core-signals.test.ts](../server/test/core-signals.test.ts) failed in one full run. **Done:** it was a race in the test, not in the server.
+
 ### 7.2 Round 2's list (2026-12-05)
 
 Server items are for Group A (A-harden or A-lead). `web/` items are for B-front. In round 2 they went to R2-server-core (F16's server half, F18, F19, F21), R2-server-ws (F20) and R2-web (F14, F15, F17, F22–F24). The status after each item is as of round 2's re-verification.
@@ -1905,3 +1921,210 @@ A symbol given to one pane then shows up on another. A renamed session loses its
 | the new and rewritten tests on a pristine copy of `53f7274` | they fail without the fixes (T8) |
 
 The timing-sensitive test of §7.1, item 9, passed in all 5 of this round's runs of the server suite. What's left is in §7.1, items 10–15.
+
+## 9. Round 4: file sharing and peers (reviewed 2026-12-27)
+
+File sharing (P16, off by default) lets the panel browse each Mac's home folder and copy files between Macs and LocalSend devices. Peers (P15) put several Macs' panes on one page. Neither had been reviewed. This section reviews both, and its findings start at F40. The numbers F48, F49, F59, F71–F79 and F84–F89 aren't used.
+
+**Bottom line.** A stranger on the same network was the one who mattered: with file sharing on, they could write outside the received-files folder after one tap (F50), and stall or stop the server that serves the panel (F51, F67). A faulty or hostile peer could stop it too (F60). Those are fixed. The review found no way past sign-in, and no way for a path, a symlink, letter case or a Unicode form to get a hidden file, `~/Library` or a listed credential name out, short of a race that needs a local process (F42).
+
+### 9.1 Scope and method
+
+**Scope.**
+- **What can be read** (R1): `server/src/files/{scope,browse,parse,index}.ts` and their callers.
+- **Transfers** (R2): `server/src/files/{service,host,inbox,space}.ts` and `files/localsend/`. The attacker is a stranger on the same network who can reach the LocalSend port and send multicast.
+- **Peers and agents** (R3): the files parts of `server/src/{peers,composite,ws,http}.ts`, `hooks/claudetrol-files.mjs` and `scripts/{files,install-files}.ts`.
+- **Also:** a tunnel left running after the server stopped (B1), the Files screen in a browser (T1), and a test of transfers between two servers on one Mac (T2).
+
+**Code state.** The reviews read `17d7723`. The fixes are changes on top of it, and the links and line numbers below are for the tree with those changes. The working notes are not in this repository.
+
+**Who checked what.** R1, R2 and R3 reviewed and wrote no code. X1 (transfers), X2 (peers, service and scripts) and X3 (what can be read) wrote the fixes, each with tests.
+- R1 re-checked X3's fixes (F40–F46, then F90–F92 and F94), R2 X1's (F50–F58, then F67–F69), and R3 X2's (F60–F66, then F80–F83).
+- The re-checks found new problems, two of them introduced by the fixes: **F67**, High, a crash from the F52 fix, and **F91**, a search queue that could stay stuck, from the F41 fix. Both are fixed and re-checked.
+- **Not checked by anyone independent:**
+  - The Files screen fixes (T1) and the position of pop-up notices over an incoming request: read by the coordinator of the work, and checked in headless Chrome.
+  - B1's tunnel fix: R3 ran the shutdown paths against a fake `cloudflared` with it in place, but did not review the change itself.
+  - The F70 fix, made after R2's last pass: only its author.
+  - The fixes to T2's four bugs: only their authors. R2 stopped the receiver with uploads in flight without reporting whether the partial files were gone.
+
+**Tests.** After all the fixes, `npm test -w server` (26 files, 650 tests) and `npm test -w web` (15 files, 176 tests) pass, run side by side, and `npm run typecheck` is clean.
+
+**Isolation.** Test servers used their own tmux sockets, ports, temporary config folders and stand-in home folders with dummy files. cloudflared was never run; a fake stood in for it. The default tmux server, `~/.claude` and `~/.config/claudetrol` weren't changed.
+
+### 9.2 Summary
+
+| # | Severity | Status | Finding |
+|---|---|---|---|
+| F40 | Low | Fixed | The credential-name rules missed backup copies and common secret files |
+| F41 | Low | Fixed | A broad search stalled the whole server |
+| F42 | Low | Fixed, except size and date | Swapping a parent folder for a link between check and open read a hidden file |
+| F43 | Info | Fixed | Some error messages held the absolute path |
+| F44 | Info | Fixed, except a dangling link | Through a link, "denied" and "not found" told whether an excluded file existed |
+| F45 | Info | Fixed | Search timing could reveal a matching file that was refused |
+| F46 | Info | Fixed | A link to the home folder got round "not the whole home folder" |
+| F47 | Info | Open (by design) | A hard link to a hidden file is served under its new name |
+| F50 | **High** | Fixed | The sender's name was used as a folder path, so files could land outside the inbox |
+| F51 | Medium | Fixed | One unauthenticated request stalled the server and could take hundreds of MB |
+| F52 | Low | Partly fixed | Trickling connections could block all receiving indefinitely |
+| F53 | Low | Partly fixed | A stranger could hold the only prompt and raise it again without limit |
+| F54 | Low | Fixed for one address | The nearby-device list could be filled with fakes |
+| F55 | Info | Fixed | Transfer titles and the other side's error text weren't cleaned |
+| F56 | Info | Fixed | A send showed "done" when the receiver took nothing |
+| F57 | Info | Fixed | Shortening a long file name was quadratic |
+| F58 | Info | Fixed | Discovery connected to whatever source address a UDP packet claimed |
+| F60 | Medium | Fixed | A peer could end the hub with one message |
+| F61 | Low | Fixed | A peer's error text reached an agent's terminal unfiltered |
+| F62 | Info | Fixed | A peer's file list was used unchecked and could inflate the available space |
+| F63 | Info | Partly fixed | A shared peer chooses where the hub sends, and nothing recorded it |
+| F64 | Info | Fixed | No limit on push jobs or on screens stored for a peer |
+| F65 | Info | Fixed | A peer's transfer entries could push the hub's own out of the list |
+| F66 | Info | Fixed | `files:install` followed links and overwrote its backup |
+| F67 | **High** | Fixed | One request with no certificate ended the server |
+| F68 | Low | Fixed | Withdrawing just before the timeout avoided the growing pause |
+| F69 | Low | Fixed for trusted devices | Two addresses could keep every large offer out |
+| F70 | Low | Fixed (not re-checked) | A `101` answer left a send stuck, and Cancel did nothing |
+| F80 | Low | Fixed | A peer's long lists of saved paths could end the hub |
+| F81 | Low | Fixed | `claudetrol-files ls` printed a peer's `hidden` field raw |
+| F82 | Info | Fixed | The log of a peer's send named only the first address |
+| F83 | Info | Fixed | A shared peer could use up every send slot |
+| F90 | Low | Fixed | Duplicate and rotated copies of secret files were still served |
+| F91 | Low | Fixed | One disk call that never returned stopped all searches until a restart |
+| F92 | Info | Fixed | A broad search could miss the exact match |
+| F93 | Info | Open | One client can push another's waiting search out of the queue |
+| F94 | Info | Fixed for folders | Some ordinary names became hidden |
+| F95 | Info | Open | A queued search can outlast the 20 s request timeout |
+| F96 | Info | Open (unconfirmed) | Disk calls that were given up on still hold Node's file system threads |
+| F97 | Info | Open | Some copy names still get through |
+
+### 9.3 Findings
+
+### F40, F90 — Secret files under other names (round 4)
+
+- **Severity:** Low. **Where:** the name rules in [scope.ts:10-75](../server/src/files/scope.ts#L10-L75).
+- **Problem.** `credentials.json.bak`, `server.pem.bak`, `terraform.tfstate`, `recovery-codes.txt` and `passwords.docx` could be listed, searched and fetched, also by a shared peer or an agent. After the first fix, so could `passwords (1).docx`, `wallet copy.dat` and `server.pem.1` (F90).
+- **Fix.** Backup, copy and archive endings are ignored when matching, and more names are known.
+- **Residuals.** The rules go by name, so no list is complete. A zipped private `.key` passes, because the content check sees a zip file, as for a Keynote deck.
+- **Status:** Fixed.
+
+### F41, F91 — Search and the server's one thread (round 4)
+
+- **Severity:** Low. Signed-in clients and peers only. **Where:** [browse.ts:107](../server/src/files/browse.ts#L107), [:139](../server/src/files/browse.ts#L139).
+- **Problem.** A one-letter search ranked every Spotlight hit on the main thread: 200,000 stubbed hits stalled the server for 1.2 s, and searches could pile up. The first fix ran one search at a time, so a single folder read that never returned (a dead mount, say) then stopped search for everyone until a restart (F91).
+- **Fix.** At most 5,000 hits are ranked and 4 MiB of output read; one search runs at a time and 4 wait; a search stops looking after 11 s (2 s when another waits), gives up its turn even if a disk call hangs, and answers `partial`.
+- **Status:** Fixed.
+
+### F42 — A folder swapped for a link (round 4)
+
+- **Severity:** Low. It needs a local process that can rename and link inside the home folder while a request runs.
+- **Where:** [scope.ts:99](../server/src/files/scope.ts#L99), [:188](../server/src/files/scope.ts#L188).
+- **Problem.** The open refused a link only as the last part of the path. Swapping a parent for a link to `.ssh` read the hidden file in 7 of 365,245 tries.
+- **Fix.** macOS `O_NOFOLLOW_ANY`, and folders are listed by inode. The same race read nothing in 222,193 tries.
+- **Residuals.** Under the race, a listing can show the hidden file's size and date.
+- **Status:** Fixed for content and names.
+
+### F50 — A device name with `/` in it escaped the inbox (round 4)
+
+- **Severity:** High. A stranger on the network, after one tap on Accept; a device trusted with "Always accept" needed no tap.
+- **Where:** [inbox.ts:12](../server/src/files/inbox.ts#L12), [:60](../server/src/files/inbox.ts#L60), [protocol.ts:39](../server/src/files/localsend/protocol.ts#L39).
+- **Problem.** The inbox folder was named after the sender's chosen name, and `/` wasn't replaced. A device calling itself `x/../../somewhere` wrote outside the inbox and outside the home folder. Existing files were never overwritten and file names couldn't start with a dot, but a new file in a folder that runs what it holds would have been enough (reasoned, not run).
+- **Fix.** `/` is replaced, both in the name on arrival and in folder names, and the inbox refuses a folder that isn't directly inside it.
+- **Status:** Fixed.
+
+### F51 — Parsing before checking (round 4)
+
+- **Severity:** Medium. **Where:** [receiver.ts:18-20](../server/src/files/localsend/receiver.ts#L18-L20), [:239](../server/src/files/localsend/receiver.ts#L239).
+- **Problem.** A 4 MB offer was read and parsed before the sender's certificate was looked at. Four connections repeating one stalled the server by up to 0.6 s at a time and took about 930 MB.
+- **Fix.** No certificate, no reading. An offer is at most 2 MiB and 100,000 `{`, `[` or `,`.
+- **Status:** Fixed.
+
+### F52, F53, F54, F69 — What a stranger on the network can still hold up (round 4)
+
+- **Severity:** Low. Availability of file sharing only; the panel is unaffected.
+- **Where:** [receiver.ts:22-30](../server/src/files/localsend/receiver.ts#L22-L30), [:205](../server/src/files/localsend/receiver.ts#L205), [host.ts:48-61](../server/src/files/host.ts#L48-L61), [discovery.ts:11-12](../server/src/files/localsend/discovery.ts#L11-L12).
+- **Problem.** From one address, one could hold all 64 connections (F52), raise the only prompt again and again (F53), or fill the device list so the real phone wasn't shown (F54). Certificates are free.
+- **Fix.** 16 connections per address and a deadline on everything but uploads; 3 prompts at once, one per device and address, with a pause that grows after a "no"; 2 list entries per address, the oldest entry giving way, and the address shown when two share a name; large offers from unknown devices are limited per address, and trusted devices and your own Macs skip that limit (F69).
+- **Residuals, all needing several addresses.** 4 can fill the connections, about 20 s at a time, repeatably. 3 can hold every prompt, and new ones can keep raising them. 32 can push a real device off the list until it announces again, and names that differ only by a look-alike character aren't marked, so the user could send files to an impostor. 8 can keep an unknown device's offer of more than a few hundred files waiting.
+- **Status:** Partly fixed.
+
+### F60 — A peer could end the hub (round 4)
+
+- **Severity:** Medium. It takes a compromised or faulty peer, or someone on the path of a plain-`http` peer. It did not need file sharing.
+- **Where:** [peers.ts:129](../server/src/peers.ts#L129), [:341](../server/src/peers.ts#L341).
+- **Problem.** A message of `null`, or a field of the wrong type or nested very deep, threw where nothing caught it. The process exited, and the peer could do it again after a restart.
+- **Fix.** Everything a peer sends is rebuilt field by field, and a message that throws is logged and ignored. Its answers to file requests are checked too.
+- **Status:** Fixed.
+
+### F61, F81 — A peer's text in an agent's terminal (round 4)
+
+- **Severity:** Low. **Where:** [claudetrol-files.mjs:69](../hooks/claudetrol-files.mjs#L69), [:114](../hooks/claudetrol-files.mjs#L114), [:143](../hooks/claudetrol-files.mjs#L143).
+- **Problem.** A peer's error message, and then its `hidden` field (F81), reached the terminal with escape sequences and newlines, so a peer could write lines that looked like instructions into an agent's tool output.
+- **Fix.** Every value from another Mac is cleaned or type-checked before printing. The installed command is a copy: run `npm run files:install` again.
+- **Status:** Fixed.
+
+### F67 — One request ended the server (round 4, from the F52 fix)
+
+- **Severity:** High. Anyone on the network, no certificate needed, with file sharing on.
+- **Where:** [receiver.ts:200-205](../server/src/files/localsend/receiver.ts#L200-L205).
+- **Problem.** The new deadline destroyed `req.socket`, which is `null` once an oversized request has been half read. The error was thrown from a timer, and the process exited about 15 s after the request.
+- **Fix.** The socket is taken before anything is read.
+- **Status:** Fixed.
+
+### F68 — Giving up to avoid the pause (round 4)
+
+- **Severity:** Low. **Where:** [host.ts:53-61](../server/src/files/host.ts#L53-L61).
+- **Problem.** A prompt the sender abandoned cost a flat 5 s, so giving up at 59 s kept a prompt on screen almost all the time.
+- **Fix.** Only the first withdrawal costs 5 s; later ones count as a "no".
+- **Status:** Fixed.
+
+### F70 — A send that never ended (round 4)
+
+- **Severity:** Low. A hostile device you send to, or one that answers discovery. **Where:** [sender.ts:104-114](../server/src/files/localsend/sender.ts#L104-L114), [:198](../server/src/files/localsend/sender.ts#L198).
+- **Problem.** A receiver answering `101 Switching Protocols` produced neither a response nor an error. The send couldn't be cancelled, and 16 such sends used up every send slot until a restart. The code predates the fixes; the F64 limit made it bite.
+- **Fix.** A closed request now counts as a failure, each exchange has an overall deadline, and a cancel no longer waits for the receiver.
+- **Status:** Fixed, with tests. Only its author has checked it.
+
+### F80 — Saved paths could grow without limit (round 4)
+
+- **Severity:** Low. A hostile peer and about 33 transfers to it.
+- **Where:** [parse.ts:71](../server/src/files/parse.ts#L71).
+- **Problem.** Each finished transfer kept up to 16 MB of paths from the other Mac, until encoding the list threw and the process exited.
+- **Fix.** A transfer keeps at most 200 paths and 32,000 characters.
+- **Status:** Fixed.
+
+### B1 — cloudflared outlived the server (round 4)
+
+Not numbered with the findings: it was seen while working, not found by review. cloudflared takes up to 30 s to leave after SIGTERM, and the server exited after about 50 ms; one that ignored the signal was left for good. A leftover tunnel keeps forwarding its address to the port. The server now sends SIGKILL after 1.5 s ([tunnel.ts:40](../server/src/tunnel.ts#L40)) and waits for it to exit ([index.ts:136](../server/src/index.ts#L136)). A SIGKILL of the server itself still leaves it behind. The real cloudflared wasn't run. Related: with file sharing on, the signal handlers had moved behind the start of file sharing, against F21; they are installed first again ([index.ts:155](../server/src/index.ts#L155)).
+
+### Info findings
+
+- **F43–F46:** errors now carry no path; a link into an excluded place answers "denied" whether or not the target exists (except a link straight to a missing file); the slow search no longer depends on refused hits; a link to the home folder is refused as a choice.
+- **F47:** `ln ~/.ssh/id_ed25519 ~/notes.txt` makes `notes.txt` shareable. The rules go by path, and making the link takes access to the file.
+- **F55–F58:** titles and the other side's messages are cleaned and cut; a send that nothing was taken from fails, and a partly taken one says how many; long names are cut first; discovery answers only addresses on a local subnet.
+- **F62:** another Mac's file list, ticket, status and space figures are checked before use.
+- **F63:** each send a shared peer asks for is now logged in the server's terminal. It still isn't in the transfer list, isn't stopped by `share off`, and may go to any address.
+- **F64–F66, F82, F83:** at most 16 sends run at once, 8 of them for shared peers; screens are kept only for listed panes; each other Mac gets at most 20 transfers and 4 prompts in the list, and can't push out running ones; the installer replaces files instead of writing through links and keeps the first backup; the log names every address.
+- **F92–F94:** up to 200 exact name matches are still found past the 5,000 cap; F93 is left; folders called `credentials` and the like are shown again, while the files of those names, and documents such as `secrets.md`, stay hidden on purpose.
+- **F95:** with a disk that hangs and several searches queued, the last can answer after 24 s, and its caller sees "did not answer".
+- **F96** (reasoned, not reproduced): giving up on a disk call doesn't stop it, so a folder that truly hangs could tie up Node's four file system threads and stall every file read. The code before the fixes did the same.
+- **F97:** `credentials 2`, `wallet 2.dat`, `passwords[1].docx` and `server.pem.swp` are still served. No list of names is complete.
+
+**Also found in testing, and fixed.** A cancel by a nearby sender showed as failed; stopping the receiving server left a partial file until the next start; a lost connection showed as `write EPIPE`; a failed multicast announcement was silent. In the Files screen, among smaller things, an incoming request could move under the finger so that a stray tap accepted it, and it now ignores taps for a moment, as in F32.
+
+### 9.4 What held up
+
+- **Paths:** `..`, absolute paths, NUL bytes, stable links to `.ssh`, `~/Library` or outside home, letter case and Unicode folding, and names with control characters were all refused. `mdfind` gets the query through `execFile`, and its results go through the same checks.
+- **Accepting without a tap:** the ticket and trust checks use the fingerprint the sender proved, so a claimed one gets nowhere. A ticket can't be used by another certificate or twice, and an upload or cancel from the wrong certificate is refused.
+- **Received files:** `..`, `.ssh`, absolute paths and bidi controls in names come out safe; an existing file or link is never followed or overwritten; wrong sizes are rejected and leave nothing; files are saved without execute permission.
+- **Space:** offers over the limit are refused, and two can't both take the last of it.
+- **Peers:** with `share` off every call is refused; with it on only list, search, manifest, push, job and stop run. A peer can't reach a third Mac through the hub. `share off` takes effect at once.
+- **Agents:** `/api/files` isn't reachable over TCP by any variant of the path, needs the hook secret on the Unix socket, and refuses send, delete and answer.
+
+The agent limit belongs to the `claudetrol-files` command and `/api/files`. It is not a sandbox: a program running as the user can read the token, sign in to `/ws` and do anything the app can.
+
+### 9.5 Not tested
+
+- Real devices: an iPhone, Safari, the real LocalSend app, a second Mac, a real network, real multicast and the macOS Local Network permission. It isn't known whether LocalSend opens more than 16 upload connections, which would now be dropped.
+- Real Spotlight (hit counts, timing), and folders under iCloud Drive, macOS privacy protection, or on external and network volumes.
+- The real cloudflared, a server signalled during an active transfer, and a really full disk.
+- The web app against a peer's rebuilt panes, and `files:install` against a real home folder.
+- Reasoned about only: received files are likely saved without the quarantine attribute; a linked folder that the user or an agent places in the inbox would be followed; and nothing but Cancel stops an accepted sender from holding its space reservation by sending very slowly.

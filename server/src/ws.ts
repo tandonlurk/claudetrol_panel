@@ -12,6 +12,7 @@ import {
 import { PEER_NAME_RE } from './config';
 import { describeError, FilesError } from './files/errors';
 import { parseFilesRequest, parseHostRequest } from './files/parse';
+import { remoteError } from './peers';
 import type { RemoteHost } from './files/service';
 import { createHostPolicy } from './hosts';
 import type { PaneEvent, ScreenSnapshot, ServerDeps } from './types';
@@ -181,7 +182,7 @@ export function parseClientMessage(raw: string): ParseResult {
       if (!Array.isArray(keys) || keys.length === 0) return fail('keys must be a non-empty array');
       if (keys.length > MAX_KEYS_PER_MSG) return fail('too many keys');
       for (const k of keys) {
-        if (typeof k !== 'string' || !KEY_SET.has(k)) return fail(`invalid key: ${String(k).slice(0, 16)}`);
+        if (typeof k !== 'string' || !KEY_SET.has(k)) return fail(`invalid key: ${typeof k === 'string' ? k.slice(0, 16) : typeof k}`);
       }
       return { ok: true, msg: { t, id, pane, keys: keys as Key[] } };
     }
@@ -385,7 +386,7 @@ export function attachWebSocket(server: Server, deps: ServerDeps, opts: WebSocke
     clearTimeout(p.timer);
     c.hub!.pending.delete(msg.id);
     if (msg.ok === true) p.resolve(msg.result);
-    else p.reject(new FilesError(msg.code ?? 'failed', String(msg.error ?? 'failed').slice(0, 500)));
+    else p.reject(remoteError(msg.code, msg.error));
   }
 
   // ----- upgrade gate -----
@@ -438,7 +439,12 @@ export function attachWebSocket(server: Server, deps: ServerDeps, opts: WebSocke
       }
       if (isBinary) return send(c, { t: 'error', message: 'binary messages are not supported' });
       const buf = Buffer.isBuffer(data) ? data : Array.isArray(data) ? Buffer.concat(data) : Buffer.from(data);
-      handleMessage(c, buf.toString('utf8'));
+      try {
+        handleMessage(c, buf.toString('utf8'));
+      } catch (err) {
+        // F60: a message that trips us up must not end the server.
+        console.warn(`[claudetrol] ignored a bad WebSocket message: ${errorMessage(err)}`);
+      }
     });
     const hosts = store.getHosts?.();
     send(c, { t: 'hello', protocol: PROTOCOL_VERSION, serverVersion, panes: store.getPanes(), ...(hosts ? { hosts } : {}), ...(files ? { features: [FEATURE_FILES] } : {}) });

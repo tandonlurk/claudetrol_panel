@@ -76,6 +76,8 @@ describe.skipIf(!SAFE)('server with --tunnel when cloudflared exits', () => {
       fs.appendFileSync(${JSON.stringify(pidFile)}, process.pid + '\\n');
       const n = fs.readFileSync(${JSON.stringify(pidFile)}, 'utf8').trim().split('\\n').length;
       process.stderr.write('INF |  https://fake-' + n + '.trycloudflare.com  |\\n');
+      // Like the real one, which drains for 30s after SIGTERM before it exits.
+      process.on('SIGTERM', () => setTimeout(() => process.exit(0), 30_000));
       setInterval(() => {}, 1000);
     `);
     chmodSync(join(bin, 'cloudflared'), 0o755);
@@ -131,10 +133,10 @@ describe.skipIf(!SAFE)('server with --tunnel when cloudflared exits', () => {
     expect(spawned()).toHaveLength(2);
   });
 
-  it('on SIGTERM stops cloudflared, starts no other and removes runtime.json', async () => {
+  it('on SIGTERM stops cloudflared before exiting, starts no other and removes runtime.json', async () => {
     proc!.kill('SIGTERM');
     expect(await exited).toBe(0);
-    await waitFor(() => (spawned().some(alive) ? undefined : true), 'cloudflared to die');
+    expect(spawned().filter(alive)).toEqual([]); // already gone: the server must not leave it behind
     await new Promise((r) => setTimeout(r, 2500)); // longer than the first restart delay
     expect(spawned()).toHaveLength(2);
     expect(existsSync(join(configDir, 'runtime.json'))).toBe(false);

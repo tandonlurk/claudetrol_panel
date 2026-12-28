@@ -29,7 +29,7 @@ async function mac(name: string): Promise<Mac> {
   saveFilesConfig({ port: 0 });
   let svc: FilesService | undefined;
   const host = createLocalHost({
-    name, scope: createScope(root), inboxDir: join(root, 'claudetrol-inbox'), discover: false, bindHost: '0.0.0.0',
+    name, scope: createScope(root), inboxDir: join(root, 'claudetrol-inbox'), discover: false, bindHost: '0.0.0.0', pauseScale: 0,
     freeBytes: async () => free, onChange: () => svc?.touched(), onNearby: (r) => svc?.nearbyReceive(r), log: () => {},
   });
   await host.start();
@@ -153,7 +153,7 @@ describe('Mac to Mac', () => {
 });
 
 describe('the LocalSend port', () => {
-  const push = (from: Identity, opts: Partial<Parameters<typeof sendFiles>[0]> = {}): Promise<void> => sendFiles({
+  const push = (from: Identity, opts: Partial<Parameters<typeof sendFiles>[0]> = {}): Promise<number> => sendFiles({
     identity: from, scope: createScope(a.root), files: [{ name: 'n.txt', path: 'n.txt', size: 2 }], signal: new AbortController().signal, acceptMs: 5000,
     info: { alias: 'Phone', version: '2.1', fingerprint: from.fingerprint, port: 1, protocol: 'https', download: false },
     target: { addresses: ['127.0.0.1'], port: b.host.port(), fingerprint: b.host.fingerprint() },
@@ -172,7 +172,7 @@ describe('the LocalSend port', () => {
   it('asks before taking files from an unknown device, and remembers "always"', async () => {
     const declined = push(a.id);
     const [r] = await until(() => { const x = b.svc.snapshot().requests; return x.length ? x : undefined; });
-    expect(r).toMatchObject({ host: 'air', device: 'Phone', names: ['n.txt'], files: 1, bytes: 2 });
+    expect(r).toMatchObject({ host: 'air', device: 'Phone (127.0.0.1)', names: ['n.txt'], files: 1, bytes: 2 });
     await expect(push(a.id)).rejects.toThrow('busy'); // one question at a time
     await b.svc.handle({ op: 'answer', request: r!.id, answer: 'decline' });
     await expect(declined).rejects.toThrow('declined');

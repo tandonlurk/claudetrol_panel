@@ -116,12 +116,19 @@ npm run files -- enable       # opens LocalSend's port (53317) on your network
 npm run files:install         # optional: lets agents find and fetch files (a command, a Claude Code skill, a line in ~/.claude/AGENTS.md)
 ```
 
-Then restart Claudetrol and tap the folder button. To also let another Mac (and its agents) read files from the hub, run `npm run peer -- share air on` on the hub.
+Then restart Claudetrol and tap the folder button. Run `files:install` again after pulling changes, since agents use an installed copy. Copying between Macs needs them set up as peers (above); to also let another Mac (and its agents) read files from the hub, run `npm run peer -- share air on` on the hub and restart it. `npm run files -- status` shows the settings, and `disable` turns sharing off after a restart.
 
-- **What is shared:** your home folder, without hidden files, `~/Library`, and files that look like keys or passwords.
-- **Where files land:** `~/claudetrol-inbox/<device>/`. Nothing is ever overwritten.
+- **What is shared:** your home folder. Never shown, sent or found:
+  - hidden files and folders (names starting with a dot, such as `.ssh` and `.env`), and `~/Library`;
+  - key and certificate files (`.pem`, `.p12`, `.kdbx`, `.tfstate` and the like, `id_rsa`, a private `.key`; Keynote decks are fine);
+  - names that look like secrets, such as `credentials.json`, `secrets.yaml`, `passwords.docx` or `recovery-codes.txt`, including backups and copies of them;
+  - links that lead to any of these, or outside your home folder.
+
+  This goes by name, so it can't catch everything: a password in `notes.txt` is shared like any other file.
+- **Where files land:** `~/claudetrol-inbox/<device>/`, under the **Received** button. Nothing is ever overwritten, and only received files can be deleted from the panel.
+- **Folders:** `node_modules`, `__pycache__`, links and protected files inside a folder are left out. One transfer holds at most 4000 files.
 - **Space:** received files may use 20 GB, and 10 GB of the disk is always kept free. Change that with `npm run files -- limit <GB>` and `keep-free <GB>`. A transfer that doesn't fit is refused before it starts.
-- **iPhone:** install the LocalSend app and open it; the phone then shows up under "Send to…". Sending from the phone to the Mac asks you in the panel first.
+- **iPhone:** install the LocalSend app, leave its PIN off, and keep it open; the phone then shows up under "Send to…" on the hub. Sending from the phone to a Mac asks you in the panel first. **Always accept** skips that for this device from then on; `npm run files -- forget <name>` on that Mac undoes it. After you decline, the same device has to wait 30 seconds, longer if it happens again.
 - **"Can't reach it" or no nearby devices?** macOS asks once whether your terminal app may find devices on the local network. Turn it on in System Settings → Privacy & Security → Local Network, then restart Claudetrol. If you use the macOS firewall, allow incoming connections for `node`.
 
 ## Security

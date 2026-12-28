@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process';
 
 export interface Tunnel {
   url: string;
+  /** SIGTERM, then SIGKILL after the grace period. `exited` says when it's gone. */
   stop(): void;
   /** Resolves when cloudflared exits, whether stop() caused it or not. */
   exited: Promise<TunnelExit>;
@@ -24,7 +25,7 @@ export interface TunnelOptions {
   timeoutMs?: number;
   /** Aborting before the URL shows up kills cloudflared and rejects. Afterwards, use stop(). */
   signal?: AbortSignal;
-  /** How long a cloudflared given up on has to honour SIGTERM before SIGKILL. Default 5s. */
+  /** How long cloudflared has to exit after SIGTERM before SIGKILL. Default KILL_GRACE_MS. */
   killGraceMs?: number;
 }
 
@@ -32,6 +33,11 @@ const URL_RE = /https:\/\/([a-z0-9]+(?:-[a-z0-9]+)*)\.trycloudflare\.com(?![a-z0
 /** Hosts on trycloudflare.com that cloudflared logs but that aren't tunnels (e.g. in API errors). */
 const NOT_TUNNEL = new Set(['api', 'www']);
 const KEEP_LINES = 15;
+/**
+ * On SIGTERM cloudflared keeps running for its own grace period (30s by default) to drain requests, so it has
+ * to be killed, or it outlives the server. Shorter than the server's forced exit on shutdown.
+ */
+export const KILL_GRACE_MS = 1500;
 
 /** The quick-tunnel URL in a chunk of cloudflared output, if any. */
 export function parseTunnelUrl(chunk: string): string | undefined {
@@ -59,17 +65,25 @@ export function startTunnel(port: number, opts: TunnelOptions = {}): Promise<Tun
     let reportExit: (exit: TunnelExit) => void = () => {};
     const exit = new Promise<TunnelExit>((r) => { reportExit = r; });
 
-    const killChild = (): void => {
-      if (!exited) child.kill('SIGTERM');
+    // If this process is exiting with cloudflared still up, there's no later chance to escalate.
+    const killNow = (): void => {
+      if (!exited) child.kill('SIGKILL');
     };
-    process.on('exit', killChild);
-    // For a child that never became a tunnel: make sure it can't linger beside its replacement.
+    process.on('exit', killNow);
+    let killTimer: NodeJS.Timeout | undefined;
+    const stopChild = (): void => {
+      if (exited || killTimer) return;
+      child.kill('SIGTERM');
+      // The child keeps the event loop alive until it exits, so the timer needn't.
+      killTimer = setTimeout(killNow, opts.killGraceMs ?? KILL_GRACE_MS).unref();
+    };
+    // For a child that never became a tunnel. Rejects once it's gone, so it can't linger beside its
+    // replacement or outlive a shutdown.
     const abandon = (err: Error): void => {
-      fail(err);
-      killChild();
-      setTimeout(() => {
-        if (!exited) child.kill('SIGKILL');
-      }, opts.killGraceMs ?? 5000).unref();
+      if (settled) return;
+      settle();
+      stopChild();
+      void exit.then(() => reject(err));
     };
 
     const timer = setTimeout(() => {
@@ -112,10 +126,7 @@ export function startTunnel(port: number, opts: TunnelOptions = {}): Promise<Tun
             resolve({
               url,
               exited: exit,
-              stop() {
-                process.off('exit', killChild);
-                killChild();
-              },
+              stop: stopChild,
             });
           }
         }
@@ -126,7 +137,9 @@ export function startTunnel(port: number, opts: TunnelOptions = {}): Promise<Tun
 
     child.on('error', (err: NodeJS.ErrnoException) => {
       exited = true;
-      process.off('exit', killChild);
+      process.off('exit', killNow);
+      // A spawn that failed has no 'exit' event to wait for.
+      if (child.pid === undefined) reportExit({ status: 'not started', output: '' });
       if (err.code === 'ENOENT') {
         fail(new Error(`cloudflared not installed (could not run "${bin}"). Install it with \`brew install cloudflared\`, then retry.`));
       } else {
@@ -136,7 +149,8 @@ export function startTunnel(port: number, opts: TunnelOptions = {}): Promise<Tun
 
     child.on('exit', (code, signal) => {
       exited = true;
-      process.off('exit', killChild);
+      clearTimeout(killTimer);
+      process.off('exit', killNow);
       const status = signal ?? `code ${code}`;
       // A no-op once the start is over; from then on the caller watches `exited`.
       fail(new Error(`cloudflared exited (${status}) before printing a tunnel URL${tail()}`));

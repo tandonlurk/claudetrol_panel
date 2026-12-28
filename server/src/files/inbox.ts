@@ -10,13 +10,14 @@ import { FilesError } from './errors';
 
 /** One path component that is safe to create, whatever the sender called it. */
 export function safeComponent(raw: string): string {
-  let n = raw.normalize('NFC').replace(/[\0-\x1f\x7f:\\]/g, '_').replace(/[\u202a-\u202e\u2066-\u2069\u200e\u200f]/g, '').trim();
+  let n = raw.normalize('NFC').replace(/[\0-\x1f\x7f:/\\]/g, '_').replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '').trim();
   if (n.startsWith('.')) n = `_${n.slice(1)}`; // also '.' and '..'
-  while (Buffer.byteLength(n) > 200) {
+  if (Buffer.byteLength(n) > 200) {
     const ext = path.extname(n).slice(0, 20);
-    const stem = [...n.slice(0, n.length - path.extname(n).length)];
-    stem.pop();
-    n = stem.length ? stem.join('') + ext : [...n].slice(0, 50).join('');
+    // Cut first: dropping one character at a time from a very long name is quadratic (F57).
+    const stem = [...n.slice(0, n.length - path.extname(n).length).slice(0, 200)];
+    while (stem.length && Buffer.byteLength(stem.join('') + ext) > 200) stem.pop();
+    n = stem.join('') + ext;
   }
   return n || 'file';
 }
@@ -55,6 +56,8 @@ export function createInbox(dir: string): Inbox {
     dir,
     landing(from) {
       const base = path.join(dir, safeComponent(from));
+      // `from` is the sender's choice: whatever it says, it names one folder directly in the inbox (F50).
+      if (path.dirname(base) !== path.resolve(dir)) throw new FilesError('denied', 'not a device name');
       /** Top-level name as sent -> where it went, so one folder's files stay together. */
       const tops = new Map<string, string>();
       const saved = new Set<string>();

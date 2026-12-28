@@ -33,7 +33,8 @@ export function transferPhrase(t: Transfer): string {
     case 'queued': return 'Waiting for its turn';
     case 'waiting': return `Waiting for ${t.to} to accept`;
     case 'sending': return `${formatBytes(t.done)} of ${formatBytes(t.bytes)}`;
-    case 'done': return `Done · ${formatBytes(t.bytes)}`;
+    // A note on a finished transfer: the receiver took only some of it.
+    case 'done': return t.error ? `Done · ${formatBytes(t.done)} of ${formatBytes(t.bytes)}: ${t.error}` : `Done · ${formatBytes(t.bytes)}`;
     case 'cancelled': return 'Cancelled';
     case 'failed': return t.error ? `Failed: ${t.error}` : 'Failed';
   }

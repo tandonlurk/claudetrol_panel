@@ -1,12 +1,17 @@
-import { EventEmitter } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { PaneInfo } from '@claudetrol/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { WebSocketServer, type WebSocket } from 'ws';
 import { createCompositeActions, createCompositeStore, splitPaneId } from '../src/composite';
 import { normalizePeerUrl, readPeers, removePeer, savePeer } from '../src/config';
-import { cleanPeerPanes, type PeerLink } from '../src/peers';
+import { createFilesService } from '../src/files/service';
+import type { LocalHost } from '../src/files/host';
+import { cleanPeerPanes, createPeerLink, type PeerLink } from '../src/peers';
 import type { Actions, PaneStore, ScreenSnapshot } from '../src/types';
 import { parseClientMessage } from '../src/ws';
 
@@ -175,3 +180,169 @@ describe('peers.json', () => {
   });
 });
 
+
+/** `[[[[…]]]]`, far deeper than JSON.stringify can go. */
+const DEEP = '['.repeat(100_000) + ']'.repeat(100_000);
+
+/** A peer that says whatever a test tells it to. */
+async function scriptedPeer(opts: { share?: boolean } = {}) {
+  const server = http.createServer((_q, res) => { res.writeHead(303, { 'Set-Cookie': 'ct_auth=x', Location: '/' }); res.end(); });
+  const wss = new WebSocketServer({ server });
+  const got: Record<string, any>[] = [];
+  let sock: WebSocket | undefined;
+  wss.on('connection', (ws) => {
+    sock = ws;
+    ws.on('message', (d) => got.push(JSON.parse(String(d))));
+    ws.send(JSON.stringify({ t: 'hello', protocol: 1, serverVersion: 'x', panes: [pane('%1')], features: ['files'] }));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const logs: string[] = [];
+  const link = createPeerLink({
+    config: () => ({ name: 'air', url, token: TOKEN, ...(opts.share ? { share: true } : {}) }), log: (m) => logs.push(m),
+  });
+  return {
+    link, got, logs,
+    send: (v: unknown) => sock!.send(typeof v === 'string' ? v : JSON.stringify(v)),
+    /** Resolves once everything sent so far has been handled. */
+    async settled() {
+      const seen = once(link, 'event');
+      sock!.send(JSON.stringify({ t: 'event', pane: '%1', kind: 'stopped', at: 1 }));
+      await seen;
+    },
+    async online() { link.start(); await vi.waitFor(() => expect(link.status().status).toBe('online')); },
+    close() {
+      link.stop();
+      for (const c of wss.clients) c.terminate();
+      server.close();
+    },
+  };
+}
+
+describe('what a peer sends (F60)', () => {
+  let peer: Awaited<ReturnType<typeof scriptedPeer>>;
+  afterEach(() => peer.close());
+  const local = { name: 'studio', requests: () => [], discovery: { announce() {}, devices: () => [] }, stop: async () => {} } as unknown as LocalHost;
+  const snapshotOf = () => {
+    const service = createFilesService(local);
+    service.addRemote({ name: 'air', direct: true, device: () => ({ status: 'online' }), call: (async () => ({})) as never, transfers: () => peer.link.transfers() });
+    return service.snapshot();
+  };
+
+  it('ignores a frame that is not an object', async () => {
+    peer = await scriptedPeer();
+    await peer.online();
+    for (const frame of ['null', '5', '"x"', '[]', 'true', '{']) peer.send(frame);
+    await peer.settled();
+    expect(peer.link.status().status).toBe('online');
+  });
+
+  it('rebuilds panes: extras and wrong types are dropped, known fields stay', async () => {
+    peer = await scriptedPeer();
+    await peer.online();
+    const full: PaneInfo = {
+      ...pane('%2'), kind: 'claude', left: 1, top: 2, windowActive: true, agent: 'codex', busy: true,
+      claude: { state: 'idle', mode: 'plan', alert: { kind: 'limit', text: 'x' }, sessionId: 's', lastEventAt: 5 },
+    };
+    peer.send(`{"t":"panes","panes":[${JSON.stringify(full)},
+      {"id":"%3","kind":"shell","cols":1,"rows":1,"x":${DEEP},"title":${DEEP},"claude":{"state":{"toString":1},"extra":${DEEP}}},
+      {"id":"%4","kind":"shell","cols":1e999,"rows":1}]}`);
+    await peer.settled();
+    const panes = peer.link.getPanes();
+    expect(panes[0]).toEqual(full);
+    expect(panes.map((p) => p.id)).toEqual(['%2', '%3']);
+    expect(panes[1]).toMatchObject({ title: '', claude: { state: 'unknown', mode: 'unknown' } });
+    expect(JSON.stringify(panes).length).toBeLessThan(2000);
+  });
+
+  it('keeps only strings in screens, events and acks', async () => {
+    peer = await scriptedPeer();
+    await peer.online();
+    const events: unknown[] = [];
+    peer.link.on('event', (e) => events.push(e));
+    peer.send(`{"t":"screen","pane":"%1","lines":["a",${DEEP}],"cursor":{"x":${DEEP},"y":1}}`);
+    peer.send(`{"t":"event","pane":"%1","kind":"notification","message":${DEEP},"at":{"toString":1}}`);
+    await peer.settled();
+    expect(peer.link.getScreen('%1')).toEqual({ pane: '%1', seq: 1, lines: ['a', ''] });
+    expect(() => JSON.stringify(events)).not.toThrow();
+
+    const mode = peer.link.setMode('%1', 'plan');
+    const asked = await vi.waitFor(() => { const m = peer.got.find((x) => x.t === 'setMode'); expect(m).toBeDefined(); return m!; });
+    peer.send(`{"t":"ack","id":"${asked.id}","ok":false,"error":{"toString":1},"mode":${DEEP}}`);
+    expect(await mode).toEqual({ ok: false, mode: 'unknown' });
+  });
+
+  it('turns a file error of the wrong type into a plain one', async () => {
+    peer = await scriptedPeer();
+    await peer.online();
+    const reply = peer.link.files({ op: 'list', host: 'air', path: '' });
+    const asked = await vi.waitFor(() => { const m = peer.got.find((x) => x.t === 'files'); expect(m).toBeDefined(); return m!; });
+    peer.send(`{"t":"filesReply","id":"${asked.id}","ok":false,"code":${DEEP},"error":{"toString":1}}`);
+    await expect(reply).rejects.toMatchObject({ code: 'failed', message: 'failed' });
+  });
+
+  it('drops a malformed transfer or prompt and keeps the good ones', async () => {
+    peer = await scriptedPeer();
+    await peer.online();
+    const good = { id: 'ok', from: 'a', to: 'b', title: 't', files: 1, bytes: 2, done: 2, state: 'done', by: 'agent', startedAt: 1, endedAt: 2, saved: ['/x'], error: 'e' };
+    const ask = { id: 'r', host: 'a', device: 'd', names: ['n'], files: 1, bytes: 1, expiresAt: 9 };
+    peer.send(`{"t":"transfers","self":"a","requests":[${JSON.stringify(ask)},null,{"id":"bad","expiresAt":{"valueOf":1}}],"transfers":[
+      ${JSON.stringify(good)},
+      {"id":"sort","state":"done","startedAt":{"valueOf":1,"toString":1}},
+      {"id":"deep","state":"done","startedAt":3,"x":${DEEP},"title":${DEEP},"saved":[${DEEP}]},
+      null]}`);
+    await peer.settled();
+    const t = peer.link.transfers()!;
+    expect(t.transfers[0]).toEqual(good);
+    expect(t.transfers.map((x) => x.id)).toEqual(['ok', 'deep']);
+    expect(t.requests).toEqual([ask]);
+    const snap = snapshotOf();
+    expect(() => JSON.stringify(snap)).not.toThrow();
+    expect(snap.transfers.map((x) => x.id)).toEqual(['air:deep', 'air:ok']);
+  });
+
+  it("keeps only a little of a transfer's `saved` list (F80)", async () => {
+    peer = await scriptedPeer();
+    await peer.online();
+    const saved = Array.from({ length: 200 }, () => 'x'.repeat(4000));
+    peer.send({ t: 'transfers', self: 'a', requests: [], transfers: [{ id: '1', state: 'done', startedAt: 1, saved }] });
+    await peer.settled();
+    expect(peer.link.transfers()!.transfers[0]!.saved!.join('').length).toBeLessThanOrEqual(32_000);
+  });
+
+  it('survives a listener that throws on what it was given', async () => {
+    peer = await scriptedPeer();
+    await peer.online();
+    peer.link.once('screen', () => { throw new Error('boom'); });
+    peer.send({ t: 'screen', pane: '%1', lines: [] });
+    await peer.settled();
+    expect(peer.logs.join('\n')).toContain('ignored a bad message (boom)');
+  });
+
+  it('keeps screens only for panes in its list (F64)', async () => {
+    peer = await scriptedPeer();
+    await peer.online();
+    peer.send({ t: 'screen', pane: '%999', lines: ['x'] });
+    peer.send({ t: 'screen', pane: '%1', lines: ['y'] });
+    await peer.settled();
+    expect(peer.link.getScreen('%999')).toBeUndefined();
+    expect(peer.link.getScreen('%1')).toBeDefined();
+    peer.send({ t: 'panes', panes: [] });
+    await peer.settled();
+    expect(peer.link.getScreen('%1')).toBeUndefined();
+  });
+
+  it('logs, with clean text, when a shared peer makes this Mac send files (F63)', async () => {
+    peer = await scriptedPeer({ share: true });
+    peer.link.serveFiles('studio', async () => ({ job: 'j' }));
+    await peer.online();
+    const ticket = { id: 't', addresses: ['10.0.0.9', '127.0.0.1'], port: 4000, fingerprint: 'A'.repeat(64) };
+    const path = 'Documents/a\n\u001b[2Jb.txt';
+    peer.send({ t: 'filesCall', id: '1', req: { op: 'host.push', files: [{ name: 'a', path, size: 1 }], ticket } });
+    await vi.waitFor(() => expect(peer.got.find((m) => m.t === 'filesResult')).toMatchObject({ ok: true }));
+    const line = peer.logs.find((l) => l.includes('asked this Mac to send'))!;
+    expect(line).toContain('1 file(s) to 10.0.0.9 or 127.0.0.1 port 4000: Documents/a');
+    expect(line).not.toMatch(/[\n\u001b]/);
+  });
+});

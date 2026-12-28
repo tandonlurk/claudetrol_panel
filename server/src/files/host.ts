@@ -14,7 +14,7 @@ import { cleanText, lanAddresses, MODEL, VERSION, type DeviceInfo } from './loca
 import { createReceiver, type Accepted, type Offer, type Receiver } from './localsend/receiver';
 import { sendFiles, type Target } from './localsend/sender';
 import type { Scope } from './scope';
-import { createSpace, type Reservation, type Space } from './space';
+import { createSpace, spaceProblem, type Reservation, type Space } from './space';
 
 export interface HostResults {
   'host.list': FileListing;
@@ -42,6 +42,48 @@ const JOB_KEEP_MS = 600_000;
 export const PROMPT_MS = 60_000;
 const NEARBY_ACCEPT_MS = 5 * 60_000;
 const TICKET_ACCEPT_MS = 30_000;
+/** Running sends: a caller that starts them without end has to wait (F64). */
+const MAX_JOBS = 16;
+/** Prompts open at once, from different devices. */
+const MAX_PROMPTS = 3;
+/** After a "no" a device waits this long, doubling each time it happens again, up to PAUSE_MAX_MS. */
+const PAUSE_MS = 30_000;
+const PAUSE_MAX_MS = 600_000;
+/** After it first gave up by itself. */
+const WITHDRAWN_MS = 5000;
+
+type PromptEnd = 'accept' | 'decline' | 'withdrawn';
+
+/**
+ * Who may raise a prompt (F53): one at a time per certificate and per address, a few in all, and a pause for both
+ * after a decline or timeout. `enter` returns why not, or the function to call with how it ended.
+ */
+export function createPromptGate(scale = 1): (fingerprint: string, ip: string) => 'busy' | 'wait' | ((end: PromptEnd) => void) {
+  const open = new Set<string[]>();
+  const paused = new Map<string, { until: number; times: number }>();
+  return (fingerprint, ip) => {
+    const keys = [`cert ${fingerprint}`, `ip ${ip}`];
+    const now = Date.now();
+    for (const [k, p] of paused) if (now > p.until + PAUSE_MAX_MS * scale) paused.delete(k);
+    if (keys.some((k) => (paused.get(k)?.until ?? 0) > now)) return 'wait';
+    if (open.size >= MAX_PROMPTS || [...open].some((o) => o[0] === keys[0] || o[1] === keys[1])) return 'busy';
+    open.add(keys);
+    return (end) => {
+      if (!open.delete(keys)) return;
+      for (const k of keys) {
+        const before = paused.get(k)?.times ?? 0;
+        if (end === 'accept') {
+          paused.delete(k);
+          continue;
+        }
+        // Giving up once costs little; doing it again counts like a "no", or a prompt could be held for good (F68).
+        const ms = end === 'withdrawn' && !before ? WITHDRAWN_MS
+          : Math.min(PAUSE_MS * 2 ** (end === 'withdrawn' ? before - 1 : before), PAUSE_MAX_MS);
+        paused.set(k, { until: Date.now() + ms * scale, times: before + 1 });
+      }
+    };
+  };
+}
 
 /** A transfer from a nearby device, for the transfer list. */
 export interface NearbyReceive {
@@ -83,7 +125,8 @@ interface TicketState {
   timer: NodeJS.Timeout;
 }
 interface Job { status: JobStatus; abort: AbortController; session?: { id: string; host: string } }
-interface Prompt { req: IncomingRequest; settle(answer: 'accept' | 'always' | 'decline' | 'gone'): void }
+type Answer = 'accept' | 'always' | 'decline' | 'timeout' | 'gone';
+interface Prompt { req: IncomingRequest; settle(answer: Answer): void }
 
 /** Identifies an exact set of files, whatever order they come in. */
 const setKey = (files: Iterable<{ name: string; size: number }>): string =>
@@ -101,9 +144,17 @@ export function createLocalHost(opts: {
   freeBytes?: (dir: string) => Promise<number>;
   bindHost?: string;
   discover?: boolean;
+  /** Scales the pauses between prompts. */
+  pauseScale?: number;
 }): LocalHost {
   const { name, scope } = opts;
   const log = opts.log ?? ((m: string) => console.log(`[claudetrol] ${m}`));
+  // Both run from timers and event listeners, where a throw would end the process.
+  const safely = (fn: () => void): void => {
+    try { fn(); } catch (e) { log(`files: ${e instanceof Error ? e.message : String(e)}`); }
+  };
+  const onChange = (): void => safely(() => opts.onChange());
+  const onNearby = (r: NearbyReceive): void => safely(() => opts.onNearby(r));
   const inbox = createInbox(opts.inboxDir);
   const space: Space = createSpace({
     inbox: opts.inboxDir, name, limits: readFilesConfig, ...(opts.freeBytes ? { freeBytes: opts.freeBytes } : {}),
@@ -111,6 +162,7 @@ export function createLocalHost(opts: {
   const tickets = new Map<string, TicketState>();
   const jobs = new Map<string, Job>();
   const prompts = new Map<string, Prompt>();
+  const gate = createPromptGate(opts.pauseScale);
   let identity: Identity;
   let receiver: Receiver;
   let discovery: Discovery | undefined;
@@ -155,10 +207,26 @@ export function createLocalHost(opts: {
     if (files.length === 1 && files[0]!.preview !== undefined && files[0]!.fileType.startsWith('text')) {
       return { status: 403, message: 'Text messages are not supported, send a file' };
     }
+    const names = files.map((f) => cleanText(f.fileName, 200));
+    const noRoom = (error: string): { status: number; message: string } => {
+      onNearby({ id: randomUUID(), device, names, files: files.length, bytes: offer.bytes, done: 0, ended: { error, saved: [] }, cancel() {} });
+      return { status: 507, message: 'Not enough space' };
+    };
     if (!readFilesConfig().trusted.some((t) => t.fingerprint === offer.fingerprint)) {
-      if (prompts.size) return { status: 409, message: 'Blocked by another session' };
-      const answer = await ask(offer, files.map((f) => f.fileName));
-      if (answer === 'gone' || answer === 'decline') return { status: 403, message: 'Rejected' };
+      const leave = gate(offer.fingerprint, offer.ip);
+      if (leave === 'busy') return { status: 409, message: 'Blocked by another session' };
+      if (leave === 'wait') return { status: 429, message: 'Try again later' };
+      let answer: Answer = 'gone';
+      let full: string | undefined;
+      try {
+        // Nobody should be asked about files that can't be taken anyway.
+        full = spaceProblem(await space.info(), offer.bytes, name);
+        if (full === undefined && !offer.signal.aborted) answer = await ask(offer, names);
+      } finally {
+        leave(answer === 'accept' || answer === 'always' ? 'accept' : answer === 'gone' && full === undefined ? 'withdrawn' : 'decline');
+      }
+      if (full !== undefined) return noRoom(full);
+      if (answer !== 'accept' && answer !== 'always') return { status: 403, message: 'Rejected' };
       if (answer === 'always') {
         const { trusted } = readFilesConfig();
         saveFilesConfig({ trusted: [...trusted.filter((t) => t.fingerprint !== offer.fingerprint), { fingerprint: offer.fingerprint, name: device }] });
@@ -168,52 +236,53 @@ export function createLocalHost(opts: {
     try {
       room = await space.reserve(offer.bytes);
     } catch (err) {
-      const { error } = describeError(err);
-      opts.onNearby({ id: randomUUID(), device, names: files.map((f) => f.fileName), files: files.length, bytes: offer.bytes, done: 0, ended: { error, saved: [] }, cancel() {} });
-      return { status: 507, message: 'Not enough space' };
+      return noRoom(describeError(err).error);
     }
     const landing = inbox.landing(device);
     const r: NearbyReceive = {
-      id: randomUUID(), device, names: files.map((f) => f.fileName), files: files.length, bytes: offer.bytes, done: 0,
+      id: randomUUID(), device, names, files: files.length, bytes: offer.bytes, done: 0,
       cancel: () => receiver.endSession(landing, 'cancelled'),
     };
-    opts.onNearby(r);
+    onNearby(r);
     return {
       landing,
-      onProgress(n) { r.done += n; room.arrived(n); opts.onChange(); },
+      onProgress(n) { r.done += n; room.arrived(n); onChange(); },
       onEnd(error) {
         room.release();
         r.ended = { saved: landing.saved(), ...(error !== undefined ? { error } : {}) };
-        opts.onChange();
+        onChange();
       },
     };
   }
 
-  function ask(offer: Offer, names: string[]): Promise<'accept' | 'always' | 'decline' | 'gone'> {
+  function ask(offer: Offer, names: string[]): Promise<Answer> {
     return new Promise((resolve) => {
       const id = randomUUID();
       const settle: Prompt['settle'] = (a) => {
         if (!prompts.delete(id)) return;
         clearTimeout(timer);
-        opts.onChange();
+        onChange();
         resolve(a);
       };
-      const timer = setTimeout(() => settle('gone'), PROMPT_MS).unref();
+      const timer = setTimeout(() => settle('timeout'), PROMPT_MS).unref();
       offer.signal.addEventListener('abort', () => settle('gone'), { once: true });
       prompts.set(id, {
         settle,
         req: {
-          id, host: name, device: offer.info.alias, names: names.slice(0, 5).map((n) => cleanText(n, 120)),
+          // The address tells a stranger who calls itself "iPhone" from the user's own.
+          id, host: name, device: `${offer.info.alias} (${offer.ip})`, names: names.slice(0, 5).map((n) => cleanText(n, 120)),
           files: names.length, bytes: offer.bytes, expiresAt: Date.now() + PROMPT_MS,
         },
       });
-      opts.onChange();
+      onChange();
     });
   }
 
   // ---------- sending ----------
 
   function push(files: Manifest['files'], target: Target, acceptMs: number): string {
+    const running = [...jobs.values()].filter((j) => j.status.state === 'waiting' || j.status.state === 'sending').length;
+    if (running >= MAX_JOBS) throw new FilesError('failed', 'too many transfers are running: try again when one ends');
     const id = randomUUID();
     const job: Job = { status: { state: 'waiting', done: 0 }, abort: new AbortController() };
     jobs.set(id, job);
@@ -222,7 +291,10 @@ export function createLocalHost(opts: {
       onProgress: (n) => { job.status.done += n; },
       onAccepted: (sid, host) => { job.status.state = 'sending'; job.session = { id: sid, host }; },
     }).then(
-      () => { job.status.state = 'done'; },
+      (taken) => {
+        job.status.state = 'done';
+        if (taken < files.length) job.status.error = `it took only ${taken} of ${files.length} files`;
+      },
       (err: unknown) => {
         if (job.abort.signal.aborted) job.status = { ...job.status, state: 'cancelled', error: String(job.abort.signal.reason) };
         else job.status = { ...job.status, state: 'failed', error: describeError(err).error };
@@ -281,6 +353,8 @@ export function createLocalHost(opts: {
       identity = await loadIdentity();
       receiver = createReceiver({
         identity, info, decide,
+        known: (fp) => readFilesConfig().trusted.some((t) => t.fingerprint === fp)
+          || [...tickets.values()].some((t) => t.state === 'open' && t.fingerprint === fp),
         onRegister: (i, ip) => discovery?.seen(i, ip),
         onCancel(sessionId, ip) {
           for (const j of jobs.values()) {

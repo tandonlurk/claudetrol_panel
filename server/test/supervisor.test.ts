@@ -268,8 +268,8 @@ describe('with a fake cloudflared process', () => {
     await until(() => spawned().length === 2, 'the second attempt');
     supervisor.stop();
     await supervisor.done;
-    await until(() => spawned().filter(alive).length === 0, 'cloudflared to die');
-    await until(() => process.listenerCount('exit') === listeners, 'the exit handlers to go');
+    expect(spawned().filter(alive)).toEqual([]); // done means cloudflared is gone too
+    expect(process.listenerCount('exit')).toBe(listeners);
     expect(seen.announced).toHaveLength(1);
   });
 });

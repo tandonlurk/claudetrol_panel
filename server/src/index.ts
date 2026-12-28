@@ -117,22 +117,9 @@ async function main(): Promise<void> {
   // Requests must name this server in Host (F10); the tunnel's hostname is added while the tunnel is up.
   const hosts = createHostPolicy({ bindHost: cli.host });
   const memesDir = defaultMemesDir();
-  // P16: opt-in, because it opens a port on the network. A failure to start it leaves the rest working.
+  // Set as startup gets to them: shutdown may run before that.
   let files: Awaited<ReturnType<typeof startFiles>> | undefined;
-  let filesNote = 'Files: off (npm run files -- enable)';
-  if (readFilesConfig().enabled) {
-    try {
-      files = await startFiles({ name: localName.toLowerCase(), peers });
-      filesNote = `Files: on, receiving on port ${files.port} into ${files.inbox}`;
-    } catch (err) {
-      filesNote = `Files: OFF (${err instanceof Error ? err.message : String(err)})`;
-    }
-  }
-  const server = createServer({
-    store, actions, auth, hookSecret, parseHookRequest, staticDir, serverVersion, hosts, memesDir,
-    ...(files ? { files: files.service } : {}),
-  });
-
+  let server: ReturnType<typeof createServer> | undefined;
   let supervisor: TunnelSupervisor | undefined;
   let tunnelUrl: string | undefined; // set while the tunnel is up
   let localBase: string | undefined; // set once listening
@@ -145,7 +132,8 @@ async function main(): Promise<void> {
     supervisor?.stop();
     store.stop();
     await files?.service.stop().catch(() => {});
-    await server.close().catch(() => {});
+    await server?.close().catch(() => {});
+    await supervisor?.done; // cloudflared takes a while to go, and would outlive us
     process.exit(code);
   };
   // Sign-in links carry one-time codes, never the long-lived token (F7). SIGUSR1 prints fresh ones without
@@ -162,14 +150,32 @@ async function main(): Promise<void> {
     }
   };
   // Before the first await: until it has a handler, SIGUSR1 starts Node's inspector, and SIGHUP (the
-  // terminal closing) would skip the cleanup (F21).
+  // terminal closing) would skip the cleanup (F21). A shutdown can run half-way through what follows, so
+  // it takes whatever exists by then, and startup stops after the await it was in.
   process.on('SIGINT', () => void shutdown(0));
   process.on('SIGTERM', () => void shutdown(0));
   process.on('SIGHUP', () => void shutdown(0));
   process.on('SIGUSR1', printLogin);
   process.on('exit', () => removeRuntimeInfo(process.pid));
 
+  // P16: opt-in, because it opens a port on the network. A failure to start it leaves the rest working.
+  let filesNote = 'Files: off (npm run files -- enable)';
+  if (readFilesConfig().enabled) {
+    try {
+      files = await startFiles({ name: localName.toLowerCase(), peers });
+      filesNote = `Files: on, receiving on port ${files.port} into ${files.inbox}`;
+    } catch (err) {
+      filesNote = `Files: OFF (${err instanceof Error ? err.message : String(err)})`;
+    }
+  }
+  if (shuttingDown) return;
+  server = createServer({
+    store, actions, auth, hookSecret, parseHookRequest, staticDir, serverVersion, hosts, memesDir,
+    ...(files ? { files: files.service } : {}),
+  });
+
   await store.start();
+  if (shuttingDown) return;
   const port = await server.listen(cli.port, cli.host);
   const hookSock = hookSocketPath(cli.socket);
   let hooksNote = `Claude hooks: listening on ${hookSock}`;
@@ -179,6 +185,7 @@ async function main(): Promise<void> {
     hooksNote = `Claude hooks: OFF for this server (${err instanceof Error ? err.message : String(err)}). `
       + 'Status still comes from the screen.';
   }
+  if (shuttingDown) return;
   const runtime: RuntimeInfo = { port, pid: process.pid, startedAt: Date.now() };
   writeRuntimeInfo(runtime);
 

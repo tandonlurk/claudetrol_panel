@@ -2,7 +2,10 @@
 // Lets agents use the files on your other Mac (PROTOCOL.md P16): installs the claudetrol-files command, a Claude
 // Code skill that explains it, and one line in ~/.claude/AGENTS.md. As with the hook, agents run a read-only
 // copy, so an edit in this repo changes nothing until this is run again.
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import {
+  chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -67,6 +70,19 @@ On 4, tell the user how much is needed; only they decide what to delete.
 `;
 }
 
+/** A private temp file (`wx`), then a rename: a link planted at `file` is replaced, never written through (F66). */
+function replaceFile(file: string, data: string, mode: number): void {
+  const tmp = `${file}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`;
+  try {
+    writeFileSync(tmp, data, { mode: 0o600, flag: 'wx' });
+    chmodSync(tmp, mode);
+    renameSync(tmp, file);
+  } catch (e) {
+    rmSync(tmp, { force: true });
+    throw e;
+  }
+}
+
 export function main(argv = process.argv.slice(2), home = homedir()): number {
   const uninstall = argv.includes('--uninstall');
   if (argv.some((a) => a !== '--uninstall')) {
@@ -85,7 +101,7 @@ export function main(argv = process.argv.slice(2), home = homedir()): number {
     copyFileSync(SOURCE, command);
     chmodSync(command, 0o500);
     mkdirSync(skillDir, { recursive: true });
-    writeFileSync(join(skillDir, 'SKILL.md'), skillText(cmd));
+    replaceFile(join(skillDir, 'SKILL.md'), skillText(cmd), 0o644);
     console.log(`Installed ${command}\nInstalled the skill in ${skillDir}`);
   }
 
@@ -93,13 +109,14 @@ export function main(argv = process.argv.slice(2), home = homedir()): number {
   const after = withLine(before, uninstall ? undefined : agentsLine(cmd));
   if (after !== before) {
     const real = existsSync(agents) ? realpathSync(agents) : agents;
-    if (before) {
-      copyFileSync(real, `${real}.claudetrol-backup`);
-      console.log(`Backed up ${agents} to ${real}.claudetrol-backup`);
+    const mode = existsSync(real) ? statSync(real).mode & 0o777 : 0o644;
+    const backup = `${real}.claudetrol-backup`;
+    // The first backup is kept: a later one would hold the text with our line in it.
+    if (before && !lstatSync(backup, { throwIfNoEntry: false })?.isFile()) {
+      replaceFile(backup, before, mode);
+      console.log(`Backed up ${agents} to ${backup}`);
     }
-    writeFileSync(`${real}.claudetrol-tmp`, after);
-    if (existsSync(real)) chmodSync(`${real}.claudetrol-tmp`, statSync(real).mode & 0o777);
-    renameSync(`${real}.claudetrol-tmp`, real);
+    replaceFile(real, after, mode);
     console.log(uninstall ? `Removed the line from ${agents}` : `Added a line to ${agents}`);
   }
   if (uninstall) console.log('Removed claudetrol-files.');

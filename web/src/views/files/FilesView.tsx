@@ -6,6 +6,7 @@ import { commands, useConn, useFiles } from '../../data';
 import { showBidi } from '../../lib/bidi';
 import { crumbs, formatBytes, INBOX, isActive, isReceived, percent, transferPhrase } from '../../lib/files';
 import { openFiles } from '../nav';
+import { current, target, type Load } from './load';
 import { SendSheet } from './SendSheet';
 import './files.css';
 
@@ -13,8 +14,6 @@ const DEVICES_MS = 5000;
 const SEARCH_WAIT_MS = 350;
 const RECENT = 3;
 const NONE: ReadonlyMap<string, FileEntry> = new Map();
-
-type Load<T> = { state: 'loading' } | { state: 'ready'; data: T } | { state: 'failed'; error: string };
 
 /** The devices, refreshed while the view is open: nearby ones come and go. */
 function useDevices(open: boolean): { devices: FileDevice[]; error?: string } {
@@ -46,7 +45,9 @@ export function FilesView({ host: wanted, path }: { host: string | undefined; pa
 
   let body: JSX.Element;
   if (conn.status === 'unauthorized' || conn.status === 'rate_limited') body = <></>;
-  else if (conn.status !== 'open') body = <p className="fl-note" role="status">Connecting…</p>;
+  // A dropped connection keeps what's on screen (the banner says so): the selection and an open send
+  // sheet must survive the phone switching to another app and back.
+  else if (conn.status !== 'open' && !macs.length) body = <p className="fl-note" role="status">Connecting…</p>;
   else if (!files.on) {
     body = (
       <div className="fl-note">
@@ -62,13 +63,15 @@ export function FilesView({ host: wanted, path }: { host: string | undefined; pa
           {macs.map((d) => (
             <button key={d.id} type="button" className="fl-pill" aria-pressed={d.id === mac?.id} onClick={() => openFiles(d.id)}>
               <span className="fl-dot" data-status={d.status} aria-hidden />
-              {d.name}{d.status === 'online' ? '' : d.status === 'offline' ? ' (offline)' : ' (off)'}
+              <span>
+                <bdi className="fl-pill-name">{d.name}</bdi>{d.status === 'online' ? '' : d.status === 'offline' ? ' (offline)' : ' (off)'}
+              </span>
             </button>
           ))}
         </div>
         {!mac ? <p className="fl-note">No Mac named {wanted}</p>
           : mac.status !== 'online' ? <p className="fl-note">{mac.name} is {mac.status === 'offline' ? 'offline' : 'not sharing'}{mac.error ? `: ${mac.error}` : ''}</p>
-          : <Browser key={mac.id} mac={mac} devices={devices} path={path} />}
+          : <Browser key={mac.id} mac={mac} devices={devices} path={path} online={open} />}
       </>
     );
   }
@@ -87,7 +90,7 @@ export function FilesView({ host: wanted, path }: { host: string | undefined; pa
   );
 }
 
-function Browser({ mac, devices, path }: { mac: FileDevice; devices: FileDevice[]; path: string }): JSX.Element {
+function Browser({ mac, devices, path, online }: { mac: FileDevice; devices: FileDevice[]; path: string; online: boolean }): JSX.Element {
   const [query, setQuery] = useState('');
   const [load, setLoad] = useState<Load<{ entries: FileEntry[]; note?: string }>>({ state: 'loading' });
   const [picked, setPicked] = useState<ReadonlyMap<string, FileEntry>>(NONE);
@@ -101,12 +104,13 @@ function Browser({ mac, devices, path }: { mac: FileDevice; devices: FileDevice[
   // A finished transfer may have put something in the folder on screen.
   const finished = transfers.filter((t) => t.state === 'done').length;
   useEffect(() => {
+    if (!online) return;
     let live = true;
-    const show = (data: { entries: FileEntry[]; note?: string }) => { if (live) setLoad({ state: 'ready', data }); };
-    const failed = (e: Error) => { if (live) setLoad({ state: 'failed', error: e.message }); };
+    const wanted = target(path, q);
+    const show = (data: { entries: FileEntry[]; note?: string }) => { if (live) setLoad({ state: 'ready', for: wanted, data }); };
+    const failed = (e: Error) => { if (live) setLoad({ state: 'failed', for: wanted, error: e.message }); };
     if (q) {
       const timer = window.setTimeout(() => {
-        setLoad({ state: 'loading' });
         commands.files<FileSearch>({ op: 'search', host: mac.id, query: q }).then(
           (r) => show({ entries: r.entries, ...(r.partial ? { note: 'There may be more matches. Try a longer name.' } : {}) }), failed,
         );
@@ -121,11 +125,10 @@ function Browser({ mac, devices, path }: { mac: FileDevice; devices: FileDevice[
       show({ entries: r.entries, ...(notes ? { note: notes } : {}) });
     }, failed);
     return () => { live = false; };
-  }, [mac.id, path, q, version, finished]);
+  }, [mac.id, path, q, version, finished, online]);
 
-  // Another folder: show that it's loading, and start at the top.
+  // Another folder: start at the top.
   useEffect(() => {
-    setLoad({ state: 'loading' });
     setQuery('');
     if (scrollRef.current) scrollRef.current.scrollTop = 0;
   }, [path]);
@@ -136,6 +139,8 @@ function Browser({ mac, devices, path }: { mac: FileDevice; devices: FileDevice[
     return next;
   });
   const chosen = [...picked.values()];
+  const shown = current(load, target(path, q));
+  const retry = () => { setLoad({ state: 'loading' }); refresh(); };
   const enter = (p: string) => { setQuery(''); openFiles(mac.id, p); };
 
   return (
@@ -160,34 +165,34 @@ function Browser({ mac, devices, path }: { mac: FileDevice; devices: FileDevice[
             ))}
           </nav>
         )}
-        {load.state === 'loading' && <p className="fl-note" role="status">{q ? 'Searching…' : 'Loading…'}</p>}
-        {load.state === 'failed' && (
+        {shown.state === 'loading' && <p className="fl-note" role="status">{q ? 'Searching…' : 'Loading…'}</p>}
+        {shown.state === 'failed' && (
           <div className="fl-note" role="alert">
-            <p>{path === INBOX && !q && /not found/.test(load.error) ? 'Nothing received yet.' : `Couldn’t ${q ? 'search' : 'open this folder'}: ${load.error}`}</p>
-            <button type="button" className="fl-btn" onClick={refresh}>Try again</button>
+            <p>{path === INBOX && !q && /not found/.test(shown.error) ? 'Nothing received yet.' : `Couldn’t ${q ? 'search' : 'open this folder'}: ${shown.error}`}</p>
+            <button type="button" className="fl-btn" onClick={retry}>Try again</button>
           </div>
         )}
-        {load.state === 'ready' && (
+        {shown.state === 'ready' && (
           <>
-            {!load.data.entries.length && <p className="fl-note">{q ? 'No file or folder with that name' : 'This folder is empty'}</p>}
+            {!shown.data.entries.length && <p className="fl-note">{q ? 'No file or folder with that name' : 'This folder is empty'}</p>}
             <ul className="fl-list">
-              {load.data.entries.map((e) => (
+              {shown.data.entries.map((e) => (
                 <Row key={e.path} entry={e} checked={picked.has(e.path)} showPath={!!q} onToggle={() => toggle(e)} onOpen={() => (e.dir ? enter(e.path) : toggle(e))} />
               ))}
             </ul>
-            {load.data.note && <p className="fl-foot">{load.data.note}</p>}
+            {shown.data.note && <p className="fl-foot">{shown.data.note}</p>}
           </>
         )}
       </div>
       {chosen.length > 0 && (
         <SelectionBar
           mac={mac} chosen={chosen} onClear={() => setPicked(NONE)} onSend={() => setSending(true)}
-          onDeleted={() => { setPicked(NONE); refresh(); }}
+          onDeleted={() => { setPicked(NONE); refresh(); }} onFailed={refresh}
         />
       )}
       {sending && chosen.length > 0 && (
         <SendSheet
-          from={mac} devices={devices} chosen={chosen} onClose={() => setSending(false)}
+          from={mac} devices={devices} chosen={chosen} online={online} onClose={() => setSending(false)}
           onSent={() => {
             setSending(false);
             setPicked(NONE);
@@ -222,8 +227,8 @@ function Row({ entry, checked, showPath, onToggle, onOpen }: {
   );
 }
 
-function SelectionBar({ mac, chosen, onClear, onSend, onDeleted }: {
-  mac: FileDevice; chosen: FileEntry[]; onClear: () => void; onSend: () => void; onDeleted: () => void;
+function SelectionBar({ mac, chosen, onClear, onSend, onDeleted, onFailed }: {
+  mac: FileDevice; chosen: FileEntry[]; onClear: () => void; onSend: () => void; onDeleted: () => void; onFailed: () => void;
 }): JSX.Element {
   const [step, setStep] = useState<'idle' | 'confirm' | 'busy'>('idle');
   const [error, setError] = useState<string>();
@@ -231,22 +236,28 @@ function SelectionBar({ mac, chosen, onClear, onSend, onDeleted }: {
   const key = chosen.map((e) => e.path).join('\n');
   // A confirm is for exactly the items it was asked about.
   useEffect(() => { setStep('idle'); setError(undefined); }, [key]);
-  const what = chosen.length === 1 ? showBidi(chosen[0]!.name) : `${chosen.length} items`;
+  const what = chosen.length === 1 ? <bdi>{showBidi(chosen[0]!.name)}</bdi> : `${chosen.length} items`;
 
   const remove = async () => {
     setStep('busy');
     try {
-      for (const e of chosen) await commands.files({ op: 'remove', host: mac.id, path: e.path });
+      for (const e of chosen) {
+        // Already gone is fine: a second try after a partial failure must get past what the first deleted.
+        await commands.files({ op: 'remove', host: mac.id, path: e.path }).catch((err: Error & { code?: string }) => {
+          if (err.code !== 'not_found') throw err;
+        });
+      }
       onDeleted();
     } catch (e) {
       setStep('idle');
       setError((e as Error).message);
+      onFailed();
     }
   };
   if (step !== 'idle') {
     return (
       <div className="fl-bar" role="group" aria-label="Delete received files">
-        <p className="fl-bar-text">Delete {what} from {mac.name}? This can’t be undone.</p>
+        <p className="fl-bar-text">Delete {what} from <bdi>{mac.name}</bdi>? This can’t be undone.</p>
         <div className="fl-row">
           <button type="button" className="fl-btn" aria-disabled={step === 'busy' || undefined} onClick={() => { if (step !== 'busy') setStep('idle'); }}>Keep</button>
           <button type="button" className="fl-btn fl-btn--danger" aria-disabled={step === 'busy' || undefined} onClick={() => { if (step !== 'busy') void remove(); }}>
@@ -271,6 +282,11 @@ function SelectionBar({ mac, chosen, onClear, onSend, onDeleted }: {
 
 function Transfers({ transfers }: { transfers: readonly Transfer[] }): JSX.Element | null {
   const [all, setAll] = useState(false);
+  const [stuck, setStuck] = useState<{ id: string; error: string }>();
+  const cancel = (id: string) => {
+    setStuck(undefined);
+    commands.files({ op: 'cancel', transfer: id }).catch((e: Error) => setStuck({ id, error: e.message }));
+  };
   if (!transfers.length) return null;
   const active = transfers.filter(isActive);
   const shown = all ? transfers : [...active, ...transfers.filter((t) => !isActive(t)).slice(0, Math.max(0, RECENT - active.length))];
@@ -282,10 +298,10 @@ function Transfers({ transfers }: { transfers: readonly Transfer[] }): JSX.Eleme
             <div className="fl-tr-top">
               <span className="fl-text">
                 <span className="fl-name">{t.title}</span>
-                <span className="fl-sub">{t.from} → {t.to}{t.by === 'agent' ? ' · by an agent' : ''}</span>
+                <span className="fl-sub"><bdi>{t.from}</bdi> → <bdi>{t.to}</bdi>{t.by === 'agent' ? ' · by an agent' : ''}</span>
               </span>
               {isActive(t) && (
-                <button type="button" className="fl-btn" aria-label={`Cancel ${t.title}`} onClick={() => void commands.files({ op: 'cancel', transfer: t.id }).catch(() => {})}>
+                <button type="button" className="fl-btn" aria-label={`Cancel ${t.title}`} onClick={() => cancel(t.id)}>
                   Cancel
                 </button>
               )}
@@ -296,6 +312,7 @@ function Transfers({ transfers }: { transfers: readonly Transfer[] }): JSX.Eleme
               </span>
             )}
             <span className="fl-tr-state">{transferPhrase(t)}</span>
+            {stuck?.id === t.id && isActive(t) && <p className="fl-err" role="alert">Couldn’t cancel: {stuck.error}</p>}
           </li>
         ))}
       </ul>
