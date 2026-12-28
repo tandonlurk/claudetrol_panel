@@ -37,7 +37,7 @@ A small Node server reads each pane with `tmux capture-pane` and types into it w
 ## Requirements
 - macOS. It's built and tested there; Linux should work but hasn't been tried.
 - Node 22.12 or later
-- tmux 3.0 or later, with your Claude Code sessions running in its panes
+- tmux 3.0 or later (the server refuses to start on an older one), with your Claude Code sessions running in its panes
 - [`cloudflared`](https://github.com/cloudflare/cloudflared) for phone access (`brew install cloudflared`). No Cloudflare account is needed.
 
 ## Quick start
@@ -48,7 +48,7 @@ npm install
 npm run build
 npm run tunnel
 ```
-Once the tunnel is up, the terminal shows a QR code. Scan it with your phone's camera. Each sign-in link works once, within 10 minutes. To print a fresh one, run `kill -USR1 <pid>` with the pid the server printed.
+Once the tunnel is up, the terminal shows a QR code. Scan it with your phone's camera, then tap **Sign in** on the page that opens. Each sign-in link works once, within 10 minutes. To print a fresh one, run `kill -USR1 <pid>` with the pid the server printed.
 
 The tunnel's address changes every time the server restarts, so scan a new code after each restart. If `cloudflared` exits, Claudetrol restarts it and prints a new link and QR code in the Mac's terminal. That is a new address too, so your phone can't reconnect until you've seen it.
 
@@ -83,7 +83,7 @@ npm run hooks:install -- --uninstall    # remove them
 ```
 The installer adds a hook for `SessionStart`, `UserPromptSubmit`, `Notification`, `Stop` and `SessionEnd` to `~/.claude/settings.json`. It backs the file up first and keeps the five newest backups. Claude Code then reports when a turn starts and ends and when it's waiting for you, so the status is right even when the screen is ambiguous.
 
-The hook script only talks to a Unix socket in `~/.config/claudetrol/`, and only when Claudetrol is running. It never uses the network. It always exits successfully, so it can't block or break Claude. Re-run the installer after pulling changes to `hooks/`.
+The hook script only talks to a Unix socket in `~/.config/claudetrol/`, and only when Claudetrol is running. It never uses the network. With `jq` installed it passes on only the event's name, the session id and the message; without it, everything Claude Code gives the hook, prompts included. It always exits successfully, so it can't block or break Claude. Re-run the installer after pulling changes to `hooks/`.
 
 ## Several Macs on one page
 
@@ -103,7 +103,7 @@ npm run peer -- add air http://<air-name>.local:7777 <token>
 npm run build && npm run tunnel
 ```
 
-`npm run peer -- list` and `remove <name>` manage the list. The link is plain http, so only use it on a network you trust; a peer behind a `--tunnel` URL works too, but that URL changes on every restart (edit `~/.config/claudetrol/peers.json`; it is re-read on each reconnect). Details: `docs/PROTOCOL.md` P15.
+`npm run peer -- list` and `remove <name>` manage the list. The link is plain http, so only use it on a network you trust; a peer behind a `--tunnel` URL works too, but that URL changes on every restart (edit `~/.config/claudetrol/peers.json`; it is re-read on each reconnect). Details: `docs/PROTOCOL.md` P15. Update the hub and its peers together: a hub running an older version can't connect to an updated peer whose URL is `localhost` or `127.0.0.1`, such as through an ssh forward.
 
 ## Files between your devices
 
@@ -134,10 +134,10 @@ Then restart Claudetrol and tap the folder button. Run `files:install` again aft
 ## Security
 Signing in gives the phone the power to type into your terminals, which amounts to a shell on your Mac. Claudetrol is built around that:
 - The server listens on `127.0.0.1` only. The tunnel is the only way in from outside.
-- The tunnel URL is random, but treat it as public. Everything except the static app needs a session. Sessions come from a one-time sign-in code (the QR code) or the access token in `~/.config/claudetrol/token`.
+- The tunnel URL is random, but treat it as public. Everything except the static app needs a session. Sessions come from a one-time sign-in code (the QR code, then a tap on **Sign in**, so a link preview can't use it up) or the access token in `~/.config/claudetrol/token`. A sign-in on this Mac also needs a key kept by the browser, because its cookie alone reaches every local port.
 - Wrong codes, tokens and cookies are rate limited: 10 failures a minute per IP.
 - Cookies are HttpOnly and SameSite=Lax. WebSocket upgrades must come from the same origin. Requests for unknown hosts are refused, and every response carries a strict Content Security Policy.
-- Sign out from the app's footer. `--rotate-token` signs out every device.
+- Sign out from the app: at the top right in the layout view, in the footer otherwise. `--rotate-token` signs out every device.
 - Control characters are stripped from typed text, and terminal hyperlinks are shown as plain text.
 
 The design went through a security review, in [`docs/SECURITY-REVIEW.md`](docs/SECURITY-REVIEW.md). Known limitations and how to report a vulnerability are in [`SECURITY.md`](SECURITY.md).

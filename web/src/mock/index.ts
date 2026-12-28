@@ -21,6 +21,7 @@
  *   __ctMock.alert(paneId = '%1', kind = 'limit')  end the turn with a red result: 'interrupted' | 'limit' | 'api_error' (the card goes red until the next turn)
  *   __ctMock.busy(paneId, on)          with &six=1: start or end a codex (%2) or agy (%3) turn
  *   __ctMock.incoming()                a nearby phone asks to send files (P16)
+ *   __ctMock.truncateHistory(keep = 0) history replies keep only the newest `keep` lines, as too long; false = whole
  *   __ctMock.speed(factor)             scenario speed (2 = twice as fast); protocol timing is unchanged
  *   __ctMock.pause() / resume()        freeze the scenario (input still works)
  *   __ctMock.restart()                 server restart: drops sockets and restarts every seq at 1
@@ -48,6 +49,7 @@ export interface MockHandle {
   alert(paneId?: string, kind?: ClaudeAlertKind): boolean;
   busy(paneId: string, on: boolean): boolean;
   incoming(): void;
+  truncateHistory(keep?: number | false): void;
   speed(factor: number): void;
   pause(): void;
   resume(): void;
@@ -86,6 +88,7 @@ export function installMock(): MockHandle {
     alert: (paneId = '%1', kind = 'limit') => server.alert(paneId, kind),
     busy: (paneId, on) => server.busy(paneId, on),
     incoming: () => server.files?.incoming(),
+    truncateHistory: (keep = 0) => server.truncateHistory(keep),
     speed: (factor) => server.speed(factor),
     pause: () => server.pause(),
     resume: () => server.resume(),

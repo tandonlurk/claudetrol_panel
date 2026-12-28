@@ -104,8 +104,10 @@ export interface PanesMsg { t: 'panes'; panes: PaneInfo[]; hosts?: HostInfo[] }
  * Full snapshot of a pane. `lines` keep ANSI SGR (color) escapes; wrapped lines are joined;
  * trailing blank lines are trimmed. `seq` increases per pane; drop stale ones.
  * history=true: reply to a `history` request (scrollback + visible); does not replace the live screen.
+ * truncated=true: older lines were too long to send, so `lines` holds only the newest that fit (maybe none, in a
+ * history reply). Optional: an older server never sets it and an older client ignores it.
  */
-export interface ScreenMsg { t: 'screen'; pane: PaneId; seq: number; lines: string[]; cursor?: Cursor; history?: boolean }
+export interface ScreenMsg { t: 'screen'; pane: PaneId; seq: number; lines: string[]; cursor?: Cursor; history?: boolean; truncated?: boolean }
 export type PaneEventKind = 'needs_input' | 'stopped' | 'notification';
 export interface EventMsg { t: 'event'; pane: PaneId; kind: PaneEventKind; message?: string; at: number }
 /** Exactly one ack per client message that carries an `id`. */

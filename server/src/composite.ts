@@ -133,11 +133,9 @@ export function createCompositeActions(local: Actions, peers: PeerLink[]): Actio
       const r = route(id);
       return r ? r.peer.setMode(r.pane, mode) : local.setMode(id, mode);
     },
-    history(id: PaneId, lines: number, wanted?: () => boolean): Promise<Capture> {
+    history(id: PaneId, lines: number, signal?: AbortSignal): Promise<Capture> {
       const r = route(id);
-      if (!r) return local.history(id, lines, wanted);
-      if (wanted && !wanted()) return Promise.reject(new Error('cancelled'));
-      return r.peer.history(r.pane, lines);
+      return r ? r.peer.history(r.pane, lines, signal) : local.history(id, lines, signal);
     },
   };
 }

@@ -231,10 +231,11 @@ export function nextHistoryLines(h: PaneHistory | undefined): number {
 /**
  * The last reply filled its request, so a bigger one may find more scrollback. A short reply means
  * the pane has no more, or the server dropped the oldest lines to fit its reply size cap (F20);
- * asking for more lines changes neither.
+ * asking for more lines changes neither. A truncated reply can still hold as many lines as asked for
+ * (they include the visible screen), but more would bring back the same newest ones.
  */
 export function hasMoreHistory(h: PaneHistory): boolean {
-  return h.requestedLines < MAX_HISTORY_LINES && h.lines.length >= h.requestedLines;
+  return !h.truncated && h.requestedLines < MAX_HISTORY_LINES && h.lines.length >= h.requestedLines;
 }
 
 /**

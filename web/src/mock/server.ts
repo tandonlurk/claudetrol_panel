@@ -141,6 +141,8 @@ export class MockServer {
   private downUntil = 0;
   private unauthorized = false;
   private rateLimited = false;
+  /** History replies keep only this many of the newest lines, marked truncated. */
+  private historyKeep?: number;
   private disposed = false;
   readonly files: MockFiles | undefined;
 
@@ -376,7 +378,10 @@ export class MockServer {
       case 'history':
         return this.enqueue(pane, (done) => {
           this.later(rand(60, 140), () => {
-            this.send(c, { t: 'screen', pane, seq: rec.seq, lines: sim.history(msg.lines), history: true });
+            const all = sim.history(msg.lines);
+            const keep = this.historyKeep ?? all.length;
+            const cut = keep < all.length ? { truncated: true } : {};
+            this.send(c, { t: 'screen', pane, seq: rec.seq, lines: all.slice(all.length - Math.min(keep, all.length)), history: true, ...cut });
             this.ack(c, { id, ok: true });
             done();
           });
@@ -465,6 +470,10 @@ export class MockServer {
   down(ms: number): void {
     this.downUntil = Date.now() + Math.max(0, ms);
     this.disconnect();
+  }
+
+  truncateHistory(keep: number | false): void {
+    this.historyKeep = keep === false ? undefined : Math.max(0, Math.floor(keep));
   }
 
   /**

@@ -201,8 +201,12 @@ export const PaneTerminal = memo(function PaneTerminal({ paneId, rows }: PaneTer
 
   // ---- render ----
 
+  // A truncated reply can be empty, and still has something to say.
+  const truncated = history?.truncated === true;
   const historyLines =
-    history && history.lines.length > 0 ? trimmedHistory(history.lines, lines ?? [], rows) : undefined;
+    history && (history.lines.length > 0 || truncated)
+      ? trimmedHistory(history.lines, lines ?? [], rows)
+      : undefined;
   const status = history?.status;
   const more = !!history && !!historyLines && hasMoreHistory(history);
 
@@ -266,11 +270,12 @@ export const PaneTerminal = memo(function PaneTerminal({ paneId, rows }: PaneTer
           {bar}
           {historyLines && (
             <>
-              {historyLines.length > 0 ? (
-                <TerminalView lines={historyLines} className="pt-history" />
-              ) : (
-                <div className="pt-history-empty">No earlier history</div>
+              {(truncated || historyLines.length === 0) && (
+                <div className="pt-history-empty">
+                  {truncated ? 'Older lines were too long to load' : 'No earlier history'}
+                </div>
               )}
+              {historyLines.length > 0 && <TerminalView lines={historyLines} className="pt-history" />}
               <div className="pt-divider">
                 <span>live screen</span>
               </div>

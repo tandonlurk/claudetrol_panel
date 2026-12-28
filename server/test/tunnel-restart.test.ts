@@ -53,6 +53,18 @@ async function waitFor<T>(fn: () => T | undefined, what: string, ms = 20_000): P
   }
 }
 
+/** The button's POST for a `/auth?code=` link (F21), as cloudflared would forward it. */
+function redeem(link: string, hostHeader: string): Promise<{ status: number; headers: IncomingHttpHeaders }> {
+  const code = new URL(link, 'http://x').searchParams.get('code')!;
+  return new Promise((res, rej) => {
+    const headers = { host: hostHeader, 'x-claudetrol-signin': '1' };
+    request({ host: '127.0.0.1', port, path: '/auth', method: 'POST', headers }, (r) => {
+      r.resume();
+      r.on('end', () => res({ status: r.statusCode!, headers: r.headers }));
+    }).on('error', rej).end(code);
+  });
+}
+
 /** A request as cloudflared would forward it: to loopback, naming the public host. */
 function get(path: string, hostHeader: string, cookie?: string): Promise<{ status: number; headers: IncomingHttpHeaders }> {
   return new Promise((res, rej) => {
@@ -111,8 +123,8 @@ describe.skipIf(!SAFE)('server with --tunnel when cloudflared exits', () => {
 
   it('serves the first tunnel', async () => {
     const path = await waitFor(() => link(1), 'the first phone link');
-    const signIn = await get(path, host(1));
-    expect(signIn.status).toBe(303);
+    const signIn = await redeem(path, host(1));
+    expect(signIn.status).toBe(200);
     oldCookie = signIn.headers['set-cookie']![0]!.split(';')[0]!;
     expect((await get('/api/session', host(1), oldCookie)).status).toBe(200);
     await waitFor(() => (runtime().tunnelUrl === `https://${host(1)}` ? true : undefined), 'runtime.json');
@@ -126,8 +138,8 @@ describe.skipIf(!SAFE)('server with --tunnel when cloudflared exits', () => {
     expect((await get('/api/session', host(1), oldCookie)).status).toBe(421);
     // The old session is bound to the old Host, so it gets nothing on the new one.
     expect((await get('/api/session', host(2), oldCookie)).status).toBe(401);
-    const signIn = await get(path, host(2));
-    expect(signIn.status).toBe(303);
+    const signIn = await redeem(path, host(2));
+    expect(signIn.status).toBe(200);
     expect((await get('/api/session', host(2), signIn.headers['set-cookie']![0]!.split(';')[0]!)).status).toBe(200);
     expect(runtime().tunnelUrl).toBe(`https://${host(2)}`);
     expect(spawned()).toHaveLength(2);

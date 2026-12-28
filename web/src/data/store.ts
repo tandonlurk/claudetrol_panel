@@ -491,7 +491,10 @@ export function createStore(): StoreImpl {
     if (msg.history) {
       const h = state.history[pane];
       if (!h) return; // cleared while loading
-      const next: PaneHistory = { status: 'ready', lines, requestedLines: h.requestedLines, receivedAt: now };
+      const next: PaneHistory = {
+        status: 'ready', lines, requestedLines: h.requestedLines, receivedAt: now,
+        ...(msg.truncated === true ? { truncated: true } : {}),
+      };
       setState({ ...state, history: { ...state.history, [pane]: next } });
       return;
     }
@@ -627,7 +630,9 @@ export function createStore(): StoreImpl {
     requestHistory(pane, lines) {
       const n = Math.min(MAX_HISTORY_LINES, Math.max(1, Math.floor(Number.isFinite(lines) ? lines : MAX_HISTORY_LINES)));
       const prev = state.history[pane];
-      const loading: PaneHistory = { status: 'loading', lines: prev?.lines ?? [], requestedLines: n };
+      const loading: PaneHistory = {
+        status: 'loading', lines: prev?.lines ?? [], requestedLines: n, ...(prev?.truncated ? { truncated: true } : {}),
+      };
       setState({ ...state, history: { ...state.history, [pane]: loading } });
       return command('history', pane, (id) => ({ t: 'history', id, pane, lines: n }));
     },

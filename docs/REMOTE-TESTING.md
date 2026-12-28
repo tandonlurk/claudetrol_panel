@@ -1,5 +1,16 @@
 # Remote testing checklist
 
+## Updating a running server
+
+> [!WARNING]
+> **Do this while sitting at the Mac.** A restart signs every device out and gives the tunnel a new address. Signing in also works differently now and hasn't been tried on a real phone.
+
+- [ ] In the Claudetrol folder, `npm run build`. Build first: a new server with the old app can't sign in on this Mac.
+- [ ] Stop the old server (`Ctrl-C` in its window), then `caffeinate -is npm run tunnel`. See the note on a lingering tunnel under [File sharing](#file-sharing).
+- [ ] If you use the hooks, `npm run hooks:install`: Claude Code runs the installed copy of the script.
+- [ ] Scan the new QR code and tap **Sign in**.
+- [ ] Update any other Mac you list as a peer too.
+
 ## Before you start (at the Mac)
 - [ ] Plugged in, lid open. `pgrep -lf caffeinate` shows a running hold.
 - [ ] Optional, for better status colors: `npm run hooks:install` (`-- --dry-run` previews it).
@@ -9,7 +20,7 @@
   ```
 
 ## Phone, on cellular (Wi-Fi off)
-- [ ] Scan the QR code. Use a Safari tab, not a home-screen icon.
+- [ ] Scan the QR code and tap **Sign in**. Use a Safari tab, not a home-screen icon.
 - [ ] Dashboard lists every pane. Claude panes show a status; the Codex pane shows as a normal pane.
 - [ ] In a shell pane, send `echo hello`.
 - [ ] In a Claude pane, send a prompt: the card turns green, then idle.
@@ -19,10 +30,10 @@
 - [ ] Zoom a tmux window (`Ctrl-b z`): the layout view shows a grid without overlaps.
 - [ ] Lock the phone for 5 minutes, unlock: it reconnects.
 - [ ] Sign out. Does it work, or show "Couldn't sign out: Server answered HTTP 403"?
-- [ ] Sign in again: at the Mac, `kill -USR1 <pid>` and scan the new code.
+- [ ] Sign in again: at the Mac, `kill -USR1 <pid>`, scan the new code and tap **Sign in**.
 
 ## iPad
-- [ ] `kill -USR1 <pid>` and open the new link (each works once, for 10 minutes).
+- [ ] `kill -USR1 <pid>`, open the new link and tap **Sign in** (each works once, for 10 minutes).
 - [ ] Portrait and landscape: the pane view shows more than one pane when there's room.
 
 ## Recovery
@@ -45,7 +56,7 @@
 - [ ] On the other Mac (called `air` here; see "Several Macs on one page" in the [README](../README.md)): `npm start -- --host 0.0.0.0`.
 - [ ] On the hub, unless the peer is already listed: `npm run peer -- add air http://<air-name>.local:7777 <token>`.
 - [ ] On the hub: stop the old server (`Ctrl-C` in its window), then `npm run build && caffeinate -is npm run tunnel`. The startup lines include `Files: on, receiving on port …`.
-- [ ] Scan the new QR code. Install LocalSend on the iPhone, leave its PIN off, and put phone and Macs on the same Wi-Fi.
+- [ ] Scan the new QR code and tap **Sign in**. Install LocalSend on the iPhone, leave its PIN off, and put phone and Macs on the same Wi-Fi.
 
 ### macOS permission
 - [ ] If macOS asks whether your terminal app may find devices on the local network, allow it (System Settings → Privacy & Security → Local Network), on both Macs, then restart Claudetrol.

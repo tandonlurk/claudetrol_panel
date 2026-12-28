@@ -49,11 +49,14 @@ export interface CaptureOptions {
   ansi?: boolean;
   /** Include this many scrollback lines above the visible area (-S -N). Default 0. */
   history?: number;
+  /** Aborting it stops the capture, which rejects with 'cancelled'. */
+  signal?: AbortSignal;
 }
 
 export interface Capture {
   lines: string[];     // wrapped lines joined (-J), trailing blank lines trimmed
   cursor?: Cursor;
+  truncated?: boolean; // older lines were left out to keep the size down
 }
 
 /** All calls use execFile (never a shell). Rejects on tmux error (e.g. pane gone). */
@@ -114,6 +117,7 @@ export interface ScreenSnapshot {
   seq: number;               // per-pane, increments on every content change
   lines: string[];           // ANSI kept
   cursor?: Cursor;
+  truncated?: boolean;       // older lines were too long to send (MAX_SCREEN_BYTES)
 }
 
 export interface PaneEvent {
@@ -176,8 +180,8 @@ export interface Actions {
   keys(pane: PaneId, keys: Key[]): Promise<void>;
   /** Read mode; press BTab and re-read up to 6 times until target. */
   setMode(pane: PaneId, mode: SettableMode): Promise<SetModeResult>;
-  /** Skipped, rejecting with 'cancelled' and not capturing, if `wanted` returns false when its turn in the queue comes. */
-  history(pane: PaneId, lines: number, wanted?: () => boolean): Promise<Capture>;
+  /** Aborting `signal` rejects with 'cancelled': a queued capture is skipped, a running one killed. */
+  history(pane: PaneId, lines: number, signal?: AbortSignal): Promise<Capture>;
 }
 
 // ---------- auth + http (A2) ----------
@@ -220,27 +224,41 @@ export interface Auth {
   redeemCode(candidate: string): boolean;
   /**
    * True when cookie `ct_auth` names a live session (F6). A session bound to a Host only counts on that Host
-   * (a request without a Host doesn't match it). Counts as use of the session (idle expiry).
+   * (a request without a Host doesn't match it), and one signed in on a loopback Host needs its `key` too
+   * (F18). Counts as use of the session (idle expiry).
    */
-  isAuthed(cookieHeader: string | undefined, host?: string): boolean;
+  isAuthed(cookieHeader: string | undefined, host?: string, key?: string): boolean;
   /** Opaque id of the live session behind the Cookie header (never the cookie value), like isAuthed. */
-  sessionOf(cookieHeader: string | undefined, host?: string): string | undefined;
+  sessionOf(cookieHeader: string | undefined, host?: string, key?: string): string | undefined;
   /** Like sessionOf, but doesn't count as use: for a request that may still be refused (F21). */
-  peekSession(cookieHeader: string | undefined, host?: string): string | undefined;
+  peekSession(cookieHeader: string | undefined, host?: string, key?: string): string | undefined;
+  /**
+   * For the requests that can't carry a key (`<img>`, `<audio>`): the cookie on its Host is enough. Counts as
+   * use only for a session that has no key.
+   */
+  isCookieAuthed(cookieHeader: string | undefined, host?: string): boolean;
+  /** True when the Cookie header names any live session, on whatever Host: not a guess, and not to be cleared. */
+  holdsLiveSession(cookieHeader: string | undefined): boolean;
   /** Mark a session used; false if it has ended (logout, idle expiry, lifetime). */
   touchSession(id: string): boolean;
   /** true when the Cookie header carries any `ct_auth` value (a wrong one counts as a failed attempt; none doesn't). */
   hasCookie(cookieHeader: string | undefined): boolean;
   /**
-   * Start a new session and return its Set-Cookie value. secure=true when the request came over https
+   * Start a new session: its Set-Cookie value and, on a loopback Host, the key that goes with it (F18). Only a
+   * digest of the key is kept.
+   */
+  login(secure: boolean, host?: string): { cookie: string; key?: string };
+  /**
+   * login() for a caller with no use for the key (on a loopback Host the session is then good for cookie-only
+   * requests alone): the Set-Cookie value. secure=true when the request came over https
    * (x-forwarded-proto / cf-visitor from cloudflared). `host` (the login request's Host) binds the session to
    * that Host and picks its limits (AuthOptions); the cookie's Max-Age is the session's lifetime.
    */
   cookie(secure: boolean, host?: string): string;
   /** Set-Cookie value that deletes the session cookie. */
   clearCookie(secure: boolean): string;
-  /** End the session behind the Cookie header (on that Host). Returns its id if one ended. */
-  logout(cookieHeader: string | undefined, host?: string): string | undefined;
+  /** End the session behind the Cookie header (on that Host, with its key). Returns its id if one ended. */
+  logout(cookieHeader: string | undefined, host?: string, key?: string): string | undefined;
   /** Called with the id of every session that ends by logout, idle expiry or lifetime. Returns an unsubscribe. */
   onSessionEnd(listener: (id: string) => void): () => void;
   /**

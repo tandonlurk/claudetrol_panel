@@ -97,11 +97,17 @@ describe(`server process and its terminal${PTY ? ' (in a pty)' : ''}`, () => {
     expect(JSON.parse(readFileSync(join(configDir, 'runtime.json'), 'utf8')).pid).toBe(pid);
   });
 
+  /** What the link's button does (F21). */
+  const redeem = (link: string) => {
+    const u = new URL(link);
+    return fetch(`${u.origin}/auth`, { method: 'POST', headers: { 'x-claudetrol-signin': '1' }, body: u.searchParams.get('code')! });
+  };
+
   it('the link signs in once, as a loopback session (F18)', async () => {
-    const first = await fetch(links()[0]!, { redirect: 'manual' });
-    expect(first.status).toBe(303);
+    const first = await redeem(links()[0]!);
+    expect(first.status).toBe(200);
     expect(first.headers.get('set-cookie')).toMatch(/Max-Age=43200/);
-    expect((await fetch(links()[0]!, { redirect: 'manual' })).status).toBe(401);
+    expect((await redeem(links()[0]!)).status).toBe(401);
   });
 
   it.skipIf(!PTY)('ignores keystrokes on its terminal: reading it would stop a background job (F19)', async () => {
@@ -116,7 +122,7 @@ describe(`server process and its terminal${PTY ? ' (in a pty)' : ''}`, () => {
     await waitFor(() => (links().length === 2 ? true : undefined), 10_000, 'a second link');
     const [first, second] = links();
     expect(second).not.toBe(first);
-    expect((await fetch(second!, { redirect: 'manual' })).status).toBe(303);
+    expect((await redeem(second!)).status).toBe(200);
   });
 
   it('on SIGHUP (the terminal closing), exits 0 and removes runtime.json and the hook socket (F21; run last)', async () => {

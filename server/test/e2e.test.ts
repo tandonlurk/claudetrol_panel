@@ -22,6 +22,7 @@ let configDir = '';
 let server: ChildProcess | undefined;
 let serverLog = '';
 let cookie = '';
+let key = '';
 
 function freePort(): Promise<number> {
   return new Promise((res, rej) => {
@@ -58,7 +59,8 @@ class Client {
   }
   static connect(headers: Record<string, string>): Promise<Client> {
     return new Promise((res, rej) => {
-      const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, { headers });
+      const protocols = key ? ['claudetrol', `claudetrol.key.${key}`] : [];
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, protocols, { headers });
       const c = new Client(ws);
       ws.once('open', () => res(c));
       ws.once('unexpected-response', (_req, r) => rej(new Error(`HTTP ${r.statusCode}`)));
@@ -125,9 +127,10 @@ describe('claudetrol e2e (isolated tmux)', () => {
     const r = await fetch(`${base}/auth?token=${token}`, { redirect: 'manual' });
     expect(r.status).toBe(303);
     cookie = (r.headers.get('set-cookie') ?? '').split(';')[0];
+    key = /^\/#k=([\w-]+)$/.exec(r.headers.get('location') ?? '')![1]!; // loopback Host (F18)
     expect(cookie).toMatch(/^ct_auth=/);
     expect(cookie).not.toContain(token);
-    const s = await fetch(`${base}/api/session`, { headers: { cookie } });
+    const s = await fetch(`${base}/api/session`, { headers: { cookie, 'x-claudetrol-key': key } });
     expect(s.status).toBe(200);
   });
 

@@ -60,6 +60,8 @@ export interface PaneHistory {
   status: 'loading' | 'ready' | 'failed';
   lines: string[];      // scrollback + the visible lines at request time; ANSI kept
   requestedLines: number;
+  /** The reply said older lines were too long to send. */
+  truncated?: boolean;
   receivedAt?: number;
   error?: string;
 }

@@ -7,17 +7,20 @@ import net, { type AddressInfo } from 'node:net';
 import path from 'node:path';
 import { pipeline } from 'node:stream';
 import { PROTOCOL_VERSION, WS_PATH, type MemeList, type SessionInfo } from '@claudetrol/shared';
-import { isLoopbackAddress, safeEqual } from './auth';
+import { safeEqual } from './auth';
 import { MAX_SOCKET_PATH } from './config';
 import { describeError } from './files/errors';
 import { parseAgentRequest } from './files/parse';
 import { createHostPolicy } from './hosts';
 import { defaultMemesDir, findMeme, scanMemes } from './memes';
+import { keyFromHeader, requestIsSecure } from './request';
+import { SIGNIN_HEADER, SIGNIN_PAGE, SIGNIN_SCRIPT, SIGNIN_SCRIPT_PATH } from './signin';
 import type { ServerDeps } from './types';
 import { attachWebSocket, originAllowed, type WebSocketOptions } from './ws';
 
 export { isLoopbackAddress } from './auth';
 export { MAX_SOCKET_PATH } from './config';
+export { requestIsSecure } from './request';
 
 export type ServerOptions = WebSocketOptions;
 
@@ -79,17 +82,6 @@ export function contentType(file: string): string {
 
 function firstHeader(v: string | string[] | undefined): string | undefined {
   return Array.isArray(v) ? v[0] : v;
-}
-
-/**
- * True when the original request was https. cloudflared says so with x-forwarded-proto and cf-visitor; only
- * a loopback peer (cloudflared) is believed, since anyone reaching a non-loopback --host could send them (F21).
- */
-export function requestIsSecure(req: IncomingMessage): boolean {
-  if (!isLoopbackAddress(req.socket.remoteAddress)) return false;
-  const proto = firstHeader(req.headers['x-forwarded-proto'])?.split(',')[0]?.trim().toLowerCase();
-  if (proto === 'https') return true;
-  return (firstHeader(req.headers['cf-visitor']) ?? '').toLowerCase().includes('https');
 }
 
 /**
@@ -247,12 +239,17 @@ export function createServer(deps: ServerDeps, opts: ServerOptions = {}): Claude
       return sendText(res, 200, 'ok', { 'Cache-Control': 'no-store' });
     }
     if (p === '/auth') {
-      if (method !== 'GET') return methodNotAllowed(res, 'GET');
+      if (method === 'POST') return handleCodeSignIn(req, res);
+      if (method !== 'GET') return methodNotAllowed(res, 'GET, POST'); // HEAD redeems nothing (F21)
       return handleAuth(req, res, url);
+    }
+    if (p === SIGNIN_SCRIPT_PATH) {
+      if (method !== 'GET') return methodNotAllowed(res, 'GET');
+      return send(res, 200, SIGNIN_SCRIPT, 'text/javascript; charset=utf-8');
     }
     if (p === '/api/session') {
       if (method !== 'GET') return methodNotAllowed(res, 'GET');
-      if (!requireSession(req, res)) return;
+      if (!requireSession(req, res, auth.isAuthed(req.headers.cookie, req.headers.host, keyFromHeader(req)))) return;
       const info: SessionInfo = { ok: true, serverVersion, protocol: PROTOCOL_VERSION };
       return sendJson(res, 200, info);
     }
@@ -262,7 +259,8 @@ export function createServer(deps: ServerDeps, opts: ServerOptions = {}): Claude
     }
     if (p === '/api/memes' || p.startsWith('/api/memes/')) {
       if (method !== 'GET' && method !== 'HEAD') return methodNotAllowed(res, 'GET, HEAD');
-      if (!requireSession(req, res)) return;
+      // Cookie only: the app shows these in <img> and <audio>, which can't send the key (F18).
+      if (!requireSession(req, res, auth.isCookieAuthed(req.headers.cookie, req.headers.host))) return;
       return serveMemes(req, res, p);
     }
     if (p === '/api' || p.startsWith('/api/') || p.startsWith('/auth/')) {
@@ -279,11 +277,14 @@ export function createServer(deps: ServerDeps, opts: ServerOptions = {}): Claude
    * The signed-in check shared by every /api route that needs one, so none of them is an unlimited way to
    * guess cookies. False once it has answered 401 or 429.
    */
-  function requireSession(req: IncomingMessage, res: ServerResponse): boolean {
-    if (auth.isAuthed(req.headers.cookie, req.headers.host)) return true;
+  function requireSession(req: IncomingMessage, res: ServerResponse, authed: boolean): boolean {
+    if (authed) return true;
     // A wrong cookie is a failed attempt; no cookie at all is just "not signed in" (F5). The wrong one is
-    // cleared, so the browser stops sending it and later checks don't count (F16).
-    if (auth.hasCookie(req.headers.cookie)) {
+    // cleared, so the browser stops sending it and later checks don't count (F16). A live session's cookie is
+    // neither, whether it lacks the key or belongs to another port's sign-in: clearing it would let any local
+    // port sign the user out (F18, F21). A wrong key isn't counted either: 128 bits can't be guessed, so the
+    // limit would protect nothing and only lock out a browser whose stored key went stale.
+    if (auth.hasCookie(req.headers.cookie) && !auth.holdsLiveSession(req.headers.cookie)) {
       const clear = { 'Set-Cookie': auth.clearCookie(requestIsSecure(req)) };
       const ip = auth.clientIp(req.headers, req.socket.remoteAddress);
       if (auth.isRateLimited(ip)) tooManyAttempts(res, clear);
@@ -316,21 +317,21 @@ export function createServer(deps: ServerDeps, opts: ServerOptions = {}): Claude
     sendText(res, 429, 'Too many attempts. Try again in a minute.', { 'Retry-After': '60', ...headers });
   }
 
+  /** `GET /auth`: a token signs in at once (scripts, hubs); a code only gets the page with the button (F21). */
   function handleAuth(req: IncomingMessage, res: ServerResponse, url: URL): void {
-    // A valid code or token always wins, even from a rate-limited IP; only failures are limited (F5). That
-    // is safe because both are 128 bits or more: if either ever becomes a short typed code, limit /auth
+    // A valid token always wins, even from a rate-limited IP; only failures are limited (F5). That is safe
+    // because tokens and codes are 128 bits or more: if either ever becomes a short typed code, limit /auth
     // before checking it. Each login gets its own session, bound to the Host it came in on (F6).
-    const code = url.searchParams.get('code');
     const token = url.searchParams.get('token');
-    const valid = (code !== null && auth.redeemCode(code)) || (token !== null && auth.checkToken(token));
-    if (valid) {
-      const cookie = auth.cookie(requestIsSecure(req), req.headers.host);
-      res.writeHead(303, { Location: '/', 'Set-Cookie': cookie, 'Content-Length': 0 });
+    if (token !== null && auth.checkToken(token)) {
+      const { cookie, location } = signIn(req);
+      res.writeHead(303, { Location: location, 'Set-Cookie': cookie, 'Content-Length': 0 });
       res.end();
       return;
     }
-    // A bare /auth guesses nothing, so only a wrong code or token counts (F21).
-    if (code || token) {
+    if (token === null && url.searchParams.get('code')) return sendHtml(res, 200, SIGNIN_PAGE);
+    // A bare /auth guesses nothing, so only a wrong token counts (F21).
+    if (token) {
       const ip = auth.clientIp(req.headers, req.socket.remoteAddress);
       if (auth.isRateLimited(ip)) return tooManyAttempts(res);
       auth.recordFailure(ip);
@@ -342,16 +343,52 @@ export function createServer(deps: ServerDeps, opts: ServerOptions = {}): Claude
       + 'terminal on your Mac, then scan it again.</p>'));
   }
 
+  /** A new session, and where the app goes with it. The fragment never reaches any server (F18). */
+  function signIn(req: IncomingMessage): { cookie: string; location: string } {
+    const { cookie, key } = auth.login(requestIsSecure(req), req.headers.host);
+    return { cookie, location: key === undefined ? '/' : `/#k=${key}` };
+  }
+
+  /** `POST /auth`, from the button: redeems the login code in the body. */
+  async function handleCodeSignIn(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (req.headers[SIGNIN_HEADER] === undefined) {
+      req.resume();
+      return sendJson(res, 403, { ok: false, error: 'not the sign-in page' });
+    }
+    const body = await readBody(req, 256);
+    if (!body.ok) {
+      req.resume();
+      // Drain for a moment, so a client still sending can read the answer, then cut it off (F104).
+      if (body.tooLarge) setTimeout(() => { if (!req.complete) req.socket.destroy(); }, 1000).unref();
+      return sendJson(res, body.tooLarge ? 413 : 400, { ok: false, error: 'bad request body' });
+    }
+    if (body.body && auth.redeemCode(body.body)) {
+      const { cookie, location } = signIn(req);
+      return sendJson(res, 200, { ok: true, location }, { 'Set-Cookie': cookie });
+    }
+    if (body.body) {
+      const ip = auth.clientIp(req.headers, req.socket.remoteAddress);
+      if (auth.isRateLimited(ip)) return tooManyAttempts(res);
+      auth.recordFailure(ip);
+    }
+    sendJson(res, 401, { ok: false, error: 'invalid, used or expired code' });
+  }
+
   /**
    * POST /api/logout (P3): same-origin only, ends the caller's session, clears the cookie, and the socket
-   * layer closes that session's sockets with 4401. Always 204 for a same-origin call, signed in or not.
+   * layer closes that session's sockets with 4401. 204 for a same-origin call, signed in or not, except 409
+   * when the cookie is a live session's that this request can't prove it owns: that one is left alone (F18),
+   * and the app mustn't report it as signed out (F101).
    */
   function handleLogout(req: IncomingMessage, res: ServerResponse): void {
     req.resume();
-    if (!originAllowed(req.headers.origin, req.headers.host)) {
+    if (!originAllowed(req.headers.origin, req.headers.host, requestIsSecure(req))) {
       return sendJson(res, 403, { ok: false, error: 'cross-origin logout refused' });
     }
-    auth.logout(req.headers.cookie, req.headers.host);
+    const ended = auth.logout(req.headers.cookie, req.headers.host, keyFromHeader(req));
+    if (ended === undefined && auth.holdsLiveSession(req.headers.cookie)) {
+      return sendJson(res, 409, { ok: false, error: 'the session is still live: sign-in key missing or wrong' });
+    }
     res.writeHead(204, { 'Set-Cookie': auth.clearCookie(requestIsSecure(req)) });
     res.end();
   }

@@ -14,6 +14,12 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+/** A sign-in on `host`: its cookie pair and, on a loopback Host, the key (F18). */
+function signIn(auth: ReturnType<typeof createAuth>, host: string) {
+  const { cookie, key } = auth.login(false, host);
+  return { pair: cookiePair(cookie), key };
+}
+
 function cookiePair(setCookie: string): string {
   return setCookie.split(';')[0]!;
 }
@@ -218,19 +224,20 @@ describe('sessions (SECURITY-REVIEW F6, PROTOCOL.md P3)', () => {
 
   it('logout ends exactly that session and notifies listeners', () => {
     const auth = createAuth({ token: TOKEN });
-    const a = cookiePair(auth.cookie(false, 'localhost:7777'));
-    const b = cookiePair(auth.cookie(false, 'localhost:7777'));
+    const { pair: a, key: ka } = signIn(auth, 'localhost:7777');
+    const { pair: b, key: kb } = signIn(auth, 'localhost:7777');
     const ended: string[] = [];
     const off = auth.onSessionEnd((id) => ended.push(id));
-    const idA = auth.sessionOf(a, 'localhost:7777');
-    expect(auth.logout(a, 'evil.example')).toBeUndefined(); // wrong host: nothing ends
-    expect(auth.logout(a, 'localhost:7777')).toBe(idA);
+    const idA = auth.sessionOf(a, 'localhost:7777', ka);
+    expect(auth.logout(a, 'evil.example', ka)).toBeUndefined(); // wrong host: nothing ends
+    expect(auth.logout(a, 'localhost:7777', kb)).toBeUndefined(); // wrong key: nothing ends
+    expect(auth.logout(a, 'localhost:7777', ka)).toBe(idA);
     expect(ended).toEqual([idA]);
-    expect(auth.isAuthed(a, 'localhost:7777')).toBe(false);
-    expect(auth.isAuthed(b, 'localhost:7777')).toBe(true);
-    expect(auth.logout(a, 'localhost:7777')).toBeUndefined();
+    expect(auth.isAuthed(a, 'localhost:7777', ka)).toBe(false);
+    expect(auth.isAuthed(b, 'localhost:7777', kb)).toBe(true);
+    expect(auth.logout(a, 'localhost:7777', ka)).toBeUndefined();
     off();
-    auth.logout(b, 'localhost:7777');
+    auth.logout(b, 'localhost:7777', kb);
     expect(ended).toHaveLength(1);
   });
 
@@ -294,21 +301,21 @@ describe('sessions (SECURITY-REVIEW F6, PROTOCOL.md P3)', () => {
     const c = clock();
     const auth = createAuth({ token: TOKEN, now: c.now });
     for (const host of ['127.0.0.1:7777', 'localhost:5173', '[::1]:7777']) {
-      const set = auth.cookie(false, host);
+      const { cookie: set, key } = auth.login(false, host);
       expect(set, host).toMatch(/; Max-Age=43200$/);
       const pair = cookiePair(set);
       c.advance(HOUR - 1);
-      expect(auth.isAuthed(pair, host), host).toBe(true);
+      expect(auth.isAuthed(pair, host, key), host).toBe(true);
       c.advance(HOUR);
-      expect(auth.isAuthed(pair, host), host).toBe(false); // idle for an hour
+      expect(auth.isAuthed(pair, host, key), host).toBe(false); // idle for an hour
     }
-    const pair = cookiePair(auth.cookie(false, 'localhost:7777'));
+    const { pair, key } = signIn(auth, 'localhost:7777');
     for (let m = 50; m < 12 * 60; m += 50) {
       c.advance(50 * MIN);
-      expect(auth.isAuthed(pair, 'localhost:7777'), `${m} min`).toBe(true);
+      expect(auth.isAuthed(pair, 'localhost:7777', key), `${m} min`).toBe(true);
     }
     c.advance(50 * MIN); // used every 50 minutes, but now 12.5 hours after sign-in
-    expect(auth.isAuthed(pair, 'localhost:7777')).toBe(false);
+    expect(auth.isAuthed(pair, 'localhost:7777', key)).toBe(false);
     // The tunnel's sessions keep the long limits.
     const phone = cookiePair(auth.cookie(true, 'abc.trycloudflare.com'));
     c.advance(2 * DAY);
@@ -322,15 +329,15 @@ describe('sessions (SECURITY-REVIEW F6, PROTOCOL.md P3)', () => {
     });
     expect(auth.cookie(false, 'abc.trycloudflare.com')).toMatch(/; Max-Age=100$/);
     expect(auth.cookie(false, 'localhost:7777')).toMatch(/; Max-Age=100$/); // capped at sessionMaxAgeMs
-    const local = cookiePair(auth.cookie(false, 'localhost:7777'));
+    const local = signIn(auth, 'localhost:7777');
     const remote = cookiePair(auth.cookie(false, 'abc.trycloudflare.com'));
     c.advance(10_000);
-    expect(auth.isAuthed(local, 'localhost:7777')).toBe(false);
+    expect(auth.isAuthed(local.pair, 'localhost:7777', local.key)).toBe(false);
     expect(auth.isAuthed(remote, 'abc.trycloudflare.com')).toBe(true);
     const short = createAuth({ token: TOKEN, now: c.now, sessionIdleMs: 1000 });
-    const pair = cookiePair(short.cookie(false, '127.0.0.1:7777'));
+    const { pair, key } = signIn(short, '127.0.0.1:7777');
     c.advance(1000);
-    expect(short.isAuthed(pair, '127.0.0.1:7777')).toBe(false); // not the 1-hour loopback default
+    expect(short.isAuthed(pair, '127.0.0.1:7777', key)).toBe(false); // not the 1-hour loopback default
   });
 
   it('peekSession finds a session without renewing it, and still applies both limits (F21)', () => {
@@ -348,14 +355,14 @@ describe('sessions (SECURITY-REVIEW F6, PROTOCOL.md P3)', () => {
     const local = createAuth({ token: TOKEN, now: c.now, loopbackIdleMs: 10 * MIN, loopbackMaxAgeMs: 20 * MIN });
     const ended: string[] = [];
     local.onSessionEnd((x) => ended.push(x));
-    const lp = cookiePair(local.cookie(false, 'localhost:7777'));
-    const lid = local.sessionOf(lp, 'localhost:7777')!;
+    const { pair: lp, key: lk } = signIn(local, 'localhost:7777');
+    const lid = local.sessionOf(lp, 'localhost:7777', lk)!;
     for (let i = 0; i < 3; i++) {
       c.advance(6 * MIN);
-      expect(local.isAuthed(lp, 'localhost:7777')).toBe(true);
+      expect(local.isAuthed(lp, 'localhost:7777', lk)).toBe(true);
     }
     c.advance(2 * MIN); // 20 minutes after sign-in
-    expect(local.peekSession(lp, 'localhost:7777')).toBeUndefined();
+    expect(local.peekSession(lp, 'localhost:7777', lk)).toBeUndefined();
     expect(ended).toEqual([lid]); // the peek ended it
   });
 });

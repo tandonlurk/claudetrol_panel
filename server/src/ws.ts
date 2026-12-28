@@ -9,12 +9,14 @@ import {
   type AckMsg, type ClientMsg, type Key, type PaneInfo, type ServerMsg, type SettableMode,
   type FilesReplyMsg, type FilesResultMsg, type FilesRequest, type HostRequest, type TransfersMsg,
 } from '@claudetrol/shared';
+import { MAX_QUEUE_DEPTH } from './actions';
 import { PEER_NAME_RE } from './config';
 import { describeError, FilesError } from './files/errors';
 import { parseFilesRequest, parseHostRequest } from './files/parse';
 import { remoteError } from './peers';
 import type { RemoteHost } from './files/service';
-import { createHostPolicy } from './hosts';
+import { createHostPolicy, isLoopbackHost } from './hosts';
+import { keyFromProtocols, requestIsSecure, WS_PROTOCOL } from './request';
 import type { PaneEvent, ScreenSnapshot, ServerDeps } from './types';
 
 export interface WebSocketOptions {
@@ -24,6 +26,8 @@ export interface WebSocketOptions {
   sweepIntervalMs?: number;
   /** Drop a client that already has more than this unsent when the next message goes out (it stopped reading). Default 16 MiB. */
   maxBufferedBytes?: number;
+  /** Drop a client whose backlog keeps a history reply waiting this long. Default 120s, the app's own history wait. */
+  historyDrainMs?: number;
 }
 
 export interface WebSocketHandle {
@@ -39,6 +43,7 @@ const MAX_BUFFERED_BYTES = 4 * 1024 * 1024;
 const HELD_RETRY_MS = 200;
 /** Past this, acks and history replies can't be skipped, so the client is dropped instead (F13). */
 const HARD_MAX_BUFFERED_BYTES = 16 * 1024 * 1024;
+const HISTORY_DRAIN_MS = 120_000;
 /** Largest history reply, in bytes of JSON. Well under the drop limit, so one reply can't trip it (F20). */
 export const MAX_HISTORY_REPLY_BYTES = 8 * 1024 * 1024;
 /** Generous: a 64 KiB text can grow ~6x when JSON-escaped. */
@@ -77,8 +82,9 @@ function defaultPort(protocol: string): string {
  * Same-origin check for the upgrade: Origin's host and port must equal Host's (ports normalized).
  * No loopback exception: cookies aren't port-scoped, so any page on another localhost port could otherwise
  * drive the panes (SECURITY-REVIEW F1). The Vite dev proxy keeps the browser's Host, so it still matches.
+ * `secure` is requestIsSecure(): the schemes must agree too (F21).
  */
-export function originAllowed(origin: string | undefined, host: string | undefined): boolean {
+export function originAllowed(origin: string | undefined, host: string | undefined, secure = false): boolean {
   if (!origin || !host) return false;
   let o: URL;
   let h: URL;
@@ -89,6 +95,11 @@ export function originAllowed(origin: string | undefined, host: string | undefin
     return false;
   }
   if (o.protocol !== 'http:' && o.protocol !== 'https:') return false;
+  // A plain-http page injected on the phone's network must not count as the tunnel's own.
+  if (secure && o.protocol === 'http:') return false;
+  // The other way round only on loopback: elsewhere a proxy may not say it took https, and refusing would
+  // lock the user out, while nobody else can serve that https origin.
+  if (!secure && o.protocol === 'https:' && isLoopbackHost(host)) return false;
   const oHost = o.hostname.toLowerCase();
   const hHost = h.hostname.toLowerCase();
   const oPort = o.port || defaultPort(o.protocol);
@@ -212,6 +223,11 @@ interface Client {
   held: Set<string>;
   heldTimer?: NodeJS.Timeout;
   lastSeen: number;
+  /** Aborted once the client is closed or signed out: stops its history captures and waits. */
+  gone: AbortController;
+  /** History requests run one at a time: the end of the line, and how many are in it. */
+  historyTail: Promise<void>;
+  historyCount: number;
   /** File requests being handled. */
   filesRunning: number;
   /** P16: this client is another Mac's server that shares its files over this socket. */
@@ -243,20 +259,25 @@ function errorMessage(err: unknown): string {
 /**
  * JSON of a history reply, at most `maxBytes` of UTF-8. A bigger one loses its oldest lines rather than
  * failing: the client retries a failed history request with the same count, so an error would only repeat.
+ * `truncated`: lines were already left out before this (a peer's reply).
  */
-export function historyReplyJson(pane: string, seq: number, lines: string[], maxBytes = MAX_HISTORY_REPLY_BYTES): string {
-  const reply = (l: string[]): string => JSON.stringify({ t: 'screen', pane, seq, lines: l, history: true } satisfies ServerMsg);
-  const full = reply(lines);
+export function historyReplyJson(
+  pane: string, seq: number, lines: string[], maxBytes = MAX_HISTORY_REPLY_BYTES, truncated = false,
+): string {
+  const reply = (l: string[], cut: boolean): string => JSON.stringify(
+    { t: 'screen', pane, seq, lines: l, history: true, ...(cut ? { truncated: true } : {}) } satisfies ServerMsg,
+  );
+  const full = reply(lines, truncated);
   if (Buffer.byteLength(full) <= maxBytes) return full;
   // Keep the newest lines that fit: each costs its JSON string, plus a comma after the first.
-  let size = Buffer.byteLength(reply([]));
+  let size = Buffer.byteLength(reply([], true));
   let start = lines.length;
   for (; start > 0; start--) {
     const cost = Buffer.byteLength(JSON.stringify(lines[start - 1]!)) + (start < lines.length ? 1 : 0);
     if (size + cost > maxBytes) break;
     size += cost;
   }
-  return reply(lines.slice(start));
+  return reply(lines.slice(start), true);
 }
 
 export function attachWebSocket(server: Server, deps: ServerDeps, opts: WebSocketOptions = {}): WebSocketHandle {
@@ -264,8 +285,13 @@ export function attachWebSocket(server: Server, deps: ServerDeps, opts: WebSocke
   const idleTimeoutMs = opts.idleTimeoutMs ?? 60_000;
   const sweepIntervalMs = opts.sweepIntervalMs ?? Math.min(10_000, idleTimeoutMs);
   const hardMaxBuffered = opts.maxBufferedBytes ?? HARD_MAX_BUFFERED_BYTES;
+  const historyDrainMs = opts.historyDrainMs ?? HISTORY_DRAIN_MS;
   const hosts = deps.hosts ?? createHostPolicy({ bindHost: '127.0.0.1' });
-  const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_PAYLOAD_BYTES });
+  const wss = new WebSocketServer({
+    noServer: true, maxPayload: MAX_PAYLOAD_BYTES,
+    // Never the first one offered, which is ws's default: that could echo the key.
+    handleProtocols: (offered) => (offered.has(WS_PROTOCOL) ? WS_PROTOCOL : false),
+  });
   const clients = new Set<Client>();
 
   function sendRaw(c: Client, json: string): void {
@@ -286,7 +312,10 @@ export function attachWebSocket(server: Server, deps: ServerDeps, opts: WebSocke
     send(c, { t: 'ack', ...msg });
   }
   function screenMsg(s: ScreenSnapshot): ServerMsg {
-    return { t: 'screen', pane: s.pane, seq: s.seq, lines: s.lines, ...(s.cursor ? { cursor: s.cursor } : {}) };
+    return {
+      t: 'screen', pane: s.pane, seq: s.seq, lines: s.lines,
+      ...(s.cursor ? { cursor: s.cursor } : {}), ...(s.truncated ? { truncated: true } : {}),
+    };
   }
 
   /**
@@ -313,6 +342,57 @@ export function attachWebSocket(server: Server, deps: ServerDeps, opts: WebSocke
       if (s) pushScreen(c, s);
       else c.held.delete(p); // unsubscribed, or the pane is gone
     }
+  }
+
+  /**
+   * Resolves once the backlog is small enough to add a history reply to. Rejects when the client is gone, and
+   * drops one that doesn't drain in time. No sign of progress to go by: `bufferedAmount` only falls when a
+   * whole frame has gone out.
+   */
+  function room(c: Client): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const deadline = Date.now() + historyDrainMs;
+      const done = (ok: boolean): void => (ok ? resolve() : reject(new Error('cancelled')));
+      const check = (): void => {
+        if (c.gone.signal.aborted || c.ws.readyState !== WebSocket.OPEN) return done(false);
+        if (c.ws.bufferedAmount <= MAX_BUFFERED_BYTES) return done(true);
+        if (Date.now() >= deadline) {
+          console.warn('[claudetrol] dropping a WebSocket client that stopped reading (a history reply waited too long)');
+          c.ws.terminate();
+          return done(false);
+        }
+        setTimeout(check, HELD_RETRY_MS).unref();
+      };
+      check();
+    });
+  }
+
+  /** One history request: capture, then the reply and its ack in the same tick. */
+  async function sendHistory(c: Client, id: string, pane: string, lines: number): Promise<void> {
+    if (c.gone.signal.aborted) return;
+    // Wait before capturing, so nothing is held meanwhile. With room, the capture is queued on the pane at once.
+    if (c.ws.bufferedAmount > MAX_BUFFERED_BYTES) await room(c);
+    const cap = await actions.history(pane, lines, c.gone.signal);
+    // Encoding a big reply is costly: skip it for a client that's already gone.
+    if (c.gone.signal.aborted || c.ws.readyState !== WebSocket.OPEN) return;
+    const json = historyReplyJson(pane, store.getScreen(pane)?.seq ?? 0, cap.lines, MAX_HISTORY_REPLY_BYTES, cap.truncated);
+    // Screens may have gone out during the capture.
+    if (c.ws.bufferedAmount > MAX_BUFFERED_BYTES) await room(c);
+    sendRaw(c, json);
+    ack(c, { id, ok: true });
+  }
+
+  /**
+   * One at a time per client (F20): replies built back to back would pile up past the drop limit on a slow link.
+   * A reply only goes out at 4 MiB of backlog or less, so with its 8 MiB it stays under 16.
+   */
+  function queueHistory(c: Client, id: string, pane: string, lines: number): void {
+    if (c.historyCount >= MAX_QUEUE_DEPTH) return ack(c, { id, ok: false, error: 'busy' });
+    const run = (): Promise<void> => sendHistory(c, id, pane, lines)
+      .catch((err: unknown) => ack(c, { id, ok: false, error: errorMessage(err) }))
+      .catch(() => {}) // the next in line must run whatever happens here
+      .finally(() => { c.historyCount--; });
+    c.historyTail = c.historyCount++ ? c.historyTail.then(run) : run();
   }
 
   // ----- store fan-out -----
@@ -407,15 +487,16 @@ export function attachWebSocket(server: Server, deps: ServerDeps, opts: WebSocke
     // Credentials first: a valid cookie is never rate-limited, only wrong cookies are (F5). No cookie at
     // all is "not signed in", not an attempt, so it isn't counted. Only an accepted upgrade counts as use
     // of the session, so refused ones can't keep it alive (F21).
-    const sessionId = auth.peekSession(req.headers.cookie, req.headers.host);
+    const sessionId = auth.peekSession(req.headers.cookie, req.headers.host, keyFromProtocols(req));
     if (sessionId === undefined) {
-      if (!auth.hasCookie(req.headers.cookie)) return rejectUpgrade(socket, 401);
+      // A live session's cookie without its key, or from another port's sign-in, isn't a guess (F18, F21).
+      if (!auth.hasCookie(req.headers.cookie) || auth.holdsLiveSession(req.headers.cookie)) return rejectUpgrade(socket, 401);
       const ip = auth.clientIp(req.headers, req.socket.remoteAddress);
       if (auth.isRateLimited(ip)) return rejectUpgrade(socket, 429);
       auth.recordFailure(ip);
       return rejectUpgrade(socket, 401);
     }
-    if (!originAllowed(req.headers.origin, req.headers.host)) return rejectUpgrade(socket, 403);
+    if (!originAllowed(req.headers.origin, req.headers.host, requestIsSecure(req))) return rejectUpgrade(socket, 403);
     if (!auth.touchSession(sessionId)) return rejectUpgrade(socket, 401);
     wss.handleUpgrade(req, socket, head, (ws) => onConnection(ws, sessionId));
   };
@@ -425,7 +506,7 @@ export function attachWebSocket(server: Server, deps: ServerDeps, opts: WebSocke
   function onConnection(ws: WebSocket, sessionId: string): void {
     const c: Client = {
       id: randomUUID(), ws, sessionId, lastTouch: Date.now(), panes: new Set(), held: new Set(), lastSeen: Date.now(),
-      filesRunning: 0,
+      filesRunning: 0, gone: new AbortController(), historyTail: Promise.resolve(), historyCount: 0,
     };
     clients.add(c);
     ws.on('error', () => { /* 'close' follows; nothing to do */ });
@@ -479,7 +560,9 @@ export function attachWebSocket(server: Server, deps: ServerDeps, opts: WebSocke
 
     const { id, pane } = msg;
     if (!store.hasPane(pane)) return ack(c, { id, ok: false, error: 'unknown pane' });
-    // Actions are invoked synchronously here so per-pane ordering follows message order.
+    // Actions are invoked synchronously here so per-pane ordering follows message order. A history request behind
+    // another of this client's is the exception: it only changes what that capture shows.
+    if (msg.t === 'history') return queueHistory(c, id, pane, msg.lines);
     let work: Promise<Omit<AckMsg, 't' | 'id'>>;
     try {
       switch (msg.t) {
@@ -493,14 +576,6 @@ export function attachWebSocket(server: Server, deps: ServerDeps, opts: WebSocke
           work = actions.setMode(pane, msg.mode).then((r) => ({
             ok: r.ok, mode: r.mode, ...(r.error !== undefined ? { error: r.error } : {}),
           }));
-          break;
-        case 'history':
-          // If the socket has closed by its turn, the capture is skipped; the 'cancelled' ack goes nowhere.
-          work = actions.history(pane, msg.lines, () => c.ws.readyState === WebSocket.OPEN).then((cap) => {
-            // Encoding a big reply is costly: skip it for a client that's already gone.
-            if (c.ws.readyState === WebSocket.OPEN) sendRaw(c, historyReplyJson(pane, store.getScreen(pane)?.seq ?? 0, cap.lines));
-            return { ok: true };
-          });
           break;
       }
     } catch (err) {
@@ -516,6 +591,7 @@ export function attachWebSocket(server: Server, deps: ServerDeps, opts: WebSocke
   /** Stops tracking a client that closed or signed out, and anything held back for it. */
   function forget(c: Client): void {
     clients.delete(c);
+    c.gone.abort();
     store.removeClient(c.id);
     c.held.clear();
     clearTimeout(c.heldTimer);

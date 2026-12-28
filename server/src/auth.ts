@@ -24,6 +24,8 @@ const MAX_KEYS = 10_000;
 const OVERFLOW_KEY = '\0overflow';
 /** Only this many ct_auth values in one Cookie header are hashed (F4: a 16 KB header of junk values). */
 const MAX_COOKIE_VALUES = 4;
+/** A longer presented key isn't one of ours (they are 22 characters), and isn't hashed. */
+const MAX_SESSION_KEY_CHARS = 64;
 /** Longest textual IP address (IPv4-mapped IPv6); longer keys are truncated. */
 const MAX_KEY_LENGTH = 45;
 
@@ -110,7 +112,11 @@ export function createAuth(opts: AuthOptions): Auth {
   // One-time login codes and sessions live only in memory, keyed by a hash of their value, so a restart
   // (and so --rotate-token) ends them all. Insertion order = age (Maps keep it), which the caps use.
   const codes = new Map<string, number>(); // digest(code) -> expiresAt
-  interface Session { host: string | undefined; lastSeen: number; idleMs: number; expiresAt: number }
+  interface Session {
+    host: string | undefined; lastSeen: number; idleMs: number; expiresAt: number;
+    /** digest(key), on a loopback Host: the cookie alone isn't enough there (F18). */
+    key?: string;
+  }
   const sessions = new Map<string, Session>(); // id = digest(cookie value) -> session
   const endListeners = new Set<(id: string) => void>();
 
@@ -135,22 +141,30 @@ export function createAuth(opts: AuthOptions): Auth {
     sessions.delete(id); // move to the end: most recently used
     sessions.set(id, s);
   }
-  function findSession(cookieHeader: string | undefined, host: string | undefined): string | undefined {
-    const h = normHost(host);
-    let found: string | undefined;
+  /** Ids of the live sessions the Cookie header names, whatever their Host and key. */
+  function cookieSessions(cookieHeader: string | undefined): string[] {
     // Only well-formed values are looked up, and at most MAX_COOKIE_VALUES of them (F4: junk headers stay cheap).
-    for (const v of cookieValues(cookieHeader, COOKIE_NAME).slice(0, MAX_COOKIE_VALUES)) {
-      if (found !== undefined || !SESSION_VALUE_RE.test(v)) continue;
-      const id = digest(v);
-      const s = liveSession(id);
-      // A session bound to a Host needs that Host; a request without one doesn't match it.
-      if (s && (s.host === undefined || s.host === h)) found = id;
-    }
-    return found;
+    return cookieValues(cookieHeader, COOKIE_NAME).slice(0, MAX_COOKIE_VALUES)
+      .filter((v) => SESSION_VALUE_RE.test(v)).map(digest).filter((id) => liveSession(id) !== undefined);
+  }
+  /** A session bound to a Host needs that Host; a request without one doesn't match it. */
+  function onHost(cookieHeader: string | undefined, host: string | undefined): string[] {
+    const h = normHost(host);
+    return cookieSessions(cookieHeader).filter((id) => {
+      const s = sessions.get(id)!;
+      return s.host === undefined || s.host === h;
+    });
+  }
+  function findSession(cookieHeader: string | undefined, host?: string, key?: string): string | undefined {
+    const given = key !== undefined && key.length <= MAX_SESSION_KEY_CHARS ? digest(key) : undefined;
+    return onHost(cookieHeader, host).find((id) => {
+      const need = sessions.get(id)!.key;
+      return need === undefined || (given !== undefined && safeEqual(given, need));
+    });
   }
 
-  function sessionOf(cookieHeader: string | undefined, host?: string): string | undefined {
-    const id = findSession(cookieHeader, host);
+  function sessionOf(cookieHeader: string | undefined, host?: string, key?: string): string | undefined {
+    const id = findSession(cookieHeader, host, key);
     if (id !== undefined) touch(id, sessions.get(id)!);
     return id;
   }
@@ -173,6 +187,23 @@ export function createAuth(opts: AuthOptions): Auth {
   const keyFor = (ip: string): string => (failures.has(ip) || failures.size < MAX_KEYS ? ip : OVERFLOW_KEY);
   const recentCount = (list: number[] | undefined, now: number): number =>
     list ? list.filter((t) => now - t < windowMs).length : 0;
+
+  function login(secure: boolean, host?: string): { cookie: string; key?: string } {
+    const value = randomBytes(32).toString('hex');
+    const loopback = isLoopbackHost(host);
+    const key = loopback ? randomBytes(16).toString('base64url') : undefined;
+    const maxAgeMs = loopback ? loopbackMaxAgeMs : sessionMaxAgeMs;
+    const t = now();
+    sessions.set(digest(value), {
+      host: normHost(host), lastSeen: t, idleMs: loopback ? loopbackIdleMs : sessionIdleMs, expiresAt: t + maxAgeMs,
+      ...(key !== undefined ? { key: digest(key) } : {}),
+    });
+    while (sessions.size > MAX_SESSIONS) endSession(sessions.keys().next().value!);
+    // The browser drops the cookie when the session reaches its lifetime, not later.
+    const cookie = `${COOKIE_NAME}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(maxAgeMs / 1000)}`
+      + (secure ? '; Secure' : '');
+    return key !== undefined ? { cookie, key } : { cookie };
+  }
 
   return {
     checkToken(candidate) {
@@ -197,8 +228,21 @@ export function createAuth(opts: AuthOptions): Auth {
       return now() < exp;
     },
 
-    isAuthed(cookieHeader, host) {
-      return sessionOf(cookieHeader, host) !== undefined;
+    isAuthed(cookieHeader, host, key) {
+      return sessionOf(cookieHeader, host, key) !== undefined;
+    },
+
+    isCookieAuthed(cookieHeader, host) {
+      const id = onHost(cookieHeader, host)[0];
+      if (id === undefined) return false;
+      // Without the key it isn't use of a keyed session: another port's copy mustn't keep it alive (F18).
+      const s = sessions.get(id)!;
+      if (s.key === undefined) touch(id, s);
+      return true;
+    },
+
+    holdsLiveSession(cookieHeader) {
+      return cookieSessions(cookieHeader).length > 0;
     },
 
     sessionOf,
@@ -216,26 +260,18 @@ export function createAuth(opts: AuthOptions): Auth {
       return cookieValues(cookieHeader, COOKIE_NAME).length > 0;
     },
 
+    login,
+
     cookie(secure, host) {
-      const value = randomBytes(32).toString('hex');
-      const loopback = isLoopbackHost(host);
-      const maxAgeMs = loopback ? loopbackMaxAgeMs : sessionMaxAgeMs;
-      const t = now();
-      sessions.set(digest(value), {
-        host: normHost(host), lastSeen: t, idleMs: loopback ? loopbackIdleMs : sessionIdleMs, expiresAt: t + maxAgeMs,
-      });
-      while (sessions.size > MAX_SESSIONS) endSession(sessions.keys().next().value!);
-      // The browser drops the cookie when the session reaches its lifetime, not later.
-      return `${COOKIE_NAME}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(maxAgeMs / 1000)}`
-        + (secure ? '; Secure' : '');
+      return login(secure, host).cookie;
     },
 
     clearCookie(secure) {
       return `${COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0` + (secure ? '; Secure' : '');
     },
 
-    logout(cookieHeader, host) {
-      const id = findSession(cookieHeader, host);
+    logout(cookieHeader, host, key) {
+      const id = findSession(cookieHeader, host, key);
       if (id !== undefined) endSession(id);
       return id;
     },
