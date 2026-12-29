@@ -9,6 +9,8 @@ coverage/
 
 # Local multi-agent coordination notes
 docs/WORKBOARD.md
+docs/SUBAGENT-PLAN.md
+docs/reports/
 
 # Your own party-mode images and sounds
 memes/*

@@ -37,36 +37,41 @@ A small Node server reads each pane with `tmux capture-pane` and types into it w
 ## Requirements
 - macOS. It's built and tested there; Linux should work but hasn't been tried.
 - Node 22.12 or later
-- tmux 3.0 or later (the server refuses to start on an older one), with your Claude Code sessions running in its panes
-- [`cloudflared`](https://github.com/cloudflare/cloudflared) for phone access (`brew install cloudflared`). No Cloudflare account is needed.
+- tmux 3.0 or later, with your Claude Code sessions running in its panes
+- [`cloudflared`](https://github.com/cloudflare/cloudflared) for phone access. No Cloudflare account is needed.
+
+If you have Homebrew, `npm run panel` offers to install tmux and `cloudflared` for you.
 
 ## Quick start
 ```bash
 git clone https://github.com/tandonlurk/claudetrol_panel.git
 cd claudetrol_panel
-npm install
-npm run build
-npm run tunnel
+npm run panel
 ```
-Once the tunnel is up, the terminal shows a QR code. Scan it with your phone's camera, then tap **Sign in** on the page that opens. Each sign-in link works once, within 10 minutes. To print a fresh one, run `kill -USR1 <pid>` with the pid the server printed.
+That installs the packages, builds the app, starts the server and opens a tunnel. Once the tunnel is up, the terminal shows a QR code. Scan it with your phone's camera, then tap **Sign in** on the page that opens. Each sign-in link works once, within 10 minutes. To print a fresh one, run `kill -USR1 <pid>` with the pid the server printed.
+
+The panel shows what runs in tmux. If nothing does yet, run `tmux new -s work` in another terminal and start `claude` in it.
+
+Use the same command from then on, also after a `git pull`: it reinstalls packages only when they changed. Stop it with Ctrl-C.
 
 The tunnel's address changes every time the server restarts, so scan a new code after each restart. If `cloudflared` exits, Claudetrol restarts it and prints a new link and QR code in the Mac's terminal. That is a new address too, so your phone can't reconnect until you've seen it.
 
-**On this Mac only:** `npm start` serves the app on `http://127.0.0.1:7777` without a tunnel and prints a local sign-in link.
+**On this Mac only:** `npm run panel -- --local` serves the app on `http://127.0.0.1:7777` without a tunnel and prints a local sign-in link.
 
 **Just looking:** after `npm install`, run `npm run dev:web` and open `http://localhost:5173/?mock=1`. That's the demo from the screenshots, with simulated panes and no tmux or server.
 
 ## Options
 | Flag | What it does |
 |---|---|
-| `--tunnel` | Start a Cloudflare quick tunnel and print a QR code (`npm run tunnel`) |
+| `--local` | No tunnel: this Mac only (`npm run panel` only) |
+| `--tunnel` | Start a Cloudflare quick tunnel and print a QR code (`npm run panel` does this by default) |
 | `--local-link` | With `--tunnel`, also print a sign-in link for this Mac |
 | `--port <n>` | Port to listen on (default 7777) |
 | `--socket <name>` | Mirror an isolated tmux server (`tmux -L <name>`) instead of your default one |
 | `--rotate-token` | Make a new access token, which signs out every device |
 | `--host <addr>` | Address to bind (default `127.0.0.1`). Anything else exposes terminal control to your network. |
 
-Pass flags after `--`, for example `npm start -- --port 7800`.
+Pass flags after `--`, for example `npm run panel -- --port 7800`. To skip the setup steps, `npm start` and `npm run tunnel` run the server alone, without and with a tunnel.
 
 ## Party mode images and sounds
 In party view, **Style** picks a sprite and a border for each of Claude, Codex, agy and shells, and **Radio** plays background music made up in the browser. Images replace the built-in art, and a file named after an agent (`codex-dance.gif`, `claude.png`, `agy.webp`, `shell.gif`) goes to that agent. Sound files replace the air horns, except those named `radio*`, which become radio tracks. Codex and agy reactions come from reading their screens; agy's has not been checked against a live session.
@@ -92,7 +97,7 @@ Each Mac runs its own Claudetrol server. The one your phone talks to (the hub) l
 On the other Mac (say, an Air on the same wifi), start it so the hub can reach it, and read its token:
 
 ```bash
-npm start -- --host 0.0.0.0      # prints a warning: anyone on the network with the token can type into its terminals
+npm run panel -- --local --host 0.0.0.0      # prints a warning: anyone on the network with the token can type into its terminals
 cat ~/.config/claudetrol/token
 ```
 
@@ -100,7 +105,7 @@ On the hub, add it and restart the server:
 
 ```bash
 npm run peer -- add air http://<air-name>.local:7777 <token>
-npm run build && npm run tunnel
+npm run panel
 ```
 
 `npm run peer -- list` and `remove <name>` manage the list. The link is plain http, so only use it on a network you trust; a peer behind a `--tunnel` URL works too, but that URL changes on every restart (edit `~/.config/claudetrol/peers.json`; it is re-read on each reconnect). Details: `docs/PROTOCOL.md` P15. Update the hub and its peers together: a hub running an older version can't connect to an updated peer whose URL is `localhost` or `127.0.0.1`, such as through an ssh forward.
