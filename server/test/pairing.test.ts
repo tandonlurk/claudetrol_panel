@@ -64,6 +64,8 @@ async function both(a = mac('studio'), b = mac('air')): Promise<[Mac, Mac]> {
   return [a, b];
 }
 const pick = (a: Mac, name: string): void => a.p.add(a.s().found.find((f) => f.name === name)!.id);
+/** The person taps yes under the code they see. */
+const yes = (m: Mac): void => m.p.confirm(m.s().code!);
 const at = (m: Mac, step: PairState['step']): Promise<void> => vi.waitFor(() => { expect(m.p.state()?.step).toBe(step); }, 3000);
 
 const listening = (port: number): Promise<boolean> => new Promise((resolve) => {
@@ -113,11 +115,11 @@ describe('two Macs', () => {
     expect(a.s().code).toMatch(/^\d{6}$/);
     expect(b.s()).toMatchObject({ role: 'added', mac: 'studio', code: a.s().code });
 
-    a.p.confirm();
+    yes(a);
     expect(a.s().step).toBe('waiting');
     await new Promise((r) => setTimeout(r, 100));
     expect([a.paired, b.paired]).toEqual([[], []]); // air's person hasn't answered
-    b.p.confirm();
+    yes(b);
     await Promise.all([at(a, 'done'), at(b, 'done')]);
 
     expect(a.paired).toHaveLength(1);
@@ -140,10 +142,10 @@ describe('two Macs', () => {
       await Promise.all([a.p.open(), b.p.open()]);
       pick(a, 'air');
       await at(b, 'compare');
-      b.p.confirm();
+      yes(b);
       await at(a, 'compare');
-      a.p.confirm();
-      a.p.confirm(); // a double tap
+      yes(a);
+      yes(a); // a double tap
       await Promise.all([at(a, 'done'), at(b, 'done')]);
       ids.push(a.paired[i]!.id, a.paired[i]!.key);
     }
@@ -173,7 +175,7 @@ describe('saying no', () => {
     const [a, b] = await both();
     pick(a, 'air');
     await at(a, 'compare');
-    a.p.confirm();
+    yes(a);
     await at(b, 'compare');
     b.p.cancel();
     expect(b.s()).toMatchObject({ step: 'looking', found: [{ name: 'studio' }] });
@@ -186,19 +188,19 @@ describe('saying no', () => {
     expect([a.paired, b.paired]).toEqual([[], []]);
   });
 
-  it('the asking Mac cancels: the question goes away, and somebody who had said yes is told', async () => {
+  it('the asking Mac cancels: the other one says so, whether somebody had said yes there or not', async () => {
     const [a, b] = await both();
     pick(a, 'air');
     await at(b, 'compare');
     a.p.cancel();
     expect(a.s().step).toBe('looking');
-    await at(b, 'looking');
-    await a.p.open();
+    await at(b, 'failed');
+    expect(b.s().error).toContain('It was cancelled on studio');
 
     const [c, d] = await both(mac('mini'), mac('pro'));
     pick(c, 'pro');
     await at(d, 'compare');
-    d.p.confirm();
+    yes(d);
     await at(c, 'compare');
     c.p.cancel();
     await at(d, 'failed');
@@ -221,7 +223,7 @@ describe('saying no', () => {
     pick(c, 'pro');
     await at(d, 'compare');
     c.p.close();
-    await at(d, 'looking');
+    await at(d, 'failed');
     await gone(c.port());
   });
 
@@ -254,27 +256,28 @@ describe('when something goes wrong', () => {
     pick(a, 'air');
     await at(a, 'failed');
     expect(a.s().error).toMatch(/^Nobody answered here in time/);
-    await at(b, 'looking');
+    await at(b, 'failed');
+    expect(b.s().error).toBe('Nobody answered on studio in time. Try again.');
 
     const [c, d] = await both(mac('mini'), mac('pro', {}, { peopleMs: 200 }));
     pick(c, 'pro');
     await at(c, 'compare');
-    c.p.confirm();
+    yes(c);
     await at(c, 'failed');
     expect(c.s().error).toBe('Nobody answered on pro in time. Try again.');
-    expect(d.s().step).toBe('looking');
+    expect(d.s().error).toMatch(/^Nobody answered here in time/);
   });
 
   it('the other Mac vanishes', async () => {
     const [, b] = await both();
     const h = await byHand(b.port());
     await at(b, 'compare');
-    await at(b, 'looking'); // silence
-    expect((await h.box({ n: 1, say: 'wait' })).status).toBe(409);
+    await at(b, 'failed'); // silence
+    expect(b.s().error).toBe('hand stopped answering, so nothing was added. Try again.');
 
     const [c, d] = await both(mac('mini'), mac('pro'));
     const g = await byHand(d.port());
-    d.p.confirm();
+    yes(d);
     await g.say({ n: 1, say: 'wait' });
     await at(d, 'failed');
     expect(d.s().error).toBe('hand stopped answering, so nothing was added. Try again.');
@@ -294,9 +297,9 @@ describe('when something goes wrong', () => {
     const [a, b] = await both(mac('studio'), mac('air', { onPaired: () => { throw new Error('Disk is full.'); } }));
     pick(a, 'air');
     await at(b, 'compare');
-    b.p.confirm();
+    yes(b);
     await at(a, 'compare');
-    a.p.confirm();
+    yes(a);
     await Promise.all([at(a, 'failed'), at(b, 'failed')]);
     expect(b.s().error).toBe('Disk is full.');
     expect(a.s().error).toBe('air couldn’t finish, so it wasn’t added. Try again.');
@@ -307,9 +310,9 @@ describe('when something goes wrong', () => {
     const [a, b] = await both(mac('studio', { onPaired: () => { throw new Error('Disk is full.'); } }));
     pick(a, 'air');
     await at(b, 'compare');
-    b.p.confirm();
+    yes(b);
     await at(a, 'compare');
-    a.p.confirm();
+    yes(a);
     await Promise.all([at(a, 'failed'), at(b, 'failed')]);
     expect(a.s().error).toBe('Disk is full.');
     expect(b.s().error).toBe('studio couldn’t finish, so it wasn’t added. Try again.');
@@ -335,7 +338,7 @@ describe('when something goes wrong', () => {
 
   it('there is nothing to confirm', async () => {
     const [a] = await both();
-    expect(() => a.p.confirm()).toThrow('That request is over.');
+    expect(() => a.p.confirm('123456')).toThrow('That request is over.');
     a.p.cancel();
     expect(a.s().step).toBe('looking');
   });
@@ -410,7 +413,7 @@ describe('somebody else on the network', () => {
   it('gets no link without a real address', async () => {
     const [, b] = await both();
     const h = await byHand(b.port());
-    b.p.confirm();
+    yes(b);
     let n = 0;
     for (const bad of [{}, { url: 'ftp://x', at: 1 }, { url: 'https://x.example', at: 'x' }, { url: `https://${'x'.repeat(300)}.example`, at: 1 }]) {
       expect((await h.say({ n: ++n, say: 'yes', ...bad })).body).toMatchObject({ say: 'wait' });
@@ -432,8 +435,6 @@ describe('somebody else on the network', () => {
     const key = b64(newKeyPair().publicKey);
     expect(await post(b.port(), '/pair/hello', { v: 1, name: 'x', key })).toMatchObject({ status: 409, body: { error: 'busy' } });
     expect(b.s()).toMatchObject({ mac: 'studio' });
-    a.p.cancel();
-    await at(b, 'looking');
 
     // A stranger who said hello and nothing more is on nobody's screen, and the person here comes first.
     const [c] = await both(mac('mini'), mac('pro'));
@@ -441,6 +442,35 @@ describe('somebody else on the network', () => {
     expect(c.s().step).toBe('looking');
     pick(c, 'pro');
     await at(c, 'compare');
+  });
+
+  it('gets one code per tap here: whoever saw it and gave up can\'t come back for another (F108)', async () => {
+    // In the middle it knows this Mac's code first, and could ask again until it equals the one on the other Mac.
+    const key = b64(newKeyPair().publicKey);
+    const ends: Record<string, (h: Awaited<ReturnType<typeof byHand>>) => unknown> = {
+      cancels: (h) => h.say({ n: 1, say: 'no', why: 'cancelled' }), silent: () => { /* says nothing more */ },
+    };
+    for (const [name, end] of Object.entries(ends)) {
+      const b = mac(name);
+      await b.p.open();
+      const port = b.port();
+      await end(await byHand(port));
+      await at(b, 'failed');
+      const again = await post(port, '/pair/hello', { v: 1, name: 'x', key }).catch(() => ({ status: 0, body: {} }));
+      expect(again.body).not.toHaveProperty('commit');
+      expect(b.steps).toEqual(['looking', 'compare', 'failed']);
+      await gone(port);
+    }
+  });
+
+  it('a yes counts only for the code it was given for (F112)', async () => {
+    const [, b] = await both();
+    const h = await byHand(b.port());
+    const other = String((Number(h.s.code) + 1) % 1_000_000).padStart(6, '0');
+    expect(() => b.p.confirm(other)).toThrow('That request is over.');
+    expect(b.s().step).toBe('compare');
+    b.p.confirm(h.s.code);
+    expect(b.s().step).toBe('waiting');
   });
 
   it('waits longer after each attempt that came to nothing', async () => {
@@ -451,7 +481,8 @@ describe('somebody else on the network', () => {
     for (let i = 0; i < 4; i++) {
       const h = await byHand(b.port());
       await h.say({ n: 1, say: 'no', why: 'cancelled' });
-      expect(b.s().step).toBe('looking');
+      expect(b.s().step).toBe('failed');
+      await b.p.open();
       const r = await post(b.port(), '/pair/hello', { v: 1, name: 'x', key });
       expect(r).toMatchObject({ status: 429, body: { error: 'wait' } });
       waits.push(r.body.seconds);

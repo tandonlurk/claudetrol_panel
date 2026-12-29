@@ -401,7 +401,8 @@ export type DevicesRequest =
   | { op: 'invite' }                     // -> Invite. Fails unless the tunnel is up
   | { op: 'signOut'; device: string }    // -> {}. Its sockets close with 4401
   // P20. Each answers {}; what happens next arrives as DeviceListMsg.
-  | { op: 'pair'; act: 'open' | 'close' | 'confirm' | 'cancel' }
+  | { op: 'pair'; act: 'open' | 'close' | 'cancel' }
+  | { op: 'pair'; act: 'confirm'; code: string } // the code on the screen when they tapped
   | { op: 'pairAdd'; mac: string }       // an id from `found`
   | { op: 'removeMac'; name: string }    // one of `macs`
   | { op: 'removeViewer'; id: string };  // one of `viewers`

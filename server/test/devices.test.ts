@@ -15,6 +15,7 @@ import { createHostPolicy } from '../src/hosts';
 import { createServer, type ClaudetrolServer } from '../src/http';
 import { qrSquares } from '../src/qr';
 import { SIGNIN_SCRIPT } from '../src/signin';
+import type { FilesService } from '../src/files/service';
 import type { Actions, PaneStore } from '../src/types';
 
 const TOKEN = 'ab'.repeat(32);
@@ -141,18 +142,35 @@ let srv: ClaudetrolServer;
 let port: number;
 let auth: ReturnType<typeof createAuth>;
 let devices: DevicesService;
+let store: EventEmitter;
+let input: ReturnType<typeof vi.fn>;
+let handled: string[];
+let files: FilesService;
 const sockets: WebSocket[] = [];
+/** One of this Mac's, and one of a Mac that this one shows. */
+const PANES = [{ id: '%0' }, { id: 'mini:%0', host: 'mini' }];
 
 beforeEach(async () => {
   auth = createAuth({ token: TOKEN });
   devices = createDevicesService({ auth });
-  const store = Object.assign(new EventEmitter(), {
-    getPanes: () => [], getScreen: () => undefined, setInterest() {}, removeClient() {}, hasPane: () => false,
-  }) as unknown as PaneStore;
+  store = Object.assign(new EventEmitter(), {
+    getPanes: () => PANES, getHosts: () => [{ name: 'studio', local: true, status: 'online' }, { name: 'mini', status: 'online' }],
+    getScreen: (pane: string) => ({ pane, seq: 1, lines: [`on ${pane}`] }), setInterest: vi.fn(), removeClient() {}, hasPane: () => true,
+  });
+  input = vi.fn(async () => {});
+  handled = [];
+  files = Object.assign(new EventEmitter(), {
+    addRemote() {}, removeRemote() {},
+    handle: async (r: { op: string }) => { handled.push(r.op); return {}; }, handleHost: async (r: { op: string }) => { handled.push(r.op); return {}; },
+    snapshot: () => ({ t: 'transfers', self: 'studio', transfers: [
+      { id: 'x', from: 'studio', to: 'air' }, { id: 'n', from: 'iPhone', to: 'studio', by: 'nearby' }, { id: 'mini:x', from: 'mini', to: 'mini' },
+      { id: 'z', from: 'mini', to: 'studio', title: 'secret.pdf' }, { id: 'old', from: 'studio', to: 'gone-mac', title: 'secret.pdf' },
+    ], requests: [{ id: 'y' }, { id: 'mini:y' }] }),
+  }) as unknown as FilesService;
   const hosts = createHostPolicy({ bindHost: '127.0.0.1' });
   hosts.addHost(PHONE);
   srv = createServer({
-    store, auth, hosts, devices, actions: {} as Actions, hookSecret: 'x', serverVersion: '1',
+    store: store as unknown as PaneStore, auth, hosts, devices, files, actions: { input, history: async () => ({ lines: [] }) } as unknown as Actions, hookSecret: 'x', serverVersion: '1',
     parseHookRequest: () => ({ ok: false, status: 400, error: 'no' }), staticDir: join(tmp, 'dist'), memesDir: tmp,
   });
   port = await srv.listen(0, '127.0.0.1');
@@ -181,6 +199,11 @@ function redeem(code: string, headers: Record<string, string> = {}): Promise<{ s
 async function connect(headers: Record<string, string> = { 'user-agent': UA.iphone }, code = auth.issueCode().code) {
   const { status, cookie } = await redeem(code, headers);
   expect(status).toBe(200);
+  return openSocket(cookie);
+}
+/** What another Mac's server gets once it's allowed (P20). */
+const connectLink = () => openSocket(auth.login(true, PHONE, { link: 'c'.repeat(32), device: { name: 'air', type: 'computer' } }).cookie.split(';')[0]!);
+async function openSocket(cookie: string) {
   const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, { headers: { host: PHONE, origin: `https://${PHONE}`, cookie, 'x-forwarded-proto': 'https' } });
   sockets.push(ws);
   const got: ServerMsg[] = [];
@@ -190,7 +213,7 @@ async function connect(headers: Record<string, string> = { 'user-agent': UA.ipho
   await vi.waitFor(() => expect(got[0]?.t).toBe('hello'));
   let n = 0;
   return {
-    cookie, got,
+    cookie, got, send: (m: object) => ws.send(JSON.stringify(m)), terminate: () => ws.terminate(),
     closed: () => closed,
     lists: () => got.filter((m) => m.t === 'deviceList'),
     async ask<T>(req: DevicesRequest): Promise<T> {
@@ -209,7 +232,7 @@ describe('devices over /ws', () => {
   it('invites, sees the new device arrive, and signs it out with 4401', async () => {
     devices.setTunnel('up', `https://${PHONE}`);
     const mac = await connect({ 'user-agent': UA.chrome });
-    expect(mac.got[0]).toMatchObject({ t: 'hello', features: ['devices'] });
+    expect(mac.got[0]).toMatchObject({ t: 'hello', features: ['files', 'devices'] });
     const before = await mac.ask<DeviceList>({ op: 'list' });
     expect(before).toMatchObject({ tunnel: 'up', tunnelHost: PHONE, devices: [{ name: 'Mac', browser: 'Chrome', current: true, online: true }] });
 
@@ -244,6 +267,75 @@ describe('devices over /ws', () => {
     expect((await redeem(codes[0]!)).status).toBe(401);
     expect((await redeem(codes[1]!)).status).toBe(200);
     expect((await redeem(codes[2]!)).status).toBe(200);
+  });
+
+  it('a device that is signed out can\'t come back with a link it made, even over another socket (F111)', async () => {
+    devices.setTunnel('up', `https://${PHONE}`);
+    const mac = await connect({ 'user-agent': UA.chrome });
+    const lost = await connect();
+    const codeOf = async (c: typeof lost): Promise<string> => new URL((await c.ask<Invite>({ op: 'invite' })).url).searchParams.get('code')!;
+    const other = await openSocket(lost.cookie);
+    const [first, second, mine] = [await codeOf(lost), await codeOf(other), await codeOf(mac)];
+    other.terminate();
+    const { devices: all } = await mac.ask<DeviceList>({ op: 'list' });
+    await mac.ask({ op: 'signOut', device: all.find((d) => !d.current)!.id });
+    expect((await redeem(first)).status).toBe(401);
+    expect((await redeem(second)).status).toBe(401);
+    expect((await redeem(mine)).status).toBe(200);
+  });
+
+  it('a linked Mac never gets the list, not even after asking (F110)', async () => {
+    const link = await connectLink();
+    expect(await link.ask({ op: 'list' })).toEqual({ error: 'not allowed' });
+    const mac = await connect({ 'user-agent': UA.chrome });
+    await mac.ask({ op: 'list' });
+    await connect();
+    await vi.waitFor(() => expect(mac.lists().length).toBeGreaterThan(0));
+    link.send({ t: 'ping' });
+    await vi.waitFor(() => expect(link.got.at(-1)).toEqual({ t: 'pong' }));
+    expect(link.lists()).toEqual([]);
+  });
+
+  it('a linked Mac gets this Mac, not the ones it shows (F109)', async () => {
+    const link = await connectLink();
+    const phone = await connect();
+    expect(phone.got[0]).toMatchObject({ panes: PANES, hosts: [{ name: 'studio' }, { name: 'mini' }] });
+    expect(link.got[0]).toMatchObject({ t: 'hello', panes: [PANES[0]] });
+    expect(link.got[0]).not.toHaveProperty('hosts');
+
+    link.send({ t: 'filesOffer', name: 'mini' }); // it goes by the name it was paired under (F113)
+    store.emit('panes', PANES);
+    store.emit('event', { pane: 'mini:%0', kind: 'stopped', at: 1 });
+    link.send({ t: 'subscribe', live: ['%0', 'mini:%0'], preview: ['mini:%0'] });
+    link.send({ t: 'input', id: 'i1', pane: 'mini:%0', text: 'x', submit: true });
+    link.send({ t: 'history', id: 'i2', pane: 'mini:%0', lines: 10 });
+    link.send({ t: 'input', id: 'i3', pane: '%0', text: 'x', submit: true });
+    const asks = [{ op: 'devices' }, { op: 'list', host: 'mini', path: '' }, { op: 'cancel', transfer: 'mini:x' }, { op: 'answer', request: 'mini:y', answer: 'accept' },
+      { op: 'cancel', transfer: 'x' }, { op: 'host.space' }];
+    asks.forEach((req, i) => link.send({ t: 'files', id: `f${i}`, req }));
+    await vi.waitFor(() => expect(link.got.filter((m) => m.t === 'filesReply')).toHaveLength(asks.length));
+    store.emit('screen', { pane: 'mini:%0', seq: 2, lines: ['secret'] });
+    files.emit('transfers', files.snapshot());
+    link.send({ t: 'ping' });
+    await vi.waitFor(() => expect(link.got.at(-1)).toEqual({ t: 'pong' }));
+
+    expect(JSON.stringify(link.got)).not.toMatch(/mini|secret|gone-mac/);
+    const lists = link.got.flatMap((m) => (m.t === 'transfers' ? [m.transfers.map((t) => t.id)] : []));
+    expect(lists).toEqual([['n'], ['x', 'n']]); // `air` is known by that name once it offered its files
+    expect(link.got.filter((m) => m.t === 'ack')).toEqual([
+      { t: 'ack', id: 'i1', ok: false, error: 'unknown pane' }, { t: 'ack', id: 'i2', ok: false, error: 'unknown pane' }, { t: 'ack', id: 'i3', ok: true },
+    ]);
+    expect(input.mock.calls).toEqual([['%0', 'x', true]]);
+    expect(handled).toEqual(['cancel', 'host.space']);
+    expect(phone.got.filter((m) => m.t === 'event' || m.t === 'panes')).toHaveLength(2); // a phone still gets everything
+  });
+
+  it('a linked Mac stays one while its session is being replaced', async () => {
+    const link = auth.login(true, PHONE, { link: 'c'.repeat(32), device: { name: 'air', type: 'computer' } }).cookie.split(';')[0]!;
+    const id = auth.peekSession(link, PHONE)!;
+    auth.login(true, PHONE, { replaces: link });
+    await expect(devices.handle({ id: 'x', sessionId: id }, { op: 'list' })).rejects.toThrow('not allowed');
+    expect((await openSocket(link)).got[0]).toMatchObject({ panes: [PANES[0]] });
   });
 
   it('has no link to give without a tunnel, and says why', async () => {

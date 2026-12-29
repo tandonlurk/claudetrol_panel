@@ -91,6 +91,13 @@ describe('this Mac adds another', () => {
     expect(store.removePeer).toHaveBeenCalledWith('studio-3');
   });
 
+  it('one that claims another\'s address doesn\'t inherit what that one may do (F114)', () => {
+    pairOpts.onPaired(paired());
+    savePeer({ ...readPeers().file.peers[0]!, share: true });
+    pairOpts.onPaired(paired({ id: ID('2'), name: 'stranger' }));
+    expect(readPeers().file.peers).toEqual([{ name: 'stranger', id: ID('2'), key: KEY, ...at(1) }]);
+  });
+
   it('removing it stops it, forgets it and tells it', async () => {
     pairOpts.onPaired(paired());
     await macs.handle({ op: 'removeMac', name: 'sam-s-air' });

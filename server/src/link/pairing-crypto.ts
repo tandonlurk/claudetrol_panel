@@ -1,7 +1,8 @@
 // The arithmetic of pairing two Macs (P20): numeric comparison, as in Bluetooth. Each side adds a random nonce to what
 // the six digits are made of, and the Mac that asked reveals its nonce only after the other one has committed to its
 // own. So somebody in the middle, who has to run one exchange with each Mac, has fixed every input of theirs before
-// they can know either code: the two codes agree once in a million tries, whatever they do.
+// they can know either code: the two codes agree once in a million tries, whatever they do. They do learn a code before
+// the people compare it, so pairing.ts makes sure that each try costs a tap.
 import {
   createCipheriv, createDecipheriv, createHash, createPrivateKey, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync,
   randomBytes, timingSafeEqual,

@@ -133,8 +133,8 @@ export function createMacs(opts: MacsOptions): Macs {
     if (before) dropMac(before.name);
     if (saved().length >= MAX_LINKS) throw new Error('This panel has too many Macs already. Remove one first.');
     const taken = new Set([opts.name.toLowerCase(), ...saved().map((p) => p.name), ...peers.keys()]);
-    const local = before?.name ?? peerNameFor(name, taken);
-    savePeer({ name: local, id, key, ...address, ...(before?.share ? { share: true } : {}) });
+    const local = peerNameFor(name, taken); // nothing is taken over from `before`: anyone can claim an address (F114)
+    savePeer({ name: local, id, key, ...address });
     const link = makeLink(local);
     files?.addPeer(link);
     store?.addPeer(link); // starts it
@@ -170,6 +170,7 @@ export function createMacs(opts: MacsOptions): Macs {
       switch (req.op) {
         case 'pair':
           if (req.act === 'open') return pairing.open();
+          if (req.act === 'confirm') return pairing.confirm(req.code);
           return pairing[req.act]();
         case 'pairAdd': return pairing.add(req.mac);
         case 'removeMac': {

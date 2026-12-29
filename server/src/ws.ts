@@ -6,7 +6,7 @@ import type { Duplex } from 'node:stream';
 import { WebSocket, WebSocketServer, type RawData } from 'ws';
 import {
   FEATURE_DEVICES, FEATURE_FILES, KEYS, MAX_HISTORY_LINES, MAX_INPUT_BYTES, PROTOCOL_VERSION, SETTABLE_MODES, WS_PATH,
-  type AckMsg, type ClientMsg, type Key, type PaneInfo, type ServerMsg, type SettableMode,
+  type AckMsg, type ClientMsg, type HostInfo, type Key, type PaneInfo, type ServerMsg, type SettableMode,
   type DevicesReplyMsg, type DevicesRequest, type FilesReplyMsg, type FilesResultMsg, type FilesRequest, type HostRequest, type TransfersMsg,
 } from '@claudetrol/shared';
 import { MAX_QUEUE_DEPTH } from './actions';
@@ -236,8 +236,13 @@ interface Client {
   historyCount: number;
   /** File requests being handled. */
   filesRunning: number;
-  /** P19: asked for the device list, so it gets every change. */
+  /** P19: got the device list, so it gets every change. */
   watchesDevices: boolean;
+  /**
+   * P20: it's a Mac that was allowed to show this one, under this name. It gets this Mac and nothing else: whoever
+   * allowed us to show other Macs didn't allow it (F109).
+   */
+  linkedAs?: string;
   /** P16: this client is another Mac's server that shares its files over this socket. */
   hub?: { remote: RemoteHost; pending: Map<string, { resolve(v: unknown): void; reject(e: Error): void; timer: NodeJS.Timeout }> };
 }
@@ -404,12 +409,37 @@ export function attachWebSocket(server: Server, deps: ServerDeps, opts: WebSocke
     c.historyTail = c.historyCount++ ? c.historyTail.then(run) : run();
   }
 
-  // ----- store fan-out -----
-  const onPanes = (panes: PaneInfo[]): void => {
+  // ----- what a linked Mac may see (F109) -----
+  /** `air:%3`, `air:<transfer>`: another Mac's, passed on by this one. */
+  const isElsewhere = (id: string): boolean => id.includes(':');
+  const visible = (c: Client, id: string): boolean => c.linkedAs === undefined || !isElsewhere(id);
+  function panesFor(c: Client, panes: PaneInfo[]): { panes: PaneInfo[]; hosts?: HostInfo[] } {
+    if (c.linkedAs !== undefined) return { panes: panes.filter((p) => !isElsewhere(p.id)) };
     const hosts = store.getHosts?.();
-    const json = JSON.stringify({ t: 'panes', panes, ...(hosts ? { hosts } : {}) } satisfies ServerMsg);
-    for (const c of clients) sendRaw(c, json);
-  };
+    return { panes, ...(hosts ? { hosts } : {}) };
+  }
+  function transfersFor(c: Client, m: TransfersMsg): TransfersMsg {
+    if (c.linkedAs === undefined) return m;
+    // One that this Mac runs with a third one names that Mac and its files.
+    const theirs = (end: string): boolean => end === m.self || end === c.hub?.remote.name;
+    return {
+      ...m, transfers: m.transfers.filter((t) => !isElsewhere(t.id) && (t.by === 'nearby' || (theirs(t.from) && theirs(t.to)))),
+      requests: m.requests.filter((r) => !isElsewhere(r.id)),
+    };
+  }
+  /** To every client, encoded once for all phones. */
+  function broadcast(build: (c: Client) => ServerMsg): void {
+    let json: string | undefined;
+    for (const c of clients) sendRaw(c, c.linkedAs !== undefined ? JSON.stringify(build(c)) : json ??= JSON.stringify(build(c)));
+  }
+  /** What the server of another Mac asks for: this Mac's files, and its own share of the transfers. */
+  function linkedMayAsk(req: FilesRequest | HostRequest): boolean {
+    if (req.op.startsWith('host.')) return true;
+    return (req.op === 'cancel' && !isElsewhere(req.transfer)) || (req.op === 'answer' && !isElsewhere(req.request));
+  }
+
+  // ----- store fan-out -----
+  const onPanes = (panes: PaneInfo[]): void => broadcast((c) => ({ t: 'panes', ...panesFor(c, panes) }));
   const onScreen = (s: ScreenSnapshot): void => {
     let json: string | undefined;
     for (const c of clients) {
@@ -419,23 +449,21 @@ export function attachWebSocket(server: Server, deps: ServerDeps, opts: WebSocke
   const onEvent = (e: PaneEvent): void => {
     const msg: ServerMsg = { t: 'event', pane: e.pane, kind: e.kind, at: e.at, ...(e.message !== undefined ? { message: e.message } : {}) };
     const json = JSON.stringify(msg);
-    for (const c of clients) sendRaw(c, json);
+    for (const c of clients) if (visible(c, e.pane)) sendRaw(c, json);
   };
   store.on('panes', onPanes);
   store.on('screen', onScreen);
   store.on('event', onEvent);
 
   // ----- files (P16) -----
-  const onTransfers = (msg: TransfersMsg): void => {
-    const json = JSON.stringify(msg satisfies ServerMsg);
-    for (const c of clients) sendRaw(c, json);
-  };
+  const onTransfers = (msg: TransfersMsg): void => broadcast((c) => transfersFor(c, msg));
   files?.on('transfers', onTransfers);
 
   async function handleFiles(c: Client, id: string, req: FilesRequest | HostRequest | undefined): Promise<void> {
     const reply = (r: Omit<FilesReplyMsg, 't' | 'id'>): void => send(c, { t: 'filesReply', id, ...r });
     if (!files) return reply({ ok: false, code: 'off', error: 'file sharing is off: run "npm run files -- enable" on that Mac and restart Claudetrol' });
     if (!req) return reply({ ok: false, code: 'bad_request', error: 'invalid request' });
+    if (c.linkedAs !== undefined && !linkedMayAsk(req)) return reply({ ok: false, code: 'denied', error: 'not allowed' });
     if (c.filesRunning >= MAX_FILES_REQUESTS) return reply({ ok: false, code: 'failed', error: 'busy' });
     c.filesRunning++;
     try {
@@ -482,13 +510,13 @@ export function attachWebSocket(server: Server, deps: ServerDeps, opts: WebSocke
   async function handleDevices(c: Client, id: string, req: DevicesRequest | undefined): Promise<void> {
     const reply = (r: Omit<DevicesReplyMsg, 't' | 'id'>): void => send(c, { t: 'devicesReply', id, ...r });
     if (!devices || !req) return reply({ ok: false, error: devices ? 'invalid request' : 'not available on this server' });
-    if (req.op === 'list') c.watchesDevices = true;
     let result: unknown;
     try {
       result = await devices.handle(c, req);
     } catch (err) {
       return reply({ ok: false, error: errorMessage(err) });
     }
+    if (req.op === 'list') c.watchesDevices = true; // not before it was allowed (F110)
     if (clients.has(c)) reply({ ok: true, result }); // a client may sign itself out
   }
   const offDevices = devices?.onChange(() => {
@@ -530,7 +558,9 @@ export function attachWebSocket(server: Server, deps: ServerDeps, opts: WebSocke
 
   // ----- per connection -----
   function onConnection(ws: WebSocket, sessionId: string): void {
+    const linkedAs = auth.linkedAs(sessionId);
     const c: Client = {
+      ...(linkedAs !== undefined ? { linkedAs } : {}),
       id: randomUUID(), ws, sessionId, lastTouch: Date.now(), panes: new Set(), held: new Set(), lastSeen: Date.now(),
       filesRunning: 0, watchesDevices: false, gone: new AbortController(), historyTail: Promise.resolve(), historyCount: 0,
     };
@@ -554,9 +584,8 @@ export function attachWebSocket(server: Server, deps: ServerDeps, opts: WebSocke
         console.warn(`[claudetrol] ignored a bad WebSocket message: ${errorMessage(err)}`);
       }
     });
-    const hosts = store.getHosts?.();
-    send(c, { t: 'hello', protocol: PROTOCOL_VERSION, serverVersion, panes: store.getPanes(), ...(hosts ? { hosts } : {}), ...(features.length ? { features } : {}) });
-    if (files) send(c, files.snapshot());
+    send(c, { t: 'hello', protocol: PROTOCOL_VERSION, serverVersion, ...panesFor(c, store.getPanes()), ...(features.length ? { features } : {}) });
+    if (files) send(c, transfersFor(c, files.snapshot()));
   }
 
   function handleMessage(c: Client, text: string): void {
@@ -570,14 +599,16 @@ export function attachWebSocket(server: Server, deps: ServerDeps, opts: WebSocke
     if (msg.t === 'ping') return send(c, { t: 'pong' });
     if (msg.t === 'files') return void handleFiles(c, msg.id, msg.req);
     if (msg.t === 'devices') return void handleDevices(c, msg.id, msg.req);
-    if (msg.t === 'filesOffer') return acceptOffer(c, msg.name);
+    if (msg.t === 'filesOffer') return acceptOffer(c, c.linkedAs ?? msg.name); // not under the name of another Mac (F113)
     if (msg.t === 'filesResult') return onResult(c, msg);
     if (msg.t === 'subscribe') {
-      const next = new Set([...msg.live, ...msg.preview]);
+      const live = msg.live.filter((p) => visible(c, p));
+      const preview = msg.preview.filter((p) => visible(c, p));
+      const next = new Set([...live, ...preview]);
       const added = [...next].filter((p) => !c.panes.has(p));
       c.panes = next;
       for (const p of c.held) if (!next.has(p)) c.held.delete(p);
-      store.setInterest(c.id, msg.live, msg.preview);
+      store.setInterest(c.id, live, preview);
       // Held back like any other push, so a burst of big screens can't bury a client that is reading (F13).
       for (const p of added) {
         const s = store.getScreen(p);
@@ -587,7 +618,7 @@ export function attachWebSocket(server: Server, deps: ServerDeps, opts: WebSocke
     }
 
     const { id, pane } = msg;
-    if (!store.hasPane(pane)) return ack(c, { id, ok: false, error: 'unknown pane' });
+    if (!visible(c, pane) || !store.hasPane(pane)) return ack(c, { id, ok: false, error: 'unknown pane' });
     // Actions are invoked synchronously here so per-pane ordering follows message order. A history request behind
     // another of this client's is the exception: it only changes what that capture shows.
     if (msg.t === 'history') return queueHistory(c, id, pane, msg.lines);

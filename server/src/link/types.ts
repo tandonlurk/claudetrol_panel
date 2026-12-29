@@ -40,8 +40,8 @@ export interface Pairing {
   close(): void;
   /** Ask the Mac found under this id. Throws if it isn't on the list or another attempt is running. */
   add(id: string): void;
-  /** The person at this Mac says the code matches (`adding`) or allows it (`added`). */
-  confirm(): void;
+  /** The person at this Mac says that `code`, the one they saw, matches (`adding`) or allows it (`added`). */
+  confirm(code: string): void;
   /** The person at this Mac says no. Back to looking. */
   cancel(): void;
   /** Undefined while closed. */

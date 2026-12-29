@@ -443,8 +443,7 @@ export function createPairing(opts: PairingOptions, internals: PairingInternals 
     clearTimeout(a.deadline);
     a.deadline = setTimeout(() => {
       stopHere(a, 'timeout');
-      if (a.yes) failAfterEnd(a, endText('timeout', a.mac));
-      else changed();
+      failAfterEnd(a, a.yes ? endText('timeout', a.mac) : 'Nobody answered here in time, so nothing was added. Try again.');
     }, timing.peopleMs).unref();
     heardFrom(a);
     reply({ nonce: a.nonce.toString('base64url') });
@@ -470,12 +469,8 @@ export function createPairing(opts: PairingOptions, internals: PairingInternals 
     heardFrom(a);
     if (m.say === 'no') {
       say({ say: 'no', why: 'cancelled' });
-      const why = WHYS.has(m.why) ? m.why as Why : 'cancelled';
       coolDown(ip);
-      // Somebody here already said yes: tell them. Otherwise the question just goes away, like it came.
-      if (a.yes) return finish('failed', a, endText(why, a.mac));
-      end(a);
-      return changed();
+      return finish('failed', a, endText(WHYS.has(m.why) ? m.why as Why : 'cancelled', a.mac));
     }
     if (a.saved) {
       if (m.say === 'done') {
@@ -498,7 +493,6 @@ export function createPairing(opts: PairingOptions, internals: PairingInternals 
   function heardFrom(a: Incoming): void {
     clearTimeout(a.silence);
     a.silence = setTimeout(() => {
-      if (!a.yes) return withdraw(a);
       coolDown(a.ip);
       finish('failed', a, a.saved
         ? `The connection to ${a.mac} broke at the last step. If ${a.mac} doesn’t show this Mac, add it again.`
@@ -506,7 +500,11 @@ export function createPairing(opts: PairingOptions, internals: PairingInternals 
     }, timing.silenceMs).unref();
   }
 
-  /** An incoming attempt that came to nothing before anyone here agreed to it. Back to looking. */
+  /**
+   * An incoming attempt that nobody was shown. Once there is a code, an attempt that the other side ends closes the
+   * screen instead: whoever asked knows our code by then, and somebody in the middle could otherwise ask again and
+   * again, unseen, until it equals the one on the other Mac. So every code costs a tap here (F108).
+   */
   function withdraw(a: Incoming): void {
     if (attempt !== a) return;
     coolDown(a.ip);
@@ -545,12 +543,11 @@ export function createPairing(opts: PairingOptions, internals: PairingInternals 
       ask(a).catch((err: unknown) => finish('failed', a, err instanceof PairError ? err.message
         : err instanceof Unreachable ? `Couldn’t reach ${a.mac}. Check that both Macs are on the same network, then try again.` : 'Something went wrong. Try again.'));
     },
-    confirm() {
+    confirm(code) {
       const a = attempt;
-      if (a?.step !== 'compare') {
-        if (a?.step === 'waiting') return; // a double tap
-        throw new Error('That request is over. Start again.');
-      }
+      // The question may have changed while the tap was on its way: the yes is for the code they saw (F112).
+      if (!a?.session || a.session.code !== code) throw new Error('That request is over. Start again.');
+      if (a.step !== 'compare') return; // a double tap
       if (!opts.address()) throw new Error(NO_TUNNEL_HERE);
       a.yes = true;
       a.step = 'waiting';

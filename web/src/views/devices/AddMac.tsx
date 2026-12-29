@@ -104,7 +104,8 @@ function Card({ pair: given, tunnel, openError, asked, onRetry, onClose }: CardP
       else onClose();
       return;
     }
-    send({ op: 'pair', act: b.act }, b.leave && (() => { window.location.hash = '#/'; }));
+    // The yes names the code it's for: the question may change while it's on its way.
+    send(b.act === 'confirm' ? { op: 'pair', act: b.act, code: given.code ?? '' } : { op: 'pair', act: b.act }, b.leave && (() => { window.location.hash = '#/'; }));
   };
 
   return (

@@ -153,7 +153,8 @@ describe('adding a Mac (P20)', () => {
       vi.advanceTimersByTime(2000);
       m.handle({ op: 'pairAdd', mac: id });
       vi.advanceTimersByTime(900);
-      m.handle({ op: 'pair', act: 'confirm' });
+      expect(m.handle({ op: 'pair', act: 'confirm', code: '000000' }).ok).toBe(false); // for a question that is gone
+      m.handle({ op: 'pair', act: 'confirm', code: last!.pair!.code! });
       vi.advanceTimersByTime(3500);
       expect(last).toMatchObject({ macs: [{ name: 'air', status: 'online' }], pair: { step: 'done', role: 'adding' } });
       m.handle({ op: 'pair', act: 'close' });

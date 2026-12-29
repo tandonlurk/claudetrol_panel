@@ -112,7 +112,9 @@ export class MockDevices {
         this.after(900, () => this.step({ step: 'compare', role: 'adding', mac: mac.name, code: CODE }));
         return;
       }
-      case 'pair': return this.act(req.act);
+      case 'pair':
+        if (req.act === 'confirm' && req.code !== this.pair?.code) return 'That request is over. Start again.';
+        return this.act(req.act);
     }
   }
 

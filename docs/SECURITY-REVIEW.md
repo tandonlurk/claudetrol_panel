@@ -1,6 +1,6 @@
 # Claudetrol security review
 
-- **Date:** 2026-12-04 (server review, F1–F13); 2026-12-05 (`web/` review, F14–F17; re-verification of F1–F17 against the fixes, and new findings F18–F21; in round 2, an independent review of B-front's round-1 `web/` changes, F22–F24; then a re-verification of F14–F24 against round 2's fixes, and a review of the new round-2 work, F25–F28); 2026-12-08 (round 3: a review of `692075c`, the status colours and the layout view, F29–F39, §8); 2026-12-27 (round 4: the first review of file sharing and peers, F40–F97, §9); 2026-12-28 (round 5: the planned fixes to F18, F20, F21 and two smaller items, and F100–F107, §10)
+- **Date:** 2026-12-04 (server review, F1–F13); 2026-12-05 (`web/` review, F14–F17; re-verification of F1–F17 against the fixes, and new findings F18–F21; in round 2, an independent review of B-front's round-1 `web/` changes, F22–F24; then a re-verification of F14–F24 against round 2's fixes, and a review of the new round-2 work, F25–F28); 2026-12-08 (round 3: a review of `692075c`, the status colours and the layout view, F29–F39, §8); 2026-12-27 (round 4: the first review of file sharing and peers, F40–F97, §9); 2026-12-28 (round 5: the planned fixes to F18, F20, F21 and two smaller items, and F100–F107, §10; round 6: the Devices screen and adding Macs, F108–F115, §11)
 - **Scope:**
   - Server review: `server/src/*.ts`, `hooks/claudetrol-hook.sh`, `scripts/install-hooks.ts`. Also read for context: `AGENTS.md`, `docs/PROTOCOL.md`, `shared/src/protocol.ts`, `server/src/types.ts`, `web/vite.config.ts`, `web/src/lib/ansi.ts`, `web/src/views/TerminalView.tsx`, `web/index.html`.
   - `web/` review: everything under `web/src`, plus `web/index.html`, `web/public/manifest.webmanifest`, `web/vite.config.ts` and the production build in `web/dist`.
@@ -32,6 +32,8 @@
 ## 1. Bottom line
 
 **Update, 2026-12-28 (round 5, §10).** The complete fix for F18, F20's four edge cases and F21's four deferred items are in, and the server now refuses tmux older than 3.0. The cookie from a sign-in on this Mac no longer opens the terminals by itself; it can still read `memes/`. An independent review of the sign-in found nothing that blocks and three Low and five Info findings (F100–F107). F103 (dev server only) and F107 (not seen in any browser) are open and the rest are fixed, F106 only for sign-ins by code; the reviewer re-checked the fixes. The other changes haven't had an independent review. Nothing was tried on real devices (§10.3).
+
+**Update, 2026-12-28 (round 6, §11).** The Devices screen (P19) and adding Macs (P20, P21) had an independent review before their release. It found no way in without a sign-in or a tap on **Allow**, and eight findings (F108–F115). All are fixed except a small part of F113. Nothing was tried with two real Macs or a real tunnel (§11.4).
 
 **Update, 2026-12-27 (round 4, §9).** File sharing and peers have had their first security review. It found two High issues (F50: the name a nearby device gave itself could put received files outside the inbox; F67: one request from the network ended the server), two Medium (F51: an unauthenticated request stalled the server; F60: a message from a peer ended it), fourteen Low and twenty-two Info. The High, Medium and Low ones are fixed, except that F70's fix has only its author's check, F52–F54 and F69 are still possible for someone with several addresses on the network, and F42 can still show a hidden file's size and date. F67 was introduced by one of the fixes. The fixes to these findings were re-checked by the reviewers; a few other fixes from the same day were not (§9.1). Nothing has been tried on real devices (§9.5). The statements below describe rounds 1–3, which didn't cover file sharing or peers.
 
@@ -2169,3 +2171,35 @@ None lets anyone in without a sign-in.
 | F105 | Info | Fixed (less likely) | On a very slow link, the sign-in page's timeout can use up a code without signing in. The timeout is now 60 s, so this is less likely, not impossible. From reading. |
 | F106 | Info | Fixed for code sign-ins | The browser's history kept the address with the key. The sign-in page now stores the key itself; a `?token=` sign-in still leaves it there. |
 | F107 | Info | Open | If a browser let `sessionStorage` be read but not cleared, the session check would retry without end after a key from the address was refused. Forced in a test; no browser is known to do it. Retrying only once would fix it. |
+
+## 11. Round 6: the Devices screen and adding Macs (2026-12-28)
+
+### 11.1 Scope and who checked what
+
+The code of P19, P20 and P21 at commit `49ce075`, compared with `main`. Two reviewers who hadn't written it read it independently, one the pairing exchange, discovery and beacon, the other everything else: `/auth/link`, sessions, `peers.json`, adding Macs while the server runs, the setup page and `npm run panel`. They read the code and ran nothing. The author then wrote a test for each of F108–F114, which failed before the fix (F113's was written after it). The same reviewers re-checked those fixes. What they still found (the transfers in F109, and F115) was fixed after that, with tests, and **not re-checked**.
+
+### 11.2 Findings
+
+| # | Severity | Status | Finding |
+|---|---|---|---|
+| F108 | Medium | Fixed | **The pairing code could be tried again and again, unseen.** The asker learns this Mac's six digits before the people compare them. It could give up and ask again at once from another address, without anything on the screen but a flicker, until they equalled the code on the other Mac. For somebody in the middle on the same network that made one try in a million into thousands per minute, and ends in a shell if the person then taps **Allow**. An attempt that got as far as a code and ends without a "Don't allow" here now closes the screen, says why, and needs a tap to start again. The price: anyone on the network can make an attempt fail. |
+| F109 | Medium | Fixed | **A Mac that was allowed to show this one also got the Macs that this one shows:** their panes, and typing into them. It was only kept from showing them by its own code. A linked session now gets this Mac's panes, events and files only. The re-check found that transfers with a third Mac still named it and its files; those are left out now too. A shell on this Mac can read its link keys, so this stops the silent way, not somebody who uses the terminals to go further. |
+| F110 | Medium | Fixed | A linked Mac's request for the device list was refused, but it then got every change to it: devices, the tunnel's host, linked Macs, and the pairing code on the screen. |
+| F111 | Medium | Fixed | Sign-in links that a device had made stayed valid for up to 10 minutes after it was signed out, so it could come back. They end with its session now, on whichever of its sockets they were made. |
+| F112 | Low | Fixed | "Allow" didn't say for which code. Had the question changed while the tap was on its way, it would have counted for the new one. It now carries the code the person saw. |
+| F113 | Low | Partly fixed | With file sharing on, a linked Mac could offer its files under the name of another Mac. It now goes by the name it was paired under. That name is still its own choice, shown when it's allowed, so two can have the same one. |
+| F114 | Low | Fixed | A newly added Mac that claimed the address of one already in the panel took over its name and its permission to read files. Nothing is taken over now, so after pairing a Mac again, `npm run peer -- share` has to be repeated. |
+| F115 | Info | Fixed | The check for linked sessions didn't see one that was being replaced by a new sign-in, for 30 s. Replacing it takes a valid code or the token, so nothing was gained. |
+
+### 11.3 What held up
+
+- **The exchange:** the commitment comes before the nonces; the digits and keys cover both keys, nonces and names; a second nonce, replayed, reordered and reflected messages are refused; low-order keys are refused; nothing is saved without a yes from this Mac's person on that very attempt.
+- **The listener** is gone when the screen closes, refuses anything with an `Origin`, and takes callers from local networks only.
+- **`/auth/link`:** the MAC is checked before anything changes, and covers the operation, link, host, time, nonce and address. The direction can't be turned around. Whoever gets an old tunnel address can neither use nor answer what arrives there.
+- **New addresses** need the link's key and a newer time, and must be a quick tunnel or a private address.
+- **Removing** a Mac or device ends its sessions and open sockets at once.
+- **The setup page:** no shell is involved, and the one-time link isn't in the process list.
+
+### 11.4 Not tested
+
+Two real Macs, a real tunnel between them, Safari, a VPN, and networks that filter multicast. The author ran two servers on one Mac, with real multicast and a simulated tunnel: pairing, refusing, typing, both kinds of restart, removing, and both adding each other.

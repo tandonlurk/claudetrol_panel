@@ -317,6 +317,11 @@ export function createAuth(opts: AuthOptions): Auth {
       }).sort((a, b) => b.signedInAt - a.signedInAt);
     },
 
+    linkedAs(id) {
+      const s = sessions.get(id);
+      return s?.link !== undefined ? s.device.name : undefined;
+    },
+
     endPublic(publicId) {
       const id = [...sessions].find(([, s]) => s.publicId === publicId)?.[0];
       if (id === undefined || !liveSession(id)) return false;

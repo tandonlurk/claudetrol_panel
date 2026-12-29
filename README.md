@@ -157,6 +157,7 @@ Then restart Claudetrol and tap the folder button. Run `files:install` again aft
 Signing in gives the phone the power to type into your terminals, which amounts to a shell on your Mac. Claudetrol is built around that:
 - The server listens on `127.0.0.1` only. The tunnel is the only way in from outside.
 - The tunnel URL is random, but treat it as public. Everything except the static app needs a session. Sessions come from a one-time sign-in code (the QR code, then a tap on **Sign in**, so a link preview can't use it up) or the access token in `~/.config/claudetrol/token`. A sign-in on this Mac also needs a key kept by the browser, because its cookie alone reaches every local port.
+- Another Mac can only be added while **Add a Mac** is open on both, on the same network, after someone has compared six digits on the two screens. Only then does this Mac listen on your network. Linked Macs prove who they are with a key that is never sent.
 - Wrong codes, tokens and cookies are rate limited: 10 failures a minute per IP.
 - Cookies are HttpOnly and SameSite=Lax. WebSocket upgrades must come from the same origin. Requests for unknown hosts are refused, and every response carries a strict Content Security Policy.
 - The Devices screen lists everything that is signed in. Removing a device there cuts it off at once. `--rotate-token` signs out every device.

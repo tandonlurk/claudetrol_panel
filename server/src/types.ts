@@ -297,6 +297,8 @@ export interface Auth {
   logout(cookieHeader: string | undefined, host?: string, key?: string): string | undefined;
   /** Called with the id of every session that ends by logout, idle expiry or lifetime. Returns an unsubscribe. */
   onSessionEnd(listener: (id: string) => void): () => void;
+  /** P20: the name of the linked Mac this session belongs to, also while it's being replaced. Undefined for a person's. */
+  linkedAs(id: string): string | undefined;
   /**
    * Rate-limit key for the client: cf-connecting-ip when the TCP peer is loopback (cloudflared), else the
    * socket address. IPv6 is grouped by /64.
