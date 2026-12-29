@@ -116,7 +116,8 @@ export interface ErrorMsg { t: 'error'; message: string }
 export interface PongMsg { t: 'pong' }
 
 export type ServerMsg = HelloMsg | PanesMsg | ScreenMsg | EventMsg | AckMsg | ErrorMsg | PongMsg
-  | FilesReplyMsg | TransfersMsg | FilesCallMsg;
+  | FilesReplyMsg | TransfersMsg | FilesCallMsg
+  | DevicesReplyMsg | DeviceListMsg;
 
 // ---------- client -> server ----------
 
@@ -132,7 +133,8 @@ export interface HistoryMsg { t: 'history'; id: string; pane: PaneId; lines: num
 export interface PingMsg { t: 'ping' }
 
 export type ClientMsg = SubscribeMsg | InputMsg | KeysMsg | SetModeMsg | HistoryMsg | PingMsg
-  | FilesMsg | FilesOfferMsg | FilesResultMsg;
+  | FilesMsg | FilesOfferMsg | FilesResultMsg
+  | DevicesMsg;
 
 // ---------- HTTP ----------
 
@@ -317,3 +319,53 @@ export interface TransfersMsg {
 export interface FilesOfferMsg { t: 'filesOffer'; name: string }
 export interface FilesCallMsg { t: 'filesCall'; id: string; req: HostRequest }
 export interface FilesResultMsg { t: 'filesResult'; id: string; ok: boolean; result?: unknown; error?: string; code?: FilesErrorCode }
+
+// ---------- devices (P19) ----------
+
+/** In `hello.features` when this client may see and change who is signed in. */
+export const FEATURE_DEVICES = 'devices';
+
+/** `script`: signed in with the access token (a script, or another Mac's server). */
+export type DeviceType = 'phone' | 'tablet' | 'computer' | 'script';
+/** One signed-in browser. Two browsers on one phone are two of these. */
+export interface SignedInDevice {
+  /** Names it in `signOut`. It can't be used to sign in. */
+  id: string;
+  /** "iPhone", "iPad", "Mac". */
+  name: string;
+  type: DeviceType;
+  /** "Safari". Absent when unknown. */
+  browser?: string;
+  /** The one this list was sent to. */
+  current?: boolean;
+  /** It has the app open right now. */
+  online: boolean;
+  /** ms epoch. */
+  signedInAt: number;
+  lastSeen: number;
+}
+/** `off`: started without a tunnel. `retrying`: it failed or dropped, and is being started again. */
+export type TunnelState = 'off' | 'starting' | 'up' | 'retrying';
+export interface DeviceList {
+  /** Newest sign-in first. */
+  devices: SignedInDevice[];
+  tunnel: TunnelState;
+  /** The tunnel's hostname while it's up. It changes with every restart, and older links stop working. */
+  tunnelHost?: string;
+}
+/** A sign-in link for one more device. Works once. */
+export interface Invite {
+  url: string;
+  /** How long it still works, in ms: the two clocks may differ. */
+  expiresIn: number;
+  /** The QR code of `url`: one string per row, '1' for a dark square. No quiet zone. */
+  qr: string[];
+}
+export type DevicesRequest =
+  | { op: 'list' }                       // -> DeviceList, and a DeviceListMsg on every change from then on
+  | { op: 'invite' }                     // -> Invite. Fails unless the tunnel is up
+  | { op: 'signOut'; device: string };   // -> {}. Its sockets close with 4401
+/** The answer comes as a DevicesReplyMsg with the same id. */
+export interface DevicesMsg { t: 'devices'; id: string; req: DevicesRequest }
+export interface DevicesReplyMsg { t: 'devicesReply'; id: string; ok: boolean; result?: unknown; error?: string }
+export interface DeviceListMsg extends DeviceList { t: 'deviceList' }

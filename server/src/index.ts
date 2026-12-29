@@ -6,12 +6,14 @@ import qrcode from 'qrcode-terminal';
 import { DEFAULT_PORT } from '@claudetrol/shared';
 import { createActions } from './actions';
 import { createAuth } from './auth';
+import { openInBrowser } from './browser';
 import { createCompositeActions, createCompositeStore } from './composite';
 import { createPeerLink } from './peers';
 import { hostname } from 'node:os';
 import {
   hookSocketPath, loadOrCreateSecret, readFilesConfig, readPeers, removeRuntimeInfo, rotateSecret, writeRuntimeInfo, type RuntimeInfo,
 } from './config';
+import { createDevicesService } from './devices';
 import { startFiles } from './files';
 import { parseHookRequest } from './hooks';
 import { createHostPolicy } from './hosts';
@@ -32,6 +34,7 @@ const USAGE = `Usage: npm start -- [options]
   --tunnel          Start a cloudflared quick tunnel and print a QR code for your phone; if it
                     drops, restart it (at a new address) and print a new one
   --local-link      With --tunnel, also print a sign-in link for this Mac (always printed without --tunnel)
+  --open            Open the setup page, which shows the QR code, in this Mac's browser
   --rotate-token    Generate a new access token (signs out every device)
   -h, --help        Show this help
 
@@ -55,6 +58,7 @@ function parseCli() {
         socket: { type: 'string' },
         tunnel: { type: 'boolean', default: false },
         'local-link': { type: 'boolean', default: false },
+        open: { type: 'boolean', default: false },
         'rotate-token': { type: 'boolean', default: false },
         help: { type: 'boolean', short: 'h', default: false },
       },
@@ -70,7 +74,7 @@ function parseCli() {
     if (values.socket !== undefined && !/^[\w.-]+$/.test(values.socket)) fail(`invalid --socket: ${values.socket}`);
     return {
       port, host: values.host, socket: values.socket, tunnel: values.tunnel, localLink: values['local-link'],
-      rotateToken: values['rotate-token'],
+      open: values.open, rotateToken: values['rotate-token'],
     };
   } catch (err) {
     fail(err instanceof Error ? err.message : String(err));
@@ -114,6 +118,8 @@ async function main(): Promise<void> {
   const token = (cli.rotateToken ? rotateSecret : loadOrCreateSecret)('token');
   const hookSecret = loadOrCreateSecret('hook-secret');
   const auth = createAuth({ token });
+  const devices = createDevicesService({ auth });
+  if (cli.tunnel) devices.setTunnel('starting');
   // Requests must name this server in Host (F10); the tunnel's hostname is added while the tunnel is up.
   const hosts = createHostPolicy({ bindHost: cli.host });
   const memesDir = defaultMemesDir();
@@ -130,6 +136,7 @@ async function main(): Promise<void> {
     setTimeout(() => process.exit(code), 3000).unref();
     removeRuntimeInfo(process.pid);
     supervisor?.stop();
+    devices.stop();
     store.stop();
     await files?.service.stop().catch(() => {});
     await server?.close().catch(() => {});
@@ -177,7 +184,7 @@ async function main(): Promise<void> {
   }
   if (shuttingDown) return;
   server = createServer({
-    store, actions, auth, hookSecret, parseHookRequest, staticDir, serverVersion, hosts, memesDir,
+    store, actions, auth, hookSecret, parseHookRequest, staticDir, serverVersion, hosts, memesDir, devices,
     ...(files ? { files: files.service } : {}),
   });
 
@@ -212,6 +219,14 @@ async function main(): Promise<void> {
   localBase = `http://${urlHost(cli.host)}:${port}`;
   if (showsLocalLink(cli)) printLogin(); // with --tunnel alone, the first link is the phone's, once it's up
 
+  if (cli.open && !shuttingDown) {
+    // The page shows the phone's QR code once the tunnel is up. The fragment says where to go after signing in.
+    openInBrowser(`${localBase}/auth?code=${auth.issueCode().code}#/devices`).then(
+      () => console.log(`Opened Claudetrol in your browser.${cli.tunnel ? ' The page shows the QR code for your phone too.' : ''}\n`),
+      () => console.warn(`Couldn't open a browser. Use the ${cli.tunnel ? 'QR code' : 'link'} here instead.\n`),
+    );
+  }
+
   if (cli.tunnel && !shuttingDown) {
     // Cloudflare rate-limits quick-tunnel creation per IP (HTTP 429 "Tunnelstore request failed"), which
     // is easy to hit after a few restarts, so starts are retried with backoff. The local server keeps running.
@@ -221,8 +236,10 @@ async function main(): Promise<void> {
       localBase,
       publish: (url) => {
         tunnelUrl = url;
+        devices.setTunnel(url === undefined ? 'retrying' : 'up', url);
         writeRuntimeInfo(url === undefined ? runtime : { ...runtime, tunnelUrl: url });
       },
+      waiting: () => devices.setTunnel('retrying'),
       announce: (url, restarted) => {
         console.log(`\n${restarted ? 'Tunnel restarted. New public URL' : 'Public URL'}: ${url} `
           + '(it may take a few seconds before it\'s reachable)');

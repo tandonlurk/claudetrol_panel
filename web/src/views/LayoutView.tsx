@@ -3,7 +3,7 @@
 // Party mode (views/party) turns the squares into loud meme art with horns.
 // The frame (header and stage) is turned 90° on a portrait phone, so it reads upright sideways.
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { CSSProperties, JSX, MouseEvent } from 'react';
+import type { CSSProperties, JSX, MouseEvent, ReactNode } from 'react';
 import type { PaneId, PaneInfo } from '@claudetrol/shared';
 import { useConn, useHosts, usePanes } from '../data';
 import { multiHost } from '../lib/hosts';
@@ -25,7 +25,8 @@ import { IconArt } from './party/IconArt';
 import { PartyArt } from './party/PartyArt';
 import { StylePanel } from './party/StylePanel';
 import { useFadingHeader, useHorns, usePartyToggle, useWakeLock } from './party/useParty';
-import { SignOutButton } from './SignOutButton';
+import { DevicesButton } from './devices/DevicesButton';
+import { NoPanes } from './devices/NoPanes';
 import { FilesButton } from './files/FilesButton';
 import { StatusCounts } from './StatusCounts';
 import { useMultiTile } from './layout';
@@ -163,11 +164,11 @@ export function LayoutView({ onShowCards }: LayoutViewProps): JSX.Element {
   }, [selPane]);
 
   const hasHello = conn.status === 'open' || panes.length > 0;
-  let message: string | undefined;
+  let message: ReactNode;
   if (conn.status === 'unauthorized') message = 'Signed out';
   else if (conn.status === 'rate_limited') message = 'Too many attempts';
   else if (!hasHello) message = 'Connecting…';
-  else if (!current) message = 'No panes';
+  else if (!current) message = <NoPanes />;
 
   const frameStyle: CSSProperties = rotate
     ? { width: area.h, height: area.w, transform: 'translate(-50%, -50%) rotate(90deg)' }
@@ -198,6 +199,7 @@ export function LayoutView({ onShowCards }: LayoutViewProps): JSX.Element {
             </div>
           )}
           <div className="lv-actions">
+            <DevicesButton className="lv-btn lv-gear" />
             <FilesButton className="lv-btn lv-gear" />
             <button
               type="button"
@@ -218,7 +220,6 @@ export function LayoutView({ onShowCards }: LayoutViewProps): JSX.Element {
                 />
               </svg>
             </button>
-            <SignOutButton />
           </div>
           {menu && (
             <div className="lv-menu" role="group" aria-label="Settings">
@@ -265,7 +266,7 @@ export function LayoutView({ onShowCards }: LayoutViewProps): JSX.Element {
           )}
         </header>
         {message ? (
-          <p className="lv-msg">{message}</p>
+          <div className="lv-msg">{message}</div>
         ) : (
           <>
             <div className="lv-stage">

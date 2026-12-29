@@ -4,6 +4,7 @@ import type { PaneId } from '@claudetrol/shared';
 import { ConnectionBanner, useAttention } from './controls';
 import { IncomingPrompt } from './views/files/IncomingPrompt';
 import { FilesView } from './views/files/FilesView';
+import { DevicesView } from './views/devices/DevicesView';
 import { HostNotice } from './views/HostNotice';
 import { commands, usePanes } from './data';
 import { useAdoptDecor } from './lib/decor';
@@ -76,6 +77,8 @@ export default function App(): JSX.Element {
           <FocusView activeId={route.id} tileIds={tileIds} />
         ) : route.view === 'files' ? (
           <FilesView host={route.host} path={route.path} />
+        ) : route.view === 'devices' ? (
+          <DevicesView />
         ) : (
           <Dashboard onVisibleChange={onVisibleChange} />
         )}

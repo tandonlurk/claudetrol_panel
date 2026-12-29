@@ -3,7 +3,7 @@
 // through every pane you swiped past. Fragment-only URLs keep `?mock=1` in location.search.
 import { useMemo, useSyncExternalStore } from 'react';
 import type { PaneId } from '@claudetrol/shared';
-import { filesHref, paneHref } from '../contracts';
+import { DEVICES_HREF, filesHref, paneHref } from '../contracts';
 import { sendGuard } from '../controls/guards';
 import { parseRoute, type Route } from '../lib/route';
 
@@ -45,6 +45,12 @@ export function switchPane(id: PaneId): void {
 export function openFiles(host?: string, path = ''): void {
   if (parseRoute(window.location.hash).view === 'dashboard') pushedFromDashboard = false;
   window.location.hash = filesHref(host, path);
+}
+
+/** Dashboard → devices (push). */
+export function openDevices(): void {
+  if (parseRoute(window.location.hash).view === 'dashboard') pushedFromDashboard = false;
+  window.location.hash = DEVICES_HREF;
 }
 
 /** Back button in the focus view. */

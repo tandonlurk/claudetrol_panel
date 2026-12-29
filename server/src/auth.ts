@@ -1,7 +1,7 @@
 // Token check, login codes, per-login sessions and per-IP failure rate limiting (A2; F6/F7 in PROTOCOL.md P3).
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { isLoopbackHost } from './hosts';
-import type { Auth, AuthOptions, LoginCode } from './types';
+import { hostOf, isLoopbackHost } from './hosts';
+import type { Auth, AuthOptions, DeviceLabel, LoginCode } from './types';
 
 export const COOKIE_NAME = 'ct_auth';
 const HOUR_MS = 60 * 60 * 1000;
@@ -13,8 +13,14 @@ const DEFAULT_SESSION_MAX_AGE_MS = 30 * DAY_MS;
 // Sessions signed in on a loopback Host are short: their cookie reaches every local port (SECURITY-REVIEW F18).
 const DEFAULT_LOOPBACK_IDLE_MS = HOUR_MS;
 const DEFAULT_LOOPBACK_MAX_AGE_MS = 12 * HOUR_MS;
-/** Codes outstanding at once (the local link and the phone QR are two). Older ones are dropped. */
-const MAX_CODES = 4;
+/** Codes outstanding at once: the terminal's links, the setup page's and a phone's (P19). Older ones are dropped. */
+const MAX_CODES = 8;
+/**
+ * A session whose browser signed in again lives on this long. Ending it at once could make the browser's other tabs
+ * ask with the old cookie before the new one has arrived, and the 401 would clear the new one.
+ */
+const REPLACED_GRACE_MS = 30_000;
+const UNKNOWN_DEVICE: DeviceLabel = { name: 'Browser', type: 'computer' };
 /** Live sessions kept; past this the least recently used one ends. */
 const MAX_SESSIONS = 1000;
 /** Session cookie values: 32 random bytes, hex. */
@@ -116,15 +122,27 @@ export function createAuth(opts: AuthOptions): Auth {
     host: string | undefined; lastSeen: number; idleMs: number; expiresAt: number;
     /** digest(key), on a loopback Host: the cookie alone isn't enough there (F18). */
     key?: string;
+    publicId: string; signedInAt: number; device: DeviceLabel;
+    /** The browser has signed in again since: the id of that session. */
+    replacedBy?: string;
   }
   const sessions = new Map<string, Session>(); // id = digest(cookie value) -> session
   const endListeners = new Set<(id: string) => void>();
+  const changeListeners = new Set<() => void>();
+  const changed = (): void => {
+    for (const l of changeListeners) {
+      try { l(); } catch { /* the list on someone's screen is late, no more */ }
+    }
+  };
 
   function endSession(id: string): void {
     if (!sessions.delete(id)) return;
     for (const l of endListeners) {
       try { l(id); } catch { /* a listener's failure must not keep the session alive */ }
     }
+    // One device to the user: removing it has to cut off its older tabs as well.
+    for (const [old, s] of [...sessions]) if (s.replacedBy === id) endSession(old);
+    changed();
   }
   /** The session if it's live (ending it if it went idle or reached its lifetime), without touching it. */
   function liveSession(id: string): Session | undefined {
@@ -188,22 +206,30 @@ export function createAuth(opts: AuthOptions): Auth {
   const recentCount = (list: number[] | undefined, now: number): number =>
     list ? list.filter((t) => now - t < windowMs).length : 0;
 
-  function login(secure: boolean, host?: string): { cookie: string; key?: string } {
+  const login: Auth['login'] = (secure, host, opts = {}) => {
+    const old = onHost(opts.replaces, host);
     const value = randomBytes(32).toString('hex');
     const loopback = isLoopbackHost(host);
     const key = loopback ? randomBytes(16).toString('base64url') : undefined;
     const maxAgeMs = loopback ? loopbackMaxAgeMs : sessionMaxAgeMs;
     const t = now();
-    sessions.set(digest(value), {
+    const newId = digest(value);
+    sessions.set(newId, {
       host: normHost(host), lastSeen: t, idleMs: loopback ? loopbackIdleMs : sessionIdleMs, expiresAt: t + maxAgeMs,
       ...(key !== undefined ? { key: digest(key) } : {}),
+      publicId: randomBytes(9).toString('base64url'), signedInAt: t, device: opts.device ?? UNKNOWN_DEVICE,
     });
+    for (const id of old) {
+      sessions.get(id)!.replacedBy = newId;
+      setTimeout(() => endSession(id), REPLACED_GRACE_MS).unref();
+    }
     while (sessions.size > MAX_SESSIONS) endSession(sessions.keys().next().value!);
+    changed();
     // The browser drops the cookie when the session reaches its lifetime, not later.
     const cookie = `${COOKIE_NAME}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(maxAgeMs / 1000)}`
       + (secure ? '; Secure' : '');
     return key !== undefined ? { cookie, key } : { cookie };
-  }
+  };
 
   return {
     checkToken(candidate) {
@@ -226,6 +252,10 @@ export function createAuth(opts: AuthOptions): Auth {
       if (exp === undefined) return false;
       codes.delete(key); // single use, even if it turns out to be expired
       return now() < exp;
+    },
+
+    revokeCode(code) {
+      codes.delete(digest(code));
     },
 
     isAuthed(cookieHeader, host, key) {
@@ -274,6 +304,30 @@ export function createAuth(opts: AuthOptions): Auth {
       const id = findSession(cookieHeader, host, key);
       if (id !== undefined) endSession(id);
       return id;
+    },
+
+    sessions() {
+      return [...sessions.keys()].flatMap((id) => {
+        const s = liveSession(id);
+        if (!s || s.replacedBy !== undefined) return [];
+        return [{ id, publicId: s.publicId, signedInAt: s.signedInAt, lastSeen: s.lastSeen, ...s.device }];
+      }).sort((a, b) => b.signedInAt - a.signedInAt);
+    },
+
+    endPublic(publicId) {
+      const id = [...sessions].find(([, s]) => s.publicId === publicId)?.[0];
+      if (id === undefined || !liveSession(id)) return false;
+      endSession(id);
+      return true;
+    },
+
+    endOnHost(hostname) {
+      for (const [id, s] of [...sessions]) if (hostOf(s.host) === hostname) endSession(id);
+    },
+
+    onSessionsChange(listener) {
+      changeListeners.add(listener);
+      return () => { changeListeners.delete(listener); };
     },
 
     onSessionEnd(listener) {

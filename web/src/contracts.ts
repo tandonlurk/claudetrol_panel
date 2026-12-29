@@ -15,7 +15,7 @@
 //   --safe-top --safe-right --safe-bottom --safe-left   (env(safe-area-inset-*))
 //   --app-height  (visual viewport height in px, kept up to date by B1; fallback 100dvh)
 import type {
-  ClaudeMode, Cursor, EventMsg, FilesErrorCode, FilesRequest, HostInfo, IncomingRequest, Key, PaneId, PaneInfo, SettableMode, Transfer,
+  ClaudeMode, Cursor, DeviceList, DevicesRequest, EventMsg, FilesErrorCode, FilesRequest, HostInfo, IncomingRequest, Key, PaneId, PaneInfo, SettableMode, Transfer,
 } from '@claudetrol/shared';
 
 // ---------- connection ----------
@@ -106,6 +106,14 @@ export interface FilesState {
   requests: readonly IncomingRequest[];
 }
 
+/** P19. Who is signed in. */
+export interface DevicesState {
+  /** The server lists devices. */
+  on: boolean;
+  /** Once `devices({op: 'list'})` was asked on this connection, and kept up to date from then on. */
+  list?: DeviceList;
+}
+
 /** What a failed `files()` rejects with. */
 export class FilesFailure extends Error {
   readonly code: FilesErrorCode;
@@ -122,6 +130,7 @@ export interface StoreState {
   /** P15. The Macs behind the pane list, this one first; empty with a server that has no peers. */
   hosts: HostInfo[];
   files: FilesState;
+  devices: DevicesState;
   screens: Readonly<Record<PaneId, PaneScreen>>;
   history: Readonly<Record<PaneId, PaneHistory>>;
   /** Most recent ~100 acks by id. */
@@ -141,6 +150,8 @@ export interface Commands {
   clearHistory(pane: PaneId): void;
   /** P16. Asks the server about files; rejects with a FilesFailure. The result type goes with the op (protocol.ts). */
   files<T>(req: FilesRequest): Promise<T>;
+  /** P19. Asks about signed-in devices; rejects with an Error for the user. The result type goes with the op. */
+  devices<T>(req: DevicesRequest): Promise<T>;
   /** Skip the backoff wait and reconnect now. While signed out or rate-limited: check the session once. */
   reconnectNow(): void;
   /** POST /api/logout (P3). On success, or if the session had already ended, the store goes to 'unauthorized'. */
@@ -185,6 +196,9 @@ export interface Store extends Commands {
 
 export const filesHref = (host?: string, path = ''): string =>
   `#/files${host ? `/${encodeURIComponent(host)}${path ? `/${encodeURIComponent(path)}` : ''}` : ''}`;
+
+// Devices (P19). server/src/signin-client.js goes here after a sign-in from the setup page's link.
+export const DEVICES_HREF = '#/devices';
 
 export const paneHref = (id: PaneId): string => `#/p/${encodeURIComponent(id)}`;
 

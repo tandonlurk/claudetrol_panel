@@ -25,7 +25,8 @@
 
 /* While the banner shows, it owns the top safe-area inset. */
 .view-root[data-banner] .dash-head { padding-top: 12px; }
-.view-root[data-banner] .fl-head { padding-top: 6px; }
+.view-root[data-banner] .fl-head,
+.view-root[data-banner] .dv-head { padding-top: 6px; }
 .view-root[data-banner] .focus-top { padding-top: 0; }
 
 /* An incoming request (P16) must stay tappable: toasts go below it instead of over its buttons. */

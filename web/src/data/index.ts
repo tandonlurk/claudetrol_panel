@@ -2,7 +2,7 @@
 import { useSyncExternalStore } from 'react';
 import type { HostInfo, PaneId, PaneInfo } from '@claudetrol/shared';
 import type {
-  AckEntry, CommandType, Commands, ConnState, FilesState, PaneHistory, PaneScreen, Store, StoreState,
+  AckEntry, CommandType, Commands, ConnState, DevicesState, FilesState, PaneHistory, PaneScreen, Store, StoreState,
 } from '../contracts';
 import { createStore } from './store';
 import type { Transport } from './transport';
@@ -46,6 +46,9 @@ export const usePanes = (): PaneInfo[] => useStore((s) => s.panes);
 export const useHosts = (): HostInfo[] => useStore((s) => s.hosts);
 
 export const useFiles = (): FilesState => useStore((s) => s.files);
+
+/** P19. Only DevicesView asks for the list, so it's absent until that view has been open. */
+export const useDevices = (): DevicesState => useStore((s) => s.devices);
 
 export const usePane = (id: PaneId | undefined): PaneInfo | undefined =>
   useStore((s) => (id === undefined ? undefined : s.panes.find((p) => p.id === id)));

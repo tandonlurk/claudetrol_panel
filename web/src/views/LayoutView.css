@@ -60,18 +60,13 @@
   margin-left: auto;
 }
 .lv-gear { min-width: 44px; padding: 0 12px; }
-.lv-btn--danger {
-  border-color: var(--err);
-  background: color-mix(in srgb, var(--err) 20%, var(--bg-elev));
-  color: var(--text);
-}
 
 /* The header's counts: orange for needs-input here, and a quiet zero. */
 .lv-head .count[data-tone='needs'] { --tone: #ff9f2e; }
 .lv-head .count[data-zero] { --tone: var(--text-faint); }
 
-/* Settings and the sign-out confirm drop down from the header's right edge. */
-.lv-menu, .lv-pop {
+/* Settings drop down from the header's right edge. */
+.lv-menu {
   position: absolute;
   right: calc(var(--pr) + 12px);
   top: 100%;
@@ -88,9 +83,6 @@
   box-shadow: 0 10px 30px rgb(0 0 0 / 0.5);
 }
 .lv-menu .lv-btn { width: 100%; justify-content: flex-start; }
-.lv-pop p { margin: 0; font-size: 13px; line-height: 1.35; color: var(--text-dim); }
-.lv-pop--err { color: var(--err); }
-.lv-pop-row { display: flex; gap: 8px; justify-content: flex-end; }
 
 /* 34px to look at, 44px to hit. */
 .lv-btn {

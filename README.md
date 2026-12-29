@@ -23,7 +23,7 @@ Claudetrol mirrors every pane of your tmux server to a mobile web app. You can s
 - **A mode switch**: Default, Accept edits, Plan and Auto.
 - **A reply box** for typing or dictating, with any phone keyboard. Sending several lines to a shell asks first, since a shell may run each line as it arrives.
 - **A layout view** that draws the tmux window's real pane arrangement as colored squares. You can give each pane its own symbol and border style.
-- **Party mode**, on by default in the layout view, which is also the default view (the gear at the top right switches them off; it also holds Radio, Style and Edit, and Sign out sits beside it). The header shows working, idle, needs-input and error counts. Opening a square shows just that pane, with arrows to step through the others; **Side-by-side panes** in the gear menu brings back the multi-pane grid on big screens: every pane becomes an animated meme square. Working panes swirl and change color. A pane that finishes flashes green with air horns until you tap it, and one that needs you flashes yellow. Tap **Arm horns** once per page load to get sound.
+- **Party mode**, on by default in the layout view, which is also the default view (the gear at the top right switches them off; it also holds Radio, Style and Edit). The header shows working, idle, needs-input and error counts. Opening a square shows just that pane, with arrows to step through the others; **Side-by-side panes** in the gear menu brings back the multi-pane grid on big screens: every pane becomes an animated meme square. Working panes swirl and change color. A pane that finishes flashes green with air horns until you tap it, and one that needs you flashes yellow. Tap **Arm horns** once per page load to get sound.
 - **Attention signals** when a pane starts waiting: a screen flash, a count in the page title, and vibration and an app badge where the browser supports them.
 
 ## How it works
@@ -48,15 +48,17 @@ git clone https://github.com/tandonlurk/claudetrol_panel.git
 cd claudetrol_panel
 npm run panel
 ```
-That installs the packages, builds the app, starts the server and opens a tunnel. Once the tunnel is up, the terminal shows a QR code. Scan it with your phone's camera, then tap **Sign in** on the page that opens. Each sign-in link works once, within 10 minutes. To print a fresh one, run `kill -USR1 <pid>` with the pid the server printed.
+That installs the packages, builds the app, starts the server, opens a tunnel and opens a setup page in your browser. Scan the QR code on that page with your phone's camera, then tap **Sign in**. The terminal shows a QR code too.
 
 The panel shows what runs in tmux. If nothing does yet, run `tmux new -s work` in another terminal and start `claude` in it.
 
 Use the same command from then on, also after a `git pull`: it reinstalls packages only when they changed. Stop it with Ctrl-C.
 
-The tunnel's address changes every time the server restarts, so scan a new code after each restart. If `cloudflared` exits, Claudetrol restarts it and prints a new link and QR code in the Mac's terminal. That is a new address too, so your phone can't reconnect until you've seen it.
+**More devices:** tap the devices button at the top of the panel, on the Mac or on any device that's signed in. The Devices screen shows a QR code for the next phone or tablet, lists everything that is signed in, and signs any of it out. Each code works once and is replaced by itself. With no signed-in device at hand, `kill -USR1 <pid>` (the server prints its pid) prints a fresh code in the Mac's terminal.
 
-**On this Mac only:** `npm run panel -- --local` serves the app on `http://127.0.0.1:7777` without a tunnel and prints a local sign-in link.
+The tunnel's address changes every time the server restarts, so scan a new code after each restart. If `cloudflared` exits, Claudetrol restarts it. That is a new address too: the setup page on the Mac shows the new code by itself.
+
+**On this Mac only:** `npm run panel -- --local` serves the app on `http://127.0.0.1:7777` without a tunnel.
 
 **Just looking:** after `npm install`, run `npm run dev:web` and open `http://localhost:5173/?mock=1`. That's the demo from the screenshots, with simulated panes and no tmux or server.
 
@@ -64,6 +66,8 @@ The tunnel's address changes every time the server restarts, so scan a new code 
 | Flag | What it does |
 |---|---|
 | `--local` | No tunnel: this Mac only (`npm run panel` only) |
+| `--no-open` | Don't open the setup page (`npm run panel` only) |
+| `--open` | Open the setup page in this Mac's browser (`npm run panel` does this by default) |
 | `--tunnel` | Start a Cloudflare quick tunnel and print a QR code (`npm run panel` does this by default) |
 | `--local-link` | With `--tunnel`, also print a sign-in link for this Mac |
 | `--port <n>` | Port to listen on (default 7777) |
@@ -142,7 +146,7 @@ Signing in gives the phone the power to type into your terminals, which amounts 
 - The tunnel URL is random, but treat it as public. Everything except the static app needs a session. Sessions come from a one-time sign-in code (the QR code, then a tap on **Sign in**, so a link preview can't use it up) or the access token in `~/.config/claudetrol/token`. A sign-in on this Mac also needs a key kept by the browser, because its cookie alone reaches every local port.
 - Wrong codes, tokens and cookies are rate limited: 10 failures a minute per IP.
 - Cookies are HttpOnly and SameSite=Lax. WebSocket upgrades must come from the same origin. Requests for unknown hosts are refused, and every response carries a strict Content Security Policy.
-- Sign out from the app: at the top right in the layout view, in the footer otherwise. `--rotate-token` signs out every device.
+- The Devices screen lists everything that is signed in. Removing a device there cuts it off at once. `--rotate-token` signs out every device.
 - Control characters are stripped from typed text, and terminal hyperlinks are shown as plain text.
 
 The design went through a security review, in [`docs/SECURITY-REVIEW.md`](docs/SECURITY-REVIEW.md). Known limitations and how to report a vulnerability are in [`SECURITY.md`](SECURITY.md).

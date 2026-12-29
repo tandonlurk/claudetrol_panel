@@ -3,11 +3,13 @@ import type { PaneId } from '@claudetrol/shared';
 
 export type Route = { view: 'dashboard' } | { view: 'pane'; id: PaneId }
   /** P16. `host` undefined: the server's own Mac. `path` is home-relative. */
-  | { view: 'files'; host?: string; path: string };
+  | { view: 'files'; host?: string; path: string }
+  /** P19. */
+  | { view: 'devices' };
 
 const DASHBOARD: Route = { view: 'dashboard' };
 
-/** '' or '#/' → dashboard; '#/p/<encodeURIComponent(id)>' → pane; '#/files[/<host>[/<path>]]' → files (both encoded). Anything else → dashboard. */
+/** '' or '#/' → dashboard; '#/p/<encodeURIComponent(id)>' → pane; '#/files[/<host>[/<path>]]' → files (both encoded); '#/devices' → devices. Anything else → dashboard. */
 export function parseRoute(hash: string): Route {
   const m = /^#\/p\/([^/?#]+)\/?$/.exec(hash);
   if (m) {
@@ -27,5 +29,6 @@ export function parseRoute(hash: string): Route {
       return { view: 'files', path: '' };
     }
   }
+  if (/^#\/devices\/?$/.test(hash)) return { view: 'devices' };
   return DASHBOARD;
 }

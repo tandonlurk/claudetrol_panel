@@ -14,9 +14,10 @@ const DEFAULT_PORT = 7777; // DEFAULT_PORT in shared/src/protocol.ts, which need
 
 const USAGE = `Usage: npm run panel [-- options]
 
-Sets up whatever is missing, starts Claudetrol and prints a QR code for your phone.
+Sets up whatever is missing, starts Claudetrol and opens a page with a QR code for your phone.
 
-  --local           This Mac only: no tunnel, prints a sign-in link instead of a QR code
+  --local           This Mac only: no tunnel
+  --no-open         Don't open the page; the terminal shows the QR code too
   -h, --help        Show this help
 
 Other options go to the server: --port <n>, --socket <name>, --local-link, --host <addr>, --rotate-token.
@@ -145,7 +146,9 @@ async function main() {
   checkNode();
   if (process.platform === 'win32') fail('needs tmux, which Windows lacks. Run it inside WSL.');
   const local = argv.includes('--local');
-  const args = argv.filter((a) => a !== '--local' && a !== '--tunnel');
+  // Nobody would see the page over ssh, or when a script runs this.
+  const open = !argv.includes('--no-open') && process.stdout.isTTY && !process.env.SSH_CONNECTION;
+  const args = argv.filter((a) => !['--local', '--tunnel', '--no-open', '--open'].includes(a));
   await checkPort(Number(option(args, '--port') ?? DEFAULT_PORT));
   const tunnel = await checkTools(local);
   checkSessions(option(args, '--socket'));
@@ -160,7 +163,7 @@ async function main() {
   step(tunnel ? 'Starting, then opening a tunnel for your phone (a few seconds)' : 'Starting');
   // In this process rather than a child, so Ctrl-C, SIGTERM and SIGUSR1 reach the server directly.
   const entry = join(ROOT, 'server', 'src', 'index.ts');
-  process.argv = [process.argv[0], entry, ...args, ...(tunnel ? ['--tunnel'] : [])];
+  process.argv = [process.argv[0], entry, ...args, ...(tunnel ? ['--tunnel'] : []), ...(open ? ['--open'] : [])];
   const { register } = await import('tsx/esm/api');
   register();
   await import(pathToFileURL(entry).href);

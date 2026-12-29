@@ -9,7 +9,7 @@ Requires Node 22.12+ and tmux 3.0+ (the pane list uses tmux's regex `s///` forma
 |---|---|
 | `shared/src/protocol.ts` | The WebSocket contract between `server/` and `web/`. A change needs both sides and a note in `docs/PROTOCOL.md`. |
 | `docs/PROTOCOL.md` | Protocol semantics the types can't express; append new sections at the end |
-| `server/` | tmux bridge, status parser, poller, HTTP/WS, auth, tunnel, actions, hook ingest; `peers.ts` + `composite.ts` merge other Macs' panes in (P15, `peers.json`) |
+| `server/` | tmux bridge, status parser, poller, HTTP/WS, auth, tunnel, actions, hook ingest; `peers.ts` + `composite.ts` merge other Macs' panes in (P15, `peers.json`); `devices.ts` lists what is signed in and makes links for more (P19) |
 | `server/src/files/` | File sharing (P16): `scope.ts` is the only gate to the disk, `localsend/` speaks LocalSend v2 with Node built-ins |
 | `hooks/`, `scripts/` | Claude Code hook script, the agents' `claudetrol-files.mjs`, and the scripts that install them; `panel.mjs` (`npm run panel`) must stay plain Node without packages, since it runs before any are installed |
 | `web/` | Vite + React + TS app (`ansi_up` for ANSI → HTML) |
@@ -30,7 +30,7 @@ The internal server interfaces are in `server/src/types.ts`, and the on-disk con
 
 ## Commands
 ```bash
-npm run panel                      # what users run: scripts/panel.mjs checks tools, runs `npm ci` if node_modules doesn't match the lockfile, builds, then becomes the server with --tunnel (`-- --local` for none)
+npm run panel                      # what users run: scripts/panel.mjs checks tools, runs `npm ci` if node_modules doesn't match the lockfile, builds, then becomes the server with --tunnel --open (`-- --local`, `-- --no-open` for neither)
 npm run dev:server                 # tsx watch server/src/index.ts  (add `-- --socket ct-test` for isolated)
 npm run dev:web                    # vite on :5173, proxying /ws /auth /api -> :7777 (CLAUDETROL_PORT=<port> for another server)
 npm run build                      # builds web/dist
@@ -44,7 +44,7 @@ npm run hooks:install              # opt-in: adds Claude hooks to ~/.claude/sett
 ```
 For a second Vite alongside the first: `CLAUDETROL_PORT=<port> npm run dev:web -- -- --port <p>` (strictPort is on). Both `--` are needed: `dev:web` runs a nested `npm run dev -w web`, so with only one, npm eats `--port` and Vite falls back to 5173.
 
-Sign-in links are `/auth?code=…`: each works once, for 10 minutes. `kill -USR1 <pid>` (the pid is printed) prints fresh ones; the server never reads its terminal, so `npm start &` is fine. With `--tunnel` the phone link and QR come once the tunnel is up, and the "Open on this Mac" link only with `--local-link`; without `--tunnel` that link is always printed. Scripts and tests can use `/auth?token=…` with the token from `<config dir>/token`. Opening a `?code=` link only shows a **Sign in** button; its POST redeems the code. `/auth?token=…` signs in at once, but on a loopback Host it redirects to `/#k=<key>`, and `/ws`, `/api/session` and `/api/logout` then need that key as well as the cookie: read it from `Location` (PROTOCOL.md P17).
+Sign-in links are `/auth?code=…`: each works once, for 10 minutes. `kill -USR1 <pid>` (the pid is printed) prints fresh ones; the server never reads its terminal, so `npm start &` is fine. With `--tunnel` the phone link and QR come once the tunnel is up, and the "Open on this Mac" link only with `--local-link`; without `--tunnel` that link is always printed. Scripts and tests can use `/auth?token=…` with the token from `<config dir>/token`. Opening a `?code=` link only shows a **Sign in** button; its POST redeems the code. On a loopback Host the page presses it by itself. `--open` starts the real browser: in a test, put a fake `open` first on PATH. `/auth?token=…` signs in at once, but on a loopback Host it redirects to `/#k=<key>`, and `/ws`, `/api/session` and `/api/logout` then need that key as well as the cookie: read it from `Location` (PROTOCOL.md P17).
 
 Cookies ignore ports, so signing in on this Mac (any loopback Host, including `localhost:5173`) exposes the cookie to every local port. Those sessions end after 1 hour idle or 12 hours; others after 7 days idle or 30 days. Without the key, that cookie opens only `/api/memes*`.
 
@@ -58,6 +58,7 @@ Everything lives in `~/.config/claudetrol/`, mode 0700:
 | `files.json`, `localsend.pem` | File sharing settings and trusted devices; this Mac's LocalSend certificate |
 | `claudetrol-files` | The installed read-only copy of `hooks/claudetrol-files.mjs` (`npm run files:install` after changing it) |
 | `runtime.json` | Port, pid and tunnel URL. Informational only; removed on shutdown. |
+| `open-<pid>.html` | Takes the browser to the setup page (`--open`); deleted after a minute |
 | `hook-<tmux server>.sock` | The server's hook listener |
 | `claudetrol-hook.sh` | The installed read-only copy of `hooks/claudetrol-hook.sh` |
 
@@ -76,6 +77,6 @@ npm start -- --socket ct-test      # note the printed http://127.0.0.1:7777/auth
 # frontend: open that link on :7777 (built) or on localhost:5173 (dev), at a 390x844 viewport
 tmux -L ct-test kill-server        # clean up
 ```
-Frontend-only work: `npm run dev:web`, then open `http://localhost:5173/?mock=1`. The in-browser mock implements the full protocol, so no server is needed. `?mock=1&signedOut=1` and `?mock=1&limited=1` open the signed-out and rate-limited screens, as do `__ctMock.unauthorized()` and `rateLimited()` in the console. `__ctMock.alert('%1', 'limit' | 'api_error' | 'interrupted')` turns a Claude pane red (P9), and `__ctMock.needsInput('%0')` turns one yellow. `__ctMock.truncateHistory(n)` makes history replies keep only the newest `n` lines, marked truncated (`false` to undo). `?mock=1&six=1` gives a 3×2 layout, where `%2` and `%3` pose as codex and agy (`__ctMock.busy('%2', true)`). `?mock=1&five=1` is that layout with its last pane closed: the layout view keeps the 3×2 grid and puts Clawd in the empty cell. The mock, these URLs and the `window.__ctMock` / `__ctStore` helpers exist only on the dev server: the production build drops them.
+Frontend-only work: `npm run dev:web`, then open `http://localhost:5173/?mock=1`. The in-browser mock implements the full protocol, so no server is needed. `?mock=1&signedOut=1` and `?mock=1&limited=1` open the signed-out and rate-limited screens, as do `__ctMock.unauthorized()` and `rateLimited()` in the console. `__ctMock.alert('%1', 'limit' | 'api_error' | 'interrupted')` turns a Claude pane red (P9), and `__ctMock.needsInput('%0')` turns one yellow. `__ctMock.truncateHistory(n)` makes history replies keep only the newest `n` lines, marked truncated (`false` to undo). `?mock=1&six=1` gives a 3×2 layout, where `%2` and `%3` pose as codex and agy (`__ctMock.busy('%2', true)`). `?mock=1&five=1` is that layout with its last pane closed: the layout view keeps the 3×2 grid and puts Clawd in the empty cell. For the Devices screen (`#/devices`): `&alone=1` (first run), `&nopanes=1`, `&tunnel=starting|retrying|off`, `__ctMock.join('iPad', 'tablet')`, `tunnel(state)` and `codeExpiry(ms)`. The mock, these URLs and the `window.__ctMock` / `__ctStore` helpers exist only on the dev server: the production build drops them.
 
 Real-phone end-to-end test (the user does this): `npm run build && npm run tunnel`, then scan the QR code.

@@ -29,15 +29,17 @@
 - [ ] Layout view: tap a square. Give a pane a symbol; it also shows in the pane view.
 - [ ] Zoom a tmux window (`Ctrl-b z`): the layout view shows a grid without overlaps.
 - [ ] Lock the phone for 5 minutes, unlock: it reconnects.
-- [ ] Sign out. Does it work, or show "Couldn't sign out: Server answered HTTP 403"?
-- [ ] Sign in again: at the Mac, `kill -USR1 <pid>`, scan the new code and tap **Sign in**.
+- [ ] Devices (top right): the phone is listed as an iPhone under "This device", and the Mac under "Also signed in".
+- [ ] Sign out there. Does it work, or show "That didn't work: Server answered HTTP 403"?
+- [ ] Sign in again: scan the code on the Mac's setup page (`npm run panel` opens it) and tap **Sign in**. The page says "✓ iPhone connected" and shows a new code.
 
 ## iPad
-- [ ] `kill -USR1 <pid>`, open the new link and tap **Sign in** (each works once, for 10 minutes).
+- [ ] On the phone: Devices → **Connect a phone or tablet**. Scan that code with the iPad and tap **Sign in**. It is listed as an iPad, not a Mac.
+- [ ] Remove the iPad from the phone: it shows "Signed out" at once. Sign it in again.
 - [ ] Portrait and landscape: the pane view shows more than one pane when there's room.
 
 ## Recovery
-- [ ] At the Mac, `pkill -f 'cloudflared tunnel'` (this stops every cloudflared tunnel on the Mac). The server should restart it and print a new QR code.
+- [ ] At the Mac, `pkill -f 'cloudflared tunnel'` (this stops every cloudflared tunnel on the Mac). The server should restart it and print a new QR code. The setup page says that it's trying again, then shows the new code by itself.
 - [ ] Don't send `^C` to the server's own pane from the phone: it stops the server.
 
 ## File sharing
@@ -90,7 +92,8 @@ Keep the panel open on the Mac or an iPad for the first few, so LocalSend can st
 - [ ] `npm run files -- limit 1`, send something over 1 GB to that Mac: refused before it starts. Then `limit 20` (or your old value).
 
 ### Last
-- [ ] In a Safari tab, **Sign out** (top right in the layout view, the footer in the cards view). Note whether it works or shows "Couldn't sign out: Server answered HTTP 403", and add the result to `AGENTS.md`.
+- [ ] In a Safari tab, **Devices → Sign out**. Note whether it works or shows "That didn't work: Server answered HTTP 403", and add the result to `AGENTS.md`.
+- [ ] Does the tunnel keep its address when the Mac sleeps for 10 minutes, and when it changes Wi-Fi? Note both.
 
 ## Still undecided
 - A usage-limit dialog shows as yellow "needs input". Should the label name the limit?
