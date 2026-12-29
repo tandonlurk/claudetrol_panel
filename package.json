@@ -18,6 +18,7 @@
     "node": ">=22.12"
   },
   "scripts": {
+    "panel": "node scripts/panel.mjs",
     "dev:server": "tsx watch server/src/index.ts",
     "dev:web": "npm run dev -w web",
     "build": "npm run build -w web",

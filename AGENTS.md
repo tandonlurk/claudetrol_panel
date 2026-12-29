@@ -11,7 +11,7 @@ Requires Node 22.12+ and tmux 3.0+ (the pane list uses tmux's regex `s///` forma
 | `docs/PROTOCOL.md` | Protocol semantics the types can't express; append new sections at the end |
 | `server/` | tmux bridge, status parser, poller, HTTP/WS, auth, tunnel, actions, hook ingest; `peers.ts` + `composite.ts` merge other Macs' panes in (P15, `peers.json`) |
 | `server/src/files/` | File sharing (P16): `scope.ts` is the only gate to the disk, `localsend/` speaks LocalSend v2 with Node built-ins |
-| `hooks/`, `scripts/` | Claude Code hook script, the agents' `claudetrol-files.mjs`, and the scripts that install them |
+| `hooks/`, `scripts/` | Claude Code hook script, the agents' `claudetrol-files.mjs`, and the scripts that install them; `panel.mjs` (`npm run panel`) must stay plain Node without packages, since it runs before any are installed |
 | `web/` | Vite + React + TS app (`ansi_up` for ANSI → HTML) |
 
 When several agents work in this checkout at once, each one edits only the files its task names.
@@ -20,7 +20,7 @@ The internal server interfaces are in `server/src/types.ts`, and the on-disk con
 
 ## Rules
 - **Never send input to the user's real tmux server in automated tests or verification.** The real server is the default socket, and one of its panes is a live Claude session. Typing into it corrupts that session. Always use an isolated tmux server: `tmux -L ct-test …`, with `--socket ct-test` on the Claudetrol server. Read-only `list-panes` and `capture-pane` on the real server are fine.
-- **Dependencies are already installed. Do not run `npm install`.** Agents working here in parallel share one `node_modules` and lockfile, and installs running at the same time corrupt them. If you truly need a package, stop and ask the user.
+- **Dependencies are already installed. Do not run `npm install`.** Agents working here in parallel share one `node_modules` and lockfile, and installs running at the same time corrupt them. If you truly need a package, stop and ask the user. `npm run panel` can install too, so use `npm start` here, and test `panel` in a fresh clone.
 - Don't commit unless the user asks.
 - `media-dropbox/` (gitignored) is where the user drops images, sounds and notes for you to implement: look there when they say "check the dropbox". `memes/` is different: it holds files the app serves.
 - Stylesheets are global: give each component its own class prefix and grep for it first (`.pt` is the pane terminal; party art is `.pty`). Check new UI in a browser, since tests run without a DOM.
@@ -30,6 +30,7 @@ The internal server interfaces are in `server/src/types.ts`, and the on-disk con
 
 ## Commands
 ```bash
+npm run panel                      # what users run: scripts/panel.mjs checks tools, runs `npm ci` if node_modules doesn't match the lockfile, builds, then becomes the server with --tunnel (`-- --local` for none)
 npm run dev:server                 # tsx watch server/src/index.ts  (add `-- --socket ct-test` for isolated)
 npm run dev:web                    # vite on :5173, proxying /ws /auth /api -> :7777 (CLAUDETROL_PORT=<port> for another server)
 npm run build                      # builds web/dist
