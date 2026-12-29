@@ -125,6 +125,7 @@ export function createAuth(opts: AuthOptions): Auth {
     publicId: string; signedInAt: number; device: DeviceLabel;
     /** The browser has signed in again since: the id of that session. */
     replacedBy?: string;
+    link?: string;
   }
   const sessions = new Map<string, Session>(); // id = digest(cookie value) -> session
   const endListeners = new Set<(id: string) => void>();
@@ -218,7 +219,9 @@ export function createAuth(opts: AuthOptions): Auth {
       host: normHost(host), lastSeen: t, idleMs: loopback ? loopbackIdleMs : sessionIdleMs, expiresAt: t + maxAgeMs,
       ...(key !== undefined ? { key: digest(key) } : {}),
       publicId: randomBytes(9).toString('base64url'), signedInAt: t, device: opts.device ?? UNKNOWN_DEVICE,
+      ...(opts.link !== undefined ? { link: opts.link } : {}),
     });
+    if (opts.link !== undefined) for (const [id, s] of [...sessions]) if (s.link === opts.link && id !== newId) endSession(id);
     for (const id of old) {
       sessions.get(id)!.replacedBy = newId;
       setTimeout(() => endSession(id), REPLACED_GRACE_MS).unref();
@@ -310,7 +313,7 @@ export function createAuth(opts: AuthOptions): Auth {
       return [...sessions.keys()].flatMap((id) => {
         const s = liveSession(id);
         if (!s || s.replacedBy !== undefined) return [];
-        return [{ id, publicId: s.publicId, signedInAt: s.signedInAt, lastSeen: s.lastSeen, ...s.device }];
+        return [{ id, publicId: s.publicId, signedInAt: s.signedInAt, lastSeen: s.lastSeen, ...s.device, ...(s.link !== undefined ? { link: s.link } : {}) }];
       }).sort((a, b) => b.signedInAt - a.signedInAt);
     },
 

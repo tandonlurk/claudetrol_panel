@@ -8,7 +8,16 @@ import { createFilesService, type FilesService, type RemoteHost } from './servic
 
 export const INBOX_NAME = 'claudetrol-inbox';
 
-export async function startFiles(opts: { name: string; peers: PeerLink[]; log?: (m: string) => void }): Promise<{ service: FilesService; port: number; inbox: string }> {
+export interface Files {
+  service: FilesService;
+  port: number;
+  inbox: string;
+  /** Before the link starts, or later: files from and to that Mac (P20). Replaces one of that name. */
+  addPeer(peer: PeerLink): void;
+  removePeer(name: string): void;
+}
+
+export async function startFiles(opts: { name: string; peers: PeerLink[]; log?: (m: string) => void }): Promise<Files> {
   const scope = createScope();
   let service: FilesService | undefined;
   const local = createLocalHost({
@@ -19,15 +28,30 @@ export async function startFiles(opts: { name: string; peers: PeerLink[]; log?: 
     ...(process.env.CLAUDETROL_FILES_BIND ? { bindHost: process.env.CLAUDETROL_FILES_BIND } : {}),
   });
   await local.start();
-  service = createFilesService(local);
-  for (const peer of opts.peers) {
-    service.addRemote(peerHost(peer));
-    peer.on('status', () => service!.touched());
-    peer.on('transfers', () => service!.touched());
-    // Over a shared connection the peer asks us; the answer goes back the same way.
-    peer.serveFiles(opts.name, (req: HostRequest) => service!.handleHost(req, true));
+  const running = service = createFilesService(local);
+  const peers = new Map<string, { peer: PeerLink; host: RemoteHost }>();
+  const touched = (): void => running.touched();
+
+  function removePeer(name: string): void {
+    const p = peers.get(name);
+    if (!p) return;
+    peers.delete(name);
+    p.peer.off('status', touched);
+    p.peer.off('transfers', touched);
+    running.removeRemote(p.host);
   }
-  return { service, port: local.port(), inbox: local.inbox.dir };
+  function addPeer(peer: PeerLink): void {
+    removePeer(peer.name);
+    const host = peerHost(peer);
+    peers.set(peer.name, { peer, host });
+    running.addRemote(host);
+    peer.on('status', touched);
+    peer.on('transfers', touched);
+    // Over a shared connection the peer asks us; the answer goes back the same way.
+    peer.serveFiles(opts.name, (req: HostRequest) => running.handleHost(req, true));
+  }
+  for (const peer of opts.peers) addPeer(peer);
+  return { service, port: local.port(), inbox: local.inbox.dir, addPeer, removePeer };
 }
 
 function peerHost(peer: PeerLink): RemoteHost {

@@ -479,13 +479,13 @@ export function attachWebSocket(server: Server, deps: ServerDeps, opts: WebSocke
   }
 
   // ----- devices (P19) -----
-  function handleDevices(c: Client, id: string, req: DevicesRequest | undefined): void {
+  async function handleDevices(c: Client, id: string, req: DevicesRequest | undefined): Promise<void> {
     const reply = (r: Omit<DevicesReplyMsg, 't' | 'id'>): void => send(c, { t: 'devicesReply', id, ...r });
     if (!devices || !req) return reply({ ok: false, error: devices ? 'invalid request' : 'not available on this server' });
     if (req.op === 'list') c.watchesDevices = true;
     let result: unknown;
     try {
-      result = devices.handle(c, req);
+      result = await devices.handle(c, req);
     } catch (err) {
       return reply({ ok: false, error: errorMessage(err) });
     }
@@ -569,7 +569,7 @@ export function attachWebSocket(server: Server, deps: ServerDeps, opts: WebSocke
     const msg = parsed.msg;
     if (msg.t === 'ping') return send(c, { t: 'pong' });
     if (msg.t === 'files') return void handleFiles(c, msg.id, msg.req);
-    if (msg.t === 'devices') return handleDevices(c, msg.id, msg.req);
+    if (msg.t === 'devices') return void handleDevices(c, msg.id, msg.req);
     if (msg.t === 'filesOffer') return acceptOffer(c, msg.name);
     if (msg.t === 'filesResult') return onResult(c, msg);
     if (msg.t === 'subscribe') {

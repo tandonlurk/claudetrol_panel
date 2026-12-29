@@ -1,5 +1,6 @@
+import { execFileSync } from 'node:child_process';
 import { EventEmitter, once } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -7,14 +8,24 @@ import { join } from 'node:path';
 import type { PaneInfo } from '@claudetrol/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WebSocketServer, type WebSocket } from 'ws';
+import { createAuth } from '../src/auth';
 import { createCompositeActions, createCompositeStore, splitPaneId } from '../src/composite';
-import { normalizePeerUrl, readPeers, removePeer, savePeer } from '../src/config';
+import { moveLink, normalizePeerUrl, readPeers, removeHub, removePeer, saveFilesConfig, saveHub, savePeer } from '../src/config';
 import { createFilesService } from '../src/files/service';
 import type { LocalHost } from '../src/files/host';
+import { startFiles } from '../src/files';
+import { createHostPolicy } from '../src/hosts';
+import { createServer } from '../src/http';
+import { CLOCK_ERROR } from '../src/link/messages';
 import { cleanPeerPanes, createPeerLink, type PeerLink } from '../src/peers';
 import { MAX_SCREEN_BYTES } from '../src/poller';
 import type { Actions, PaneStore, ScreenSnapshot } from '../src/types';
 import { parseClientMessage } from '../src/ws';
+
+// startFiles would announce a test device to the real network.
+vi.mock('../src/files/localsend/discovery', () => ({
+  createDiscovery: () => ({ start: async () => {}, announce() {}, seen() {}, devices: () => [], stop() {} }),
+}));
 
 const TOKEN = 'cd'.repeat(32);
 
@@ -113,6 +124,60 @@ describe('composite store', () => {
   });
 });
 
+describe('adding and removing a Mac while running (P20)', () => {
+  it('has no hosts list until there is a second Mac, nor after the last one goes', () => {
+    const store = createCompositeStore({ local: fakeStore([pane('%0')]), localName: 'studio', peers: [] });
+    expect(store.getHosts()).toBeUndefined();
+    store.addPeer(fakePeer('air', []));
+    expect(store.getHosts()).toHaveLength(2);
+    store.removePeer('air');
+    expect(store.getHosts()).toBeUndefined();
+  });
+
+  it('starts a peer added while running, and gives it what the phones already look at', async () => {
+    const store = createCompositeStore({ local: fakeStore([]), localName: 'studio', peers: [] });
+    const lists: PaneInfo[][] = [];
+    store.on('panes', (p) => lists.push(p));
+    const early = fakePeer('early', []);
+    store.addPeer(early);
+    expect(early.calls).not.toContainEqual(['start']);
+    await store.start();
+    expect(early.calls).toContainEqual(['start']);
+    store.setInterest('a', ['air:%1'], []);
+    const air = fakePeer('air', [pane('%1')]);
+    store.addPeer(air);
+    expect(air.calls).toEqual([['interest', ['%1'], []], ['start']]);
+    expect(lists.at(-1)!.map((p) => p.id)).toEqual(['air:%1']);
+    expect(store.peer('air')).toBe(air);
+  });
+
+  it('stops a removed peer, pushes the shorter list, and hears nothing from it again', () => {
+    const air = fakePeer('air', [pane('%1')]);
+    const stop = vi.spyOn(air, 'stop');
+    const store = createCompositeStore({ local: fakeStore([pane('%0')]), localName: 'studio', peers: [air] });
+    const lists: PaneInfo[][] = [];
+    store.on('panes', (p) => lists.push(p));
+    store.removePeer('nobody');
+    expect(lists).toHaveLength(0);
+    store.removePeer('air');
+    expect(stop).toHaveBeenCalledOnce();
+    expect(lists.map((l) => l.map((p) => p.id))).toEqual([['%0']]);
+    expect(store.hasPane('air:%1')).toBe(false);
+    air.emit('panes');
+    air.emit('status');
+    expect(lists).toHaveLength(1);
+    expect(air.eventNames()).toEqual([]);
+  });
+
+  it('replaces a peer of the same name', () => {
+    const old = fakePeer('air', []);
+    const store = createCompositeStore({ local: fakeStore([]), localName: 'studio', peers: [old] });
+    store.addPeer(fakePeer('air', [pane('%2')]));
+    expect(old.eventNames()).toEqual([]);
+    expect(store.getPanes().map((p) => p.id)).toEqual(['air:%2']);
+  });
+});
+
 describe('composite actions', () => {
   it('sends a peer pane to its peer with the peer\'s own id, and a local pane to this Mac', async () => {
     const air = fakePeer('air', [pane('%1')]);
@@ -120,7 +185,7 @@ describe('composite actions', () => {
       input: vi.fn(async () => {}), keys: vi.fn(async () => {}),
       setMode: vi.fn(), history: vi.fn(async () => ({ lines: [] })),
     } as unknown as Actions;
-    const actions = createCompositeActions(local, [air]);
+    const actions = createCompositeActions(local, (name) => (name === 'air' ? air : undefined));
     await actions.input('air:%1', 'ls', true);
     await actions.keys('%0', ['Enter']);
     expect(air.calls).toContainEqual(['input', '%1', 'ls', true]);
@@ -162,6 +227,50 @@ describe('peers.json', () => {
     expect(removePeer('air')).toBe(false);
   });
 
+  it('keeps linked Macs, hubs and token peers apart, whichever of them changes (P20)', () => {
+    const link = (n: string) => ({ id: n.repeat(32), key: n.repeat(64) });
+    const air = { name: 'air', url: 'https://a.trycloudflare.com', ...link('a'), at: 5, share: true };
+    const mini = { name: 'mini', url: 'http://10.0.0.5:7777', token: TOKEN };
+    const hub = { ...link('b'), name: 'Studio', url: 'https://b.trycloudflare.com', at: 7 };
+    writeFileSync(join(dir, 'peers.json'), JSON.stringify({ name: 'me', peers: [] }));
+    savePeer(air);
+    saveHub(hub);
+    savePeer(mini);
+    expect(readPeers()).toEqual({ file: { name: 'me', peers: [air, mini], hubs: [hub] }, problems: [] });
+
+    expect(moveLink(air.id, 'https://a2.trycloudflare.com', 5)).toBe(false); // not newer
+    expect(moveLink(air.id, 'https://a2.trycloudflare.com', 6)).toBe('peer');
+    expect(moveLink(hub.id, 'https://b2.trycloudflare.com', 8)).toBe('hub');
+    expect(moveLink('c'.repeat(32), 'https://c.trycloudflare.com', 9)).toBe(false);
+    const moved = { ...air, url: 'https://a2.trycloudflare.com', at: 6 };
+    expect(readPeers().file.peers).toContainEqual(moved);
+
+    expect(removeHub(hub.id)).toBe(true);
+    expect(removeHub(hub.id)).toBe(false);
+    saveHub(hub);
+    expect(removePeer('mini')).toBe(true);
+    expect(readPeers().file).toEqual({ name: 'me', peers: [moved], hubs: [hub] });
+    expect(statSync(join(dir, 'peers.json')).mode & 0o077).toBe(0);
+  });
+
+  it('npm run peer handles a Mac that was added in the app, and leaves the hubs alone', () => {
+    const cli = (...a: string[]): string => execFileSync(process.execPath, ['--import', 'tsx', '../scripts/peer.ts', ...a], { encoding: 'utf8' });
+    const air = { name: 'air', url: 'https://a.trycloudflare.com', id: 'a'.repeat(32), key: 'a'.repeat(64), at: 5 };
+    const hub = { id: 'b'.repeat(32), key: 'b'.repeat(64), name: 'Studio' };
+    savePeer(air);
+    saveHub(hub);
+    cli('share', 'air', 'on');
+    expect(readPeers().file).toEqual({ peers: [{ ...air, share: true }], hubs: [hub] });
+    const listed = cli('list');
+    expect(listed).toContain('added in the app');
+    expect(listed).not.toContain(air.key);
+    cli('add', 'air', 'http://10.0.0.5:7777', TOKEN);
+    expect(readPeers().file).toEqual({ peers: [{ name: 'air', url: 'http://10.0.0.5:7777', token: TOKEN, share: true }], hubs: [hub] });
+    savePeer(air);
+    expect(cli('remove', 'air')).toContain('remove it there too');
+    expect(readPeers().file).toEqual({ peers: [], hubs: [hub] });
+  });
+
   it('skips bad entries and says why', () => {
     savePeer({ name: 'ok', url: 'http://a:1', token: TOKEN });
     const file = join(dir, 'peers.json');
@@ -181,6 +290,173 @@ describe('peers.json', () => {
   });
 });
 
+
+describe('files of a Mac added while running (P20)', () => {
+  it('adds and removes it without leaving a listener', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'ct-pf-'));
+    const env = { CLAUDETROL_CONFIG_DIR: join(root, 'c'), CLAUDETROL_FILES_ROOT: join(root, 'home'), CLAUDETROL_FILES_BIND: '127.0.0.1' };
+    mkdirSync(env.CLAUDETROL_FILES_ROOT);
+    for (const [k, v] of Object.entries(env)) vi.stubEnv(k, v);
+    saveFilesConfig({ enabled: true, port: 0 });
+    const files = await startFiles({ name: 'studio', peers: [], log: () => {} });
+    try {
+      const names = async () => ((await files.service.handle({ op: 'devices' })) as { name: string }[]).map((d) => d.name);
+      const make = () => Object.assign(fakePeer('air', []), { hasFiles: () => true, transfers: () => undefined, serveFiles: vi.fn() });
+      const air = make();
+      files.addPeer(air);
+      expect(air.serveFiles).toHaveBeenCalledOnce();
+      expect(await names()).toEqual(['studio', 'air']);
+      const again = make();
+      files.addPeer(again);
+      expect(air.eventNames()).toEqual([]);
+      expect(await names()).toEqual(['studio', 'air']);
+      files.removePeer('air');
+      files.removePeer('air');
+      expect(again.eventNames()).toEqual([]);
+      expect(await names()).toEqual(['studio']);
+    } finally {
+      await files.service.stop();
+      vi.unstubAllEnvs();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('two servers that list each other', () => {
+  /** A real server over a fake tmux, and its link to the other one. */
+  async function mac(name: string, token: string, other: () => { name: string; url: string; token: string }) {
+    let panes = [pane('%1')];
+    const local = fakeStore([]);
+    Object.assign(local, { getPanes: () => panes });
+    const link = createPeerLink({ config: other, log: () => {} });
+    const store = createCompositeStore({ local, localName: name, peers: [link] });
+    const files = createFilesService({ name, requests: () => [], discovery: { announce() {}, devices: () => [] }, stop: async () => {} } as unknown as LocalHost);
+    link.on('transfers', () => files.touched());
+    let sent = 0;
+    for (const e of [store, link, files]) for (const n of ['panes', 'transfers']) e.on(n, () => { sent++; });
+    const server = createServer({
+      store, files, auth: createAuth({ token }), hosts: createHostPolicy({ bindHost: '127.0.0.1' }), actions: {} as Actions,
+      hookSecret: 'x', serverVersion: '1', parseHookRequest: () => ({ ok: false, status: 400, error: 'no' }), staticDir: '/nowhere', memesDir: '/nowhere',
+    });
+    const port = await server.listen(0, '127.0.0.1');
+    return {
+      link, store, server, url: `http://127.0.0.1:${port}`, sent: () => sent,
+      change(title: string) { panes = [{ ...pane('%1'), title }]; local.emit('panes', panes); },
+    };
+  }
+
+  it('pass a change on once, then go quiet', async () => {
+    const macs: Record<string, Awaited<ReturnType<typeof mac>>> = {};
+    macs.a = await mac('a', 'aa'.repeat(32), () => ({ name: 'b', url: macs.b?.url ?? 'http://127.0.0.1:1', token: 'bb'.repeat(32) }));
+    macs.b = await mac('b', 'bb'.repeat(32), () => ({ name: 'a', url: macs.a?.url ?? 'http://127.0.0.1:1', token: 'aa'.repeat(32) }));
+    const { a, b } = macs as { a: typeof macs.a; b: typeof macs.b };
+    try {
+      await a.store.start();
+      await b.store.start();
+      await vi.waitFor(() => expect([a.link.status().status, b.link.status().status]).toEqual(['online', 'online']));
+      a.change('new title');
+      await vi.waitFor(() => expect(b.store.getPanes().find((p) => p.id === 'a:%1')?.title).toBe('new title'));
+      await new Promise((r) => setTimeout(r, 600)); // past the files service's timer (EMIT_MS)
+      const before = a.sent() + b.sent();
+      await new Promise((r) => setTimeout(r, 200));
+      expect(a.sent() + b.sent() - before).toBe(0);
+      expect(a.sent() + b.sent()).toBeLessThan(30);
+    } finally {
+      a.store.stop();
+      b.store.stop();
+      await Promise.all([a.server.close(), b.server.close()]);
+    }
+  });
+});
+
+describe('a Mac added in the app (P20)', () => {
+  const linked = { name: 'air', id: '1'.repeat(32), key: '2'.repeat(64) };
+  const stops: (() => void)[] = [];
+  afterEach(() => { for (const f of stops.splice(0)) f(); });
+
+  /** A peer that only does /ws, and counts the sign-ins its link made. */
+  async function linkTo(signIn: (n: number) => Promise<{ cookie: string; key?: string }>, retryMs = 60_000) {
+    const server = http.createServer((_q, res) => { res.writeHead(500); res.end(); });
+    const wss = new WebSocketServer({ server });
+    wss.on('connection', (ws) => ws.send(JSON.stringify({ t: 'hello', protocol: 1, serverVersion: 'x', panes: [pane('%1')] })));
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    let url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const asked: unknown[] = [];
+    const link = createPeerLink({
+      config: () => ({ ...linked, url }), log: () => {}, retryMs: () => retryMs,
+      signIn: (peer, signal) => {
+        asked.push(peer);
+        expect(signal).toBeInstanceOf(AbortSignal);
+        return signIn(asked.length);
+      },
+    });
+    stops.push(() => { link.stop(); for (const c of wss.clients) c.terminate(); server.close(); });
+    return { link, wss, asked, url: () => url, move: (to: string) => { url = to; } };
+  }
+  const status = (l: PeerLink, st: string) => vi.waitFor(() => expect(l.status().status).toBe(st));
+
+  it('signs in over the link, not with a token', async () => {
+    const t = await linkTo(async () => ({ cookie: 'ct_auth=x' }));
+    t.link.start();
+    await status(t.link, 'online');
+    expect(t.asked).toEqual([{ id: linked.id, key: linked.key, url: t.url() }]);
+    expect(t.link.getPanes().map((p) => p.id)).toEqual(['%1']);
+  });
+
+  it('says what to do when it fails, without the words of the older way', async () => {
+    const fails: [unknown, string, RegExp][] = [
+      [Object.assign(new Error('no'), { refused: true }), 'unauthorized', /no longer has this Mac on its list\. Add it again/],
+      [Object.assign(new Error('too many attempts'), { refused: true }), 'unauthorized', /too many sign-in attempts/],
+      [Object.assign(new TypeError('fetch failed'), { cause: { code: 'ENOTFOUND' } }), 'offline', /^Its address changed while you were apart\. Put both Macs on the same network once\.$/],
+      [Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNREFUSED' } }), 'offline', /address changed/],
+      [new Error('answered 530'), 'offline', /address changed/],
+      [Object.assign(new TypeError('fetch failed'), { cause: { code: 'EAI_AGAIN' } }), 'offline', /This Mac can’t reach the internet/],
+      [new DOMException('timed out', 'TimeoutError'), 'offline', /in time/],
+      [new Error(CLOCK_ERROR), 'offline', /clocks/],
+    ];
+    for (const [err, st, text] of fails) {
+      const t = await linkTo(async () => { throw err; });
+      t.link.start();
+      await status(t.link, st);
+      expect(t.link.status().error).toMatch(text);
+      expect(t.link.status().error).not.toMatch(/token|--host/);
+    }
+  });
+
+  it('reconnect() goes to the new address at once, whatever the backoff and the old socket', async () => {
+    const t = await linkTo(async (n) => { if (n === 1) throw new Error('gone'); return { cookie: 'ct_auth=x' }; });
+    const good = t.url();
+    t.move('http://127.0.0.1:1');
+    t.link.start();
+    await status(t.link, 'offline');
+    t.move(good);
+    t.link.reconnect();
+    await status(t.link, 'online');
+    expect(t.asked.map((a) => (a as { url: string }).url)).toEqual(['http://127.0.0.1:1', good]);
+
+    const seen: string[] = [];
+    t.link.on('status', () => seen.push(t.link.status().status));
+    t.link.reconnect();
+    await vi.waitFor(() => expect(seen).toEqual(['connecting', 'online']));
+    await vi.waitFor(() => expect(t.wss.clients.size).toBe(1)); // the old socket is gone
+    t.link.stop();
+    t.link.reconnect();
+    expect(t.asked).toHaveLength(3);
+  });
+
+  it('a sign-in that reconnect() overtook changes nothing when it ends', async () => {
+    let fail = (_e: Error): void => {};
+    const t = await linkTo((n) => (n === 1 ? new Promise((_r, no) => { fail = no; }) : Promise.resolve({ cookie: 'ct_auth=x' })));
+    t.link.start();
+    t.link.reconnect();
+    await status(t.link, 'online');
+    fail(Object.assign(new Error('late'), { refused: true }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(t.link.status()).toEqual({ status: 'online' });
+    expect(t.asked).toHaveLength(2);
+  });
+});
 
 /** `[[[[…]]]]`, far deeper than JSON.stringify can go. */
 const DEEP = '['.repeat(100_000) + ']'.repeat(100_000);

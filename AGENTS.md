@@ -9,7 +9,7 @@ Requires Node 22.12+ and tmux 3.0+ (the pane list uses tmux's regex `s///` forma
 |---|---|
 | `shared/src/protocol.ts` | The WebSocket contract between `server/` and `web/`. A change needs both sides and a note in `docs/PROTOCOL.md`. |
 | `docs/PROTOCOL.md` | Protocol semantics the types can't express; append new sections at the end |
-| `server/` | tmux bridge, status parser, poller, HTTP/WS, auth, tunnel, actions, hook ingest; `peers.ts` + `composite.ts` merge other Macs' panes in (P15, `peers.json`); `devices.ts` lists what is signed in and makes links for more (P19) |
+| `server/` | tmux bridge, status parser, poller, HTTP/WS, auth, tunnel, actions, hook ingest; `peers.ts` + `composite.ts` merge other Macs' panes in (P15, `peers.json`); `devices.ts` lists what is signed in and makes links for more (P19); `link/` pairs Macs on the same network and keeps them connected (P20, P21) |
 | `server/src/files/` | File sharing (P16): `scope.ts` is the only gate to the disk, `localsend/` speaks LocalSend v2 with Node built-ins |
 | `hooks/`, `scripts/` | Claude Code hook script, the agents' `claudetrol-files.mjs`, and the scripts that install them; `panel.mjs` (`npm run panel`) must stay plain Node without packages, since it runs before any are installed |
 | `web/` | Vite + React + TS app (`ansi_up` for ANSI → HTML) |
@@ -53,7 +53,7 @@ Everything lives in `~/.config/claudetrol/`, mode 0700:
 | File | What |
 |---|---|
 | `token` | The access token |
-| `peers.json` | Other Macs whose panes this server lists (`npm run peer -- add|remove|list`) |
+| `peers.json` | Other Macs whose panes this server lists (added in the app, or `npm run peer -- add|remove|list`), and under `hubs` the Macs that list this one. Holds link keys. |
 | `hook-secret` | Secret the hook sends with each event |
 | `files.json`, `localsend.pem` | File sharing settings and trusted devices; this Mac's LocalSend certificate |
 | `claudetrol-files` | The installed read-only copy of `hooks/claudetrol-files.mjs` (`npm run files:install` after changing it) |

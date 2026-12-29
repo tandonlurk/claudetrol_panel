@@ -1,8 +1,11 @@
-// P19: the devices state in the store, the route, and the words and QR code on the screen.
+// P19, P20: the devices state in the store, the route, and the words and QR code on the screen.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { DeviceList, SignedInDevice } from '@claudetrol/shared';
+import type { DeviceList, PairState, SignedInDevice } from '@claudetrol/shared';
 import type { StoreImpl } from '../src/data/store';
-import { ago, arrivals, clock, deviceDetail, hasPhone, newestOther, qrPath } from '../src/lib/devices';
+import {
+  ago, arrivals, clock, codeGroups, deviceDetail, hasPhone, macDetail, newestOther, pairCard, pairNeeds, qrPath,
+} from '../src/lib/devices';
+import { MockDevices } from '../src/mock/devices';
 import { parseRoute } from '../src/lib/route';
 import { connectStore, type FakeSocket } from './fakes';
 
@@ -45,6 +48,17 @@ describe('the store', () => {
     expect(store.getState().devices.list?.devices).toHaveLength(2);
     sockets[0]!.deliver({ t: 'deviceList', devices: mac, tunnel: 'off' } as never);
     expect(store.getState().devices.list?.tunnel).toBe('up'); // malformed: ignored
+  });
+
+  it('keeps Macs and pairing, and spells out bidi tricks in the names other Macs chose (P20)', () => {
+    const pair: PairState = { step: 'compare', role: 'added', mac: 'a\u202eb', code: '000123', found: [{ id: 'f', name: 'x\u202ey' }], closesIn: 1 };
+    sockets[0]!.deliver({ t: 'deviceList', ...list(mac), macs: [{ name: 'air', status: 'online' }], viewers: [{ id: 'v', name: '\u2066z', online: false }], pair });
+    expect(store.getState().devices.list).toMatchObject({
+      macs: [{ name: 'air' }], viewers: [{ name: '<U+2066>z' }], pair: { mac: 'a<U+202E>b', found: [{ name: 'x<U+202E>y' }] },
+    });
+    sockets[0]!.deliver({ t: 'deviceList', ...list(mac) }); // closed again, and a server that can't add Macs
+    expect(Object.keys(store.getState().devices.list!)).not.toContain('pair');
+    expect(store.getState().devices.list!.macs).toBeUndefined();
   });
 
   it('rejects with the server\'s words, when the connection drops, and after a while', async () => {
@@ -90,4 +104,62 @@ describe('the words', () => {
 
 it('qrPath draws every dark square once, moved in by the margin', () => {
   expect(qrPath(['1101', '0000', '0011'], 4)).toBe('M4 4h2v1h-2zM7 4h1v1h-1zM6 6h2v1h-2z');
+});
+
+describe('adding a Mac (P20)', () => {
+  const pair = (over: Partial<PairState>): PairState => ({ step: 'looking', found: [], closesIn: 1000, mac: 'air', ...over });
+
+  it('says who has to do what, on both sides', () => {
+    const adding = pairCard(pair({ step: 'compare', role: 'adding', code: '482913' }));
+    expect(adding).toMatchObject({ title: 'Is this code also on air?', code: '482 913', no: { act: 'cancel' }, yes: { label: 'It matches', act: 'confirm' } });
+    const added = pairCard(pair({ step: 'compare', role: 'added', mac: 'studio', code: '482913' }));
+    expect(added).toMatchObject({ title: 'studio wants to add this Mac', no: { act: 'cancel' }, yes: { label: 'Allow', act: 'confirm' } });
+    expect(added.text).toContain('see and type into this Mac’s terminals');
+    expect(pairCard(pair({ step: 'waiting', role: 'adding' })).title).toBe('Now tap Allow on air');
+    expect(pairCard(pair({ step: 'waiting', role: 'added' })).title).toBe('Now tap “It matches” on air');
+  });
+  it('every state has a way out', () => {
+    for (const step of ['looking', 'connecting', 'compare', 'waiting', 'done', 'failed'] as const) {
+      for (const role of ['adding', 'added'] as const) {
+        const c = pairCard(pair({ step, role }));
+        expect([c.no.act, c.yes?.act].some((a) => a === 'close' || a === 'cancel')).toBe(true);
+        expect(c.yes?.act === 'confirm').toBe(step === 'compare'); // nothing else can be confirmed
+      }
+    }
+  });
+  it('the words around it', () => {
+    expect(pairCard(pair({ step: 'failed', error: 'air said no' })).text).toBe('Air said no.');
+    expect(pairCard(pair({ step: 'failed', error: 'It said no.' })).text).toBe('It said no.');
+    expect([codeGroups('000123'), codeGroups('12')]).toEqual(['000 123', '12']);
+    expect(macDetail({ name: 'air', status: 'offline', error: 'its address changed.' })).toBe('Its address changed.');
+    expect(macDetail({ name: 'air', status: 'offline' })).toBe('Offline');
+    expect(macDetail({ name: 'air', status: 'online', error: 'old' })).toBe('Connected');
+    expect(pairNeeds('up')).toBeUndefined();
+    expect(['off', 'starting', 'retrying'].every((t) => pairNeeds(t as 'off') !== undefined)).toBe(true);
+  });
+
+  it('the mock plays it through', () => {
+    vi.useFakeTimers();
+    try {
+      let last: DeviceList | undefined;
+      const m = new MockDevices((l) => { last = l; }, (ms, fn) => { setTimeout(fn, ms); });
+      expect(m.handle({ op: 'pair', act: 'open' }).ok).toBe(true);
+      vi.advanceTimersByTime(2500);
+      const id = last!.pair!.found[0]!.id;
+      m.handle({ op: 'pairAdd', mac: id });
+      m.handle({ op: 'pair', act: 'cancel' }); // the attempt's timer must not bring it back
+      vi.advanceTimersByTime(1000);
+      expect(last!.pair!.step).toBe('looking');
+      vi.advanceTimersByTime(2000);
+      m.handle({ op: 'pairAdd', mac: id });
+      vi.advanceTimersByTime(900);
+      m.handle({ op: 'pair', act: 'confirm' });
+      vi.advanceTimersByTime(3500);
+      expect(last).toMatchObject({ macs: [{ name: 'air', status: 'online' }], pair: { step: 'done', role: 'adding' } });
+      m.handle({ op: 'pair', act: 'close' });
+      expect(last!.pair).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

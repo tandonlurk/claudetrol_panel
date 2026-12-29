@@ -95,24 +95,37 @@ The installer adds a hook for `SessionStart`, `UserPromptSubmit`, `Notification`
 The hook script only talks to a Unix socket in `~/.config/claudetrol/`, and only when Claudetrol is running. It never uses the network. With `jq` installed it passes on only the event's name, the session id and the message; without it, everything Claude Code gives the hook, prompts included. It always exits successfully, so it can't block or break Claude. Re-run the installer after pulling changes to `hooks/`.
 
 ## Several Macs on one page
+You can show the panes of your other Macs in the same panel, labelled by Mac. It works like pairing over Bluetooth: they meet once on the same network, and stay connected on different ones afterwards.
 
-Each Mac runs its own Claudetrol server. The one your phone talks to (the hub) lists the others as peers, and all their panes show up on one page, labelled by Mac.
+1. Run `npm run panel` on both Macs, on the same Wi-Fi.
+2. On both, open **Devices** and choose **Add a Mac**.
+3. On the Mac you want to use as your panel, pick the other one. Both show the same six digits.
+4. Tap **It matches** there and **Allow** on the other Mac.
 
-On the other Mac (say, an Air on the same wifi), start it so the hub can reach it, and read its token:
+- **It goes one way:** the Mac where you picked the other one shows its panes. For both directions, add from each side.
+- **Allow only your own Macs.** The other Mac can then see this Mac's terminals and type into them. Either side can undo it under **Devices**, at once.
+- **Both Macs need the tunnel,** which `npm run panel` opens. A Mac that restarts gets a new address and tells the others. If both restart while they're on different networks, neither knows where the other went: put them on the same network once, and they find each other without pairing again.
+- **It doesn't find the other Mac?** macOS asks once whether your terminal app may find devices on the local network. Turn it on in System Settings → Privacy & Security → Local Network, then restart Claudetrol. Guest and office Wi-Fi often keeps devices apart; a phone hotspot works.
+
+<details>
+<summary>By hand, without a tunnel</summary>
+
+On the other Mac, start the server so that it can be reached, and read its token:
 
 ```bash
 npm run panel -- --local --host 0.0.0.0      # prints a warning: anyone on the network with the token can type into its terminals
 cat ~/.config/claudetrol/token
 ```
 
-On the hub, add it and restart the server:
+On the Mac you use as your panel, add it and restart the server:
 
 ```bash
 npm run peer -- add air http://<air-name>.local:7777 <token>
 npm run panel
 ```
 
-`npm run peer -- list` and `remove <name>` manage the list. The link is plain http, so only use it on a network you trust; a peer behind a `--tunnel` URL works too, but that URL changes on every restart (edit `~/.config/claudetrol/peers.json`; it is re-read on each reconnect). Details: `docs/PROTOCOL.md` P15. Update the hub and its peers together: a hub running an older version can't connect to an updated peer whose URL is `localhost` or `127.0.0.1`, such as through an ssh forward.
+`npm run peer -- list` and `remove <name>` manage the list. This link is plain http, so only use it on a network you trust.
+</details>
 
 ## Files between your devices
 
@@ -125,7 +138,7 @@ npm run files -- enable       # opens LocalSend's port (53317) on your network
 npm run files:install         # optional: lets agents find and fetch files (a command, a Claude Code skill, a line in ~/.claude/AGENTS.md)
 ```
 
-Then restart Claudetrol and tap the folder button. Run `files:install` again after pulling changes, since agents use an installed copy. Copying between Macs needs them set up as peers (above); to also let another Mac (and its agents) read files from the hub, run `npm run peer -- share air on` on the hub and restart it. `npm run files -- status` shows the settings, and `disable` turns sharing off after a restart.
+Then restart Claudetrol and tap the folder button. Run `files:install` again after pulling changes, since agents use an installed copy. Copying between Macs needs them added (above) and on the same network; to also let another Mac (and its agents) read files from the hub, run `npm run peer -- share air on` on the hub and restart it. `npm run files -- status` shows the settings, and `disable` turns sharing off after a restart.
 
 - **What is shared:** your home folder. Never shown, sent or found:
   - hidden files and folders (names starting with a dot, such as `.ssh` and `.env`), and `~/Library`;

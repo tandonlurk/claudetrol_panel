@@ -1,9 +1,7 @@
 // Finds LocalSend devices nearby: UDP multicast announcements, answered with an HTTPS `register`.
-import { createSocket, type Socket } from 'node:dgram';
-import { BlockList, isIPv4 } from 'node:net';
-import { networkInterfaces } from 'node:os';
+import { openMulticast, type Multicast } from '../../multicast';
 import type { Identity } from './identity';
-import { LOCALSEND_PORT, MODEL, MULTICAST_GROUP, parseInfo, plainIp, type DeviceInfo } from './protocol';
+import { LOCALSEND_PORT, MODEL, MULTICAST_GROUP, parseInfo, type DeviceInfo } from './protocol';
 import { post } from './sender';
 
 /** A device that hasn't been heard from for this long is dropped. */
@@ -24,19 +22,10 @@ export interface Discovery {
   stop(): void;
 }
 
-/** Is `ip` on a network one of our interfaces is on? A UDP packet's source is only a claim (F58). */
-function onLocalSubnet(ip: string): boolean {
-  const nets = new BlockList();
-  for (const a of Object.values(networkInterfaces()).flat()) {
-    if (a && !a.internal && a.family === 'IPv4' && a.cidr) nets.addSubnet(a.address, Number(a.cidr.split('/')[1]));
-  }
-  return isIPv4(ip) && nets.check(ip);
-}
-
 export function createDiscovery(opts: { identity: Identity; info: () => DeviceInfo; log: (m: string) => void }): Discovery {
   const found = new Map<string, NearbyDevice>();
   const answering = new Set<string>();
-  let sock: Socket | undefined;
+  let net: Multicast | undefined;
   let lastAnnounce = 0;
   let warned = false;
 
@@ -78,48 +67,25 @@ export function createDiscovery(opts: { identity: Identity; info: () => DeviceIn
   }
 
   return {
-    start() {
-      return new Promise((resolve) => {
-        const s = createSocket({ type: 'udp4', reuseAddr: true });
-        s.on('error', (err) => {
+    async start() {
+      net = await openMulticast({
+        group: MULTICAST_GROUP, port: LOCALSEND_PORT,
+        onMessage(msg, ip) {
+          const info = parseInfo(JSON.parse(msg.toString('utf8')));
+          if (!info || info.fingerprint === opts.identity.fingerprint || info.deviceModel === MODEL || info.protocol !== 'https') return;
+          void answer(info, ip);
+        },
+        onError(err, during) {
+          if (during === 'send') return cannotAnnounce(err);
           opts.log(`files: can't look for nearby devices (${err.message}); Mac-to-Mac transfers still work`);
-          try { s.close(); } catch { /* closed by an earlier error */ }
-          sock = undefined;
-          resolve();
-        });
-        s.on('message', (buf, from) => {
-          try { // a throw from a listener would end the process
-            const info = parseInfo(JSON.parse(buf.toString('utf8')));
-            if (!info || info.fingerprint === opts.identity.fingerprint || info.deviceModel === MODEL || info.protocol !== 'https') return;
-            const ip = plainIp(from.address);
-            if (onLocalSubnet(ip)) void answer(info, ip);
-          } catch { /* not an announcement, or the network just changed */ }
-        });
-        s.bind(LOCALSEND_PORT, () => {
-          for (const a of Object.values(networkInterfaces()).flat()) {
-            if (a && !a.internal && a.family === 'IPv4') try { s.addMembership(MULTICAST_GROUP, a.address); } catch { /* no multicast there */ }
-          }
-          s.unref();
-          sock = s;
-          resolve();
-        });
+          net = undefined;
+        },
       });
     },
     announce() {
-      if (!sock || Date.now() - lastAnnounce < ANNOUNCE_EVERY_MS) return;
+      if (!net || Date.now() - lastAnnounce < ANNOUNCE_EVERY_MS) return;
       lastAnnounce = Date.now();
-      const msg = Buffer.from(JSON.stringify({ ...opts.info(), announce: true, announcement: true }));
-      const out = Object.values(networkInterfaces()).flat().filter((a) => a && !a.internal && a.family === 'IPv4').map((a) => a!.address);
-      // One after the other: the outgoing interface is a setting of the socket, read when the packet leaves.
-      const next = (): void => {
-        const ip = out.pop();
-        if (!ip || !sock) return;
-        try {
-          sock.setMulticastInterface(ip);
-          sock.send(msg, LOCALSEND_PORT, MULTICAST_GROUP, (err) => { if (err) cannotAnnounce(err); next(); });
-        } catch (err) { cannotAnnounce(err as Error); next(); } // that interface went away
-      };
-      next();
+      net.send(Buffer.from(JSON.stringify({ ...opts.info(), announce: true, announcement: true })));
     },
     seen,
     devices() {
@@ -131,8 +97,8 @@ export function createDiscovery(opts: { identity: Identity; info: () => DeviceIn
         .sort((a, b) => a.name.localeCompare(b.name));
     },
     stop() {
-      sock?.close();
-      sock = undefined;
+      net?.stop();
+      net = undefined;
     },
   };
 }

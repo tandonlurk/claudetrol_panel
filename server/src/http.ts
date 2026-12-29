@@ -13,9 +13,11 @@ import { describeDevice, TOUCH_HEADER } from './devices';
 import { describeError } from './files/errors';
 import { parseAgentRequest } from './files/parse';
 import { createHostPolicy } from './hosts';
+import { LINK_PATH, MAX_LINK_BODY } from './link/messages';
 import { defaultMemesDir, findMeme, scanMemes } from './memes';
 import { keyFromHeader, requestIsSecure } from './request';
 import { SIGNIN_HEADER, SIGNIN_PAGE, SIGNIN_SCRIPT, SIGNIN_SCRIPT_PATH } from './signin';
+import type { LinkService } from './link/types';
 import type { DeviceLabel, ServerDeps } from './types';
 import { attachWebSocket, originAllowed, type WebSocketOptions } from './ws';
 
@@ -248,6 +250,10 @@ export function createServer(deps: ServerDeps, opts: ServerOptions = {}): Claude
       if (method !== 'GET') return methodNotAllowed(res, 'GET');
       return send(res, 200, SIGNIN_SCRIPT, 'text/javascript; charset=utf-8');
     }
+    if (p === LINK_PATH && deps.links) {
+      if (method !== 'POST') return methodNotAllowed(res, 'POST');
+      return handleLink(req, res, deps.links);
+    }
     if (p === '/api/session') {
       if (method !== 'GET') return methodNotAllowed(res, 'GET');
       if (!requireSession(req, res, auth.isAuthed(req.headers.cookie, req.headers.host, keyFromHeader(req)))) return;
@@ -351,29 +357,58 @@ export function createServer(deps: ServerDeps, opts: ServerOptions = {}): Claude
     return { cookie, location: key === undefined ? '/' : `/#k=${key}` };
   }
 
+  /** The body of a request to /auth, or undefined once it has answered 400 or 413. */
+  async function smallBody(req: IncomingMessage, res: ServerResponse, limit: number): Promise<string | undefined> {
+    const body = await readBody(req, limit);
+    if (body.ok) return body.body;
+    req.resume();
+    // Drain for a moment, so a client still sending can read the answer, then cut it off (F104).
+    if (body.tooLarge) setTimeout(() => { if (!req.complete) req.socket.destroy(); }, 1000).unref();
+    sendJson(res, body.tooLarge ? 413 : 400, { ok: false, error: 'bad request body' });
+    return undefined;
+  }
+
   /** `POST /auth`, from the button: redeems the login code in the body. */
   async function handleCodeSignIn(req: IncomingMessage, res: ServerResponse): Promise<void> {
     if (req.headers[SIGNIN_HEADER] === undefined) {
       req.resume();
       return sendJson(res, 403, { ok: false, error: 'not the sign-in page' });
     }
-    const body = await readBody(req, 256);
-    if (!body.ok) {
-      req.resume();
-      // Drain for a moment, so a client still sending can read the answer, then cut it off (F104).
-      if (body.tooLarge) setTimeout(() => { if (!req.complete) req.socket.destroy(); }, 1000).unref();
-      return sendJson(res, body.tooLarge ? 413 : 400, { ok: false, error: 'bad request body' });
-    }
-    if (body.body && auth.redeemCode(body.body)) {
+    const body = await smallBody(req, res, 256);
+    if (body === undefined) return;
+    if (body && auth.redeemCode(body)) {
       const { cookie, location } = signIn(req, describeDevice(req.headers['user-agent'], firstHeader(req.headers[TOUCH_HEADER])));
       return sendJson(res, 200, { ok: true, location }, { 'Set-Cookie': cookie });
     }
-    if (body.body) {
+    if (body) {
       const ip = auth.clientIp(req.headers, req.socket.remoteAddress);
       if (auth.isRateLimited(ip)) return tooManyAttempts(res);
       auth.recordFailure(ip);
     }
     sendJson(res, 401, { ok: false, error: 'invalid, used or expired code' });
+  }
+
+  /** `POST /auth/link` (P20): a linked Mac signs in, moved, or says goodbye. The body proves who it is. */
+  async function handleLink(req: IncomingMessage, res: ServerResponse, links: LinkService): Promise<void> {
+    if (req.headers.origin !== undefined) { // a web page: servers don't send one
+      req.resume();
+      return sendJson(res, 403, { ok: false, error: 'not for browsers' });
+    }
+    const body = await smallBody(req, res, MAX_LINK_BODY);
+    if (body === undefined) return;
+    const answer = links.handle(body, req.headers.host);
+    if (answer.kind === 'signIn') {
+      const { cookie, key } = auth.login(requestIsSecure(req), req.headers.host, {
+        link: answer.hub.id, device: { name: answer.hub.name, type: 'computer' },
+      });
+      return sendJson(res, 200, answer.proof(cookie, key), { 'Set-Cookie': cookie });
+    }
+    if (answer.failed) { // the keys are 256 bits, so like a token a good message always gets through (F5)
+      const ip = auth.clientIp(req.headers, req.socket.remoteAddress);
+      if (auth.isRateLimited(ip)) return tooManyAttempts(res);
+      auth.recordFailure(ip);
+    }
+    sendJson(res, answer.status, answer.body);
   }
 
   /**

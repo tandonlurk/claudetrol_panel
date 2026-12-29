@@ -8,7 +8,9 @@ import { createActions } from './actions';
 import { createAuth } from './auth';
 import { openInBrowser } from './browser';
 import { createCompositeActions, createCompositeStore } from './composite';
-import { createPeerLink } from './peers';
+import { createMacs } from './link/macs';
+import { createPairing } from './link/pairing';
+import { createLinkService } from './link/service';
 import { hostname } from 'node:os';
 import {
   hookSocketPath, loadOrCreateSecret, readFilesConfig, readPeers, removeRuntimeInfo, rotateSecret, writeRuntimeInfo, type RuntimeInfo,
@@ -106,20 +108,20 @@ async function main(): Promise<void> {
     readMode: async (p) => parseStatus((await tmux.capture(p, { ansi: false })).lines).mode,
     refresh: (p) => localStore.refresh(p),
   });
-  // P15: other Macs listed in peers.json join this server's pane list. With none, nothing changes.
   const { file: peersFile, problems: peerProblems } = readPeers();
   for (const problem of peerProblems) console.warn(`claudetrol: peers.json: ${problem}`);
   const localName = peersFile.name ?? hostname().replace(/\.local$/i, '');
-  const peers = peersFile.peers
-    .filter((p) => p.name !== localName.toLowerCase())
-    .map((p) => createPeerLink({ config: () => readPeers().file.peers.find((x) => x.name === p.name) }));
-  const store = peers.length ? createCompositeStore({ local: localStore, localName, peers }) : localStore;
-  const actions = peers.length ? createCompositeActions(localActions, peers) : localActions;
   const token = (cli.rotateToken ? rotateSecret : loadOrCreateSecret)('token');
   const hookSecret = loadOrCreateSecret('hook-secret');
   const auth = createAuth({ token });
   const devices = createDevicesService({ auth });
   if (cli.tunnel) devices.setTunnel('starting');
+  // P15, P20: other Macs in peers.json join this server's pane list, now or while it runs. With none, nothing changes.
+  const macs = createMacs({ name: localName, auth, online: devices.linkOnline, createLinks: createLinkService, createPairing });
+  const { peers } = macs;
+  devices.useMacs(macs);
+  const store = createCompositeStore({ local: localStore, localName, peers });
+  const actions = createCompositeActions(localActions, store.peer);
   // Requests must name this server in Host (F10); the tunnel's hostname is added while the tunnel is up.
   const hosts = createHostPolicy({ bindHost: cli.host });
   const memesDir = defaultMemesDir();
@@ -137,6 +139,7 @@ async function main(): Promise<void> {
     removeRuntimeInfo(process.pid);
     supervisor?.stop();
     devices.stop();
+    macs.stop();
     store.stop();
     await files?.service.stop().catch(() => {});
     await server?.close().catch(() => {});
@@ -183,8 +186,9 @@ async function main(): Promise<void> {
     }
   }
   if (shuttingDown) return;
+  macs.attach({ store, ...(files ? { files } : {}) });
   server = createServer({
-    store, actions, auth, hookSecret, parseHookRequest, staticDir, serverVersion, hosts, memesDir, devices,
+    store, actions, auth, hookSecret, parseHookRequest, staticDir, serverVersion, hosts, memesDir, devices, links: macs.links,
     ...(files ? { files: files.service } : {}),
   });
 
@@ -199,6 +203,7 @@ async function main(): Promise<void> {
     hooksNote = `Claude hooks: OFF for this server (${err instanceof Error ? err.message : String(err)}). `
       + 'Status still comes from the screen.';
   }
+  await macs.start();
   if (shuttingDown) return;
   const runtime: RuntimeInfo = { port, pid: process.pid, startedAt: Date.now() };
   writeRuntimeInfo(runtime);
@@ -237,6 +242,7 @@ async function main(): Promise<void> {
       publish: (url) => {
         tunnelUrl = url;
         devices.setTunnel(url === undefined ? 'retrying' : 'up', url);
+        macs.links.setAddress(url);
         writeRuntimeInfo(url === undefined ? runtime : { ...runtime, tunnelUrl: url });
       },
       waiting: () => devices.setTunnel('retrying'),

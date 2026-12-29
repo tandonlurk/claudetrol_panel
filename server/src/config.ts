@@ -96,16 +96,33 @@ export interface PeerConfig {
   name: string;
   /** Where that Mac's Claudetrol server listens, e.g. `http://air.local:7777`. Origin only. */
   url: string;
-  /** That server's access token (its `<config dir>/token`). */
-  token: string;
+  /** That server's access token (its `<config dir>/token`), for a peer added with `npm run peer`. */
+  token?: string;
+  /** Instead of the token, for a Mac added in the app (P20): see link/types.ts. Both or neither. */
+  id?: string;
+  key?: string;
+  /** With `id`: since when that Mac has had this address (ms epoch, its clock). */
+  at?: number;
   /** P16: that Mac may browse and fetch this Mac's files over the connection this server opens to it. */
   share?: boolean;
+}
+
+/** A Mac that shows this Mac's panes (P20). */
+export interface HubConfig {
+  id: string;
+  key: string;
+  /** What it called itself when it was paired. */
+  name: string;
+  /** Its last known address, and since when. */
+  url?: string;
+  at?: number;
 }
 
 export interface PeersFile {
   /** What to call this Mac in the panes list. Default: its hostname. */
   name?: string;
   peers: PeerConfig[];
+  hubs: HubConfig[];
 }
 
 export const PEER_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
@@ -131,7 +148,7 @@ const peersFile = () => join(configDirPath(), 'peers.json');
  */
 export function readPeers(): { file: PeersFile; problems: string[] } {
   const problems: string[] = [];
-  const out: PeersFile = { peers: [] };
+  const out: PeersFile = { peers: [], hubs: [] };
   let raw: string;
   try {
     raw = readFileSync(peersFile(), 'utf8');
@@ -155,33 +172,70 @@ export function readPeers(): { file: PeersFile; problems: string[] } {
     const name = typeof e.name === 'string' ? e.name.toLowerCase() : '';
     const url = normalizePeerUrl(e.url);
     const token = typeof e.token === 'string' ? e.token.trim() : '';
+    const link = readLink(e);
     if (!PEER_NAME_RE.test(name)) problems.push(`peer ${JSON.stringify(e.name)}: name must be a-z, 0-9, - or _ (max 32)`);
     else if (!url) problems.push(`peer ${name}: url must be http:// or https://`);
-    else if (!/^[0-9a-f]{64}$/.test(token)) problems.push(`peer ${name}: token must be the 64 hex characters from that Mac's token file`);
+    else if (!link && !/^[0-9a-f]{64}$/.test(token)) problems.push(`peer ${name}: token must be the 64 hex characters from that Mac's token file`);
     else if (seen.has(name)) problems.push(`peer ${name}: listed twice`);
     else {
       seen.add(name);
-      out.peers.push({ name, url, token, ...(e.share === true ? { share: true } : {}) });
+      out.peers.push({ name, url, ...(link ?? { token }), ...(e.share === true ? { share: true } : {}) });
     }
+  }
+  for (const h of Array.isArray(d.hubs) ? d.hubs : []) {
+    const e = (h ?? {}) as Record<string, unknown>;
+    const link = readLink(e);
+    if (!link || out.hubs.some((o) => o.id === link.id)) continue; // written by the app only: nobody to tell about a typo
+    const url = normalizePeerUrl(e.url);
+    out.hubs.push({ ...link, name: typeof e.name === 'string' && e.name ? e.name.slice(0, 32) : 'Mac', ...(url ? { url } : {}) });
   }
   return { file: out, problems };
 }
 
+export const LINK_ID_RE = /^[0-9a-f]{32}$/;
+
+function readLink(e: Record<string, unknown>): { id: string; key: string; at?: number } | undefined {
+  if (typeof e.id !== 'string' || !LINK_ID_RE.test(e.id) || typeof e.key !== 'string' || !/^[0-9a-f]{64}$/.test(e.key)) return undefined;
+  return { id: e.id, key: e.key, ...(typeof e.at === 'number' && Number.isFinite(e.at) ? { at: e.at } : {}) };
+}
+
+function writePeers(change: (file: PeersFile) => PeersFile): void {
+  const { name, peers, hubs } = change(readPeers().file);
+  configDir();
+  writePrivateFile(peersFile(), JSON.stringify({ ...(name ? { name } : {}), peers, ...(hubs.length ? { hubs } : {}) }, null, 2) + '\n');
+}
+
+/** Adds or replaces a hub, by its link id (P20). */
+export function saveHub(hub: HubConfig): void {
+  writePeers((f) => ({ ...f, hubs: [...f.hubs.filter((h) => h.id !== hub.id), hub] }));
+}
+
+export function removeHub(id: string): boolean {
+  if (!readPeers().file.hubs.some((h) => h.id === id)) return false;
+  writePeers((f) => ({ ...f, hubs: f.hubs.filter((h) => h.id !== id) }));
+  return true;
+}
+
+/** Records where a linked Mac is now. False if the link is unknown, or the address no news: an older or the same one. */
+export function moveLink(id: string, url: string, at: number): 'peer' | 'hub' | false {
+  const { file } = readPeers();
+  const newer = (e: { id?: string; url?: string; at?: number }): boolean => e.id === id && at > (e.at ?? 0) && url !== e.url;
+  const role = file.peers.some(newer) ? 'peer' : file.hubs.some(newer) ? 'hub' : false;
+  if (role) {
+    const move = <T extends { id?: string; url?: string; at?: number }>(e: T): T => (newer(e) ? { ...e, url, at } : e);
+    writePeers((f) => ({ ...f, peers: f.peers.map(move), hubs: f.hubs.map(move) }));
+  }
+  return role;
+}
+
 /** Adds or replaces a peer in `peers.json` (mode 0600). */
 export function savePeer(peer: PeerConfig): void {
-  const { file } = readPeers();
-  const peers = file.peers.filter((p) => p.name !== peer.name);
-  peers.push(peer);
-  configDir();
-  writePrivateFile(peersFile(), JSON.stringify({ ...(file.name ? { name: file.name } : {}), peers }, null, 2) + '\n');
+  writePeers((f) => ({ ...f, peers: [...f.peers.filter((p) => p.name !== peer.name), peer] }));
 }
 
 export function removePeer(name: string): boolean {
-  const { file } = readPeers();
-  const peers = file.peers.filter((p) => p.name !== name);
-  if (peers.length === file.peers.length) return false;
-  configDir();
-  writePrivateFile(peersFile(), JSON.stringify({ ...(file.name ? { name: file.name } : {}), peers }, null, 2) + '\n');
+  if (!readPeers().file.peers.some((p) => p.name === name)) return false;
+  writePeers((f) => ({ ...f, peers: f.peers.filter((p) => p.name !== name) }));
   return true;
 }
 

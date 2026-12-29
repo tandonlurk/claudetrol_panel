@@ -6,7 +6,8 @@ const USAGE = `Usage:
   npm run peer -- remove <name>
   npm run peer -- share <name> on|off        let that Mac browse and fetch this Mac's files (default off)
   npm run peer -- list
-The token is the contents of ~/.config/claudetrol/token on the other Mac. Restart the server to pick up a new peer.`;
+The token is the contents of ~/.config/claudetrol/token on the other Mac. Restart the server to pick up a new peer.
+Devices > Add a Mac in the app needs neither a token nor a restart.`;
 
 const [cmd, ...args] = process.argv.slice(2);
 
@@ -27,7 +28,9 @@ if (cmd === 'add') {
   console.log(`Saved peer ${name} (${url}). Restart the server to connect.`);
 } else if (cmd === 'remove') {
   const name = (args[0] ?? '').toLowerCase();
-  console.log(removePeer(name) ? `Removed ${name}. Restart the server.` : `No peer named ${name}.`);
+  const linked = readPeers().file.peers.some((p) => p.name === name && p.key !== undefined);
+  console.log(!removePeer(name) ? `No peer named ${name}.`
+    : `Removed ${name}. Restart the server.${linked ? ` ${name} still lists this Mac: remove it there too, under Devices.` : ''}`);
 } else if (cmd === 'share') {
   const name = (args[0] ?? '').toLowerCase();
   const peer = readPeers().file.peers.find((p) => p.name === name);
@@ -41,7 +44,7 @@ if (cmd === 'add') {
 } else if (cmd === 'list') {
   const { file, problems } = readPeers();
   if (!file.peers.length) console.log('No peers.');
-  for (const p of file.peers) console.log(`${p.name}  ${p.url}${p.share ? '  (may read files here)' : ''}`);
+  for (const p of file.peers) console.log(`${p.name}  ${p.url}${p.key !== undefined ? '  (added in the app)' : ''}${p.share ? '  (may read files here)' : ''}`);
   for (const problem of problems) console.warn(`problem: ${problem}`);
 } else {
   die(cmd ? `unknown command: ${cmd}` : 'missing command');
