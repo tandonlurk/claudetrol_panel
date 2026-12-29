@@ -111,6 +111,15 @@ describe('first start', () => {
     expect(seen.announced).toEqual([[a.tunnel.url, false]]);
     expect(seen.waits).toEqual([15]);
   });
+
+  it('says so before each wait, so the Devices screen can (P19)', async () => {
+    const a = fakeTunnel('late');
+    const { start } = scripted([...fails(2), a.tunnel]);
+    let waiting = 0;
+    const { seen } = supervise(start, { waiting: () => { waiting++; } });
+    await until(() => seen.announced.length === 1, 'the tunnel');
+    expect(waiting).toBe(2);
+  });
 });
 
 describe('restart', () => {

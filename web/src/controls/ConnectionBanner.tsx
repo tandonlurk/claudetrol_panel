@@ -13,8 +13,8 @@ const MAX_TOASTS = 3;
 /** "Check again" shows "Checking…" at least this long: a 401 again changes nothing else on screen. */
 const CHECK_FEEDBACK_MS = 800;
 
-const UNAUTHORIZED_TEXT = 'Signed out. Scan the QR code in the Claudetrol terminal on your Mac.';
-const UNAUTHORIZED_SUB = 'Each code works once. Run the kill -USR1 command shown in that terminal for a fresh one.';
+const UNAUTHORIZED_TEXT = 'Signed out. Scan a new QR code to get back in.';
+const UNAUTHORIZED_SUB = 'It’s on the setup page in your Mac’s browser, and under Devices on any device still signed in. If you have neither, the Claudetrol terminal on your Mac says how to get one.';
 const RATE_LIMITED_TEXT = 'Too many attempts. Try again in a minute.';
 
 /** Set on the first successful open, so only *re*connects show "Connected". */

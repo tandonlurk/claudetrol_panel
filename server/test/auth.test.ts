@@ -395,7 +395,7 @@ describe('one-time login codes (SECURITY-REVIEW F7, PROTOCOL.md P3)', () => {
 
   it('only the newest few codes stay valid', () => {
     const auth = createAuth({ token: TOKEN });
-    const codes = Array.from({ length: 6 }, () => auth.issueCode().code);
+    const codes = Array.from({ length: 10 }, () => auth.issueCode().code);
     expect(auth.redeemCode(codes[0]!)).toBe(false);
     expect(auth.redeemCode(codes[1]!)).toBe(false);
     for (const c of codes.slice(2)) expect(auth.redeemCode(c)).toBe(true);

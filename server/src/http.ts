@@ -9,13 +9,14 @@ import { pipeline } from 'node:stream';
 import { PROTOCOL_VERSION, WS_PATH, type MemeList, type SessionInfo } from '@claudetrol/shared';
 import { safeEqual } from './auth';
 import { MAX_SOCKET_PATH } from './config';
+import { describeDevice, TOUCH_HEADER } from './devices';
 import { describeError } from './files/errors';
 import { parseAgentRequest } from './files/parse';
 import { createHostPolicy } from './hosts';
 import { defaultMemesDir, findMeme, scanMemes } from './memes';
 import { keyFromHeader, requestIsSecure } from './request';
 import { SIGNIN_HEADER, SIGNIN_PAGE, SIGNIN_SCRIPT, SIGNIN_SCRIPT_PATH } from './signin';
-import type { ServerDeps } from './types';
+import type { DeviceLabel, ServerDeps } from './types';
 import { attachWebSocket, originAllowed, type WebSocketOptions } from './ws';
 
 export { isLoopbackAddress } from './auth';
@@ -324,7 +325,7 @@ export function createServer(deps: ServerDeps, opts: ServerOptions = {}): Claude
     // before checking it. Each login gets its own session, bound to the Host it came in on (F6).
     const token = url.searchParams.get('token');
     if (token !== null && auth.checkToken(token)) {
-      const { cookie, location } = signIn(req);
+      const { cookie, location } = signIn(req, { name: 'Access token', type: 'script' });
       res.writeHead(303, { Location: location, 'Set-Cookie': cookie, 'Content-Length': 0 });
       res.end();
       return;
@@ -339,13 +340,14 @@ export function createServer(deps: ServerDeps, opts: ServerOptions = {}): Claude
     // Public page: no pid or other local detail (F19).
     sendHtml(res, 401, htmlPage('Not signed in',
       '<p>This sign-in link is invalid, already used, or expired. Each link works once, for 10 minutes.</p>'
-      + '<p>For a fresh link and QR code, run the <code>kill -USR1</code> command shown in the Claudetrol '
-      + 'terminal on your Mac, then scan it again.</p>'));
+      + '<p>For a fresh QR code, look at the setup page in your Mac\'s browser, or open Devices on a device that '
+      + 'is still signed in. If you have neither, run the <code>kill -USR1</code> command shown in the Claudetrol '
+      + 'terminal on your Mac.</p>'));
   }
 
   /** A new session, and where the app goes with it. The fragment never reaches any server (F18). */
-  function signIn(req: IncomingMessage): { cookie: string; location: string } {
-    const { cookie, key } = auth.login(requestIsSecure(req), req.headers.host);
+  function signIn(req: IncomingMessage, device: DeviceLabel): { cookie: string; location: string } {
+    const { cookie, key } = auth.login(requestIsSecure(req), req.headers.host, { device, replaces: req.headers.cookie });
     return { cookie, location: key === undefined ? '/' : `/#k=${key}` };
   }
 
@@ -363,7 +365,7 @@ export function createServer(deps: ServerDeps, opts: ServerOptions = {}): Claude
       return sendJson(res, body.tooLarge ? 413 : 400, { ok: false, error: 'bad request body' });
     }
     if (body.body && auth.redeemCode(body.body)) {
-      const { cookie, location } = signIn(req);
+      const { cookie, location } = signIn(req, describeDevice(req.headers['user-agent'], firstHeader(req.headers[TOUCH_HEADER])));
       return sendJson(res, 200, { ok: true, location }, { 'Set-Cookie': cookie });
     }
     if (body.body) {

@@ -17,6 +17,8 @@ export interface SuperviseOptions {
   hosts: HostPolicy;
   /** Record the public URL, or undefined while there is none. */
   publish: (url: string | undefined) => void;
+  /** An attempt failed, and the next one comes after a wait. */
+  waiting?: () => void;
   /** Tell the user about a new tunnel. */
   announce: (url: string, restarted: boolean) => void;
   /** The first start failed for good. Never called once a tunnel has been up. */
@@ -89,6 +91,7 @@ export function superviseTunnel(o: SuperviseOptions): TunnelSupervisor {
           ? `claudetrol: Cloudflare is rate-limiting new quick tunnels from this IP (429). Retrying in ${wait}s...`
           : `claudetrol: tunnel failed (${msg.split('\n').pop()}). Retrying in ${wait}s...`);
         warn(`  The local server is still up at ${o.localBase}`);
+        guard('say that the tunnel is waiting', () => o.waiting?.());
         await sleep(wait * 1000, signal);
         continue;
       }
@@ -110,8 +113,7 @@ export function superviseTunnel(o: SuperviseOptions): TunnelSupervisor {
       if (signal.aborted) return;
       tunnel.stop(); // already gone; this only releases its process 'exit' handler
       current = undefined;
-      // The hostname is dead for good. Sessions are bound to their Host, so the ones signed in on it go
-      // unused until they expire.
+      // The hostname is dead for good. Sessions are bound to their Host, so publish() ends the ones on it.
       o.hosts.removeHost(hostname);
       guard('record that the tunnel is down', () => o.publish(undefined));
 

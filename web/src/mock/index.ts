@@ -8,6 +8,9 @@
  *
  * `?mock=1&six=1` shows six panes in a 3x2 window; `&five=1` the same window with its last pane closed.
  *
+ * `&nopanes=1`: tmux has no session. `&alone=1`: only this browser is signed in, as on a first run.
+ * `&tunnel=starting` (or `retrying`, `off`): no code to scan yet (P19).
+ *
  * `&full=1`: the other Mac has almost no room for files; `&nofiles=1`: file sharing is off (P16).
  *
  * Debug handle, from the browser console:
@@ -21,6 +24,9 @@
  *   __ctMock.alert(paneId = '%1', kind = 'limit')  end the turn with a red result: 'interrupted' | 'limit' | 'api_error' (the card goes red until the next turn)
  *   __ctMock.busy(paneId, on)          with &six=1: start or end a codex (%2) or agy (%3) turn
  *   __ctMock.incoming()                a nearby phone asks to send files (P16)
+ *   __ctMock.join(name = 'iPhone', type = 'phone')  someone scans the code on the Devices screen (P19)
+ *   __ctMock.tunnel(state)             'up' | 'starting' | 'retrying' | 'off'
+ *   __ctMock.codeExpiry(ms)            how long the next codes last
  *   __ctMock.truncateHistory(keep = 0) history replies keep only the newest `keep` lines, as too long; false = whole
  *   __ctMock.speed(factor)             scenario speed (2 = twice as fast); protocol timing is unchanged
  *   __ctMock.pause() / resume()        freeze the scenario (input still works)
@@ -32,7 +38,7 @@
  *   ?mock=1&limited=1                  rate-limited (429): the "Too many attempts" card and its countdown
  * "Check again" / "Try again" stay refused until __ctMock.unauthorized(false) / rateLimited(false).
  */
-import type { ClaudeAlertKind } from '@claudetrol/shared';
+import type { ClaudeAlertKind, DeviceType, TunnelState } from '@claudetrol/shared';
 import { setTransport } from '../data';
 import type { LogoutResult } from '../data';
 import { MockServer } from './server';
@@ -49,6 +55,9 @@ export interface MockHandle {
   alert(paneId?: string, kind?: ClaudeAlertKind): boolean;
   busy(paneId: string, on: boolean): boolean;
   incoming(): void;
+  join(name?: string, type?: DeviceType): void;
+  tunnel(state: TunnelState): void;
+  codeExpiry(ms: number): void;
   truncateHistory(keep?: number | false): void;
   speed(factor: number): void;
   pause(): void;
@@ -67,7 +76,12 @@ declare global {
 export function installMock(): MockHandle {
   if (window.__ctMock) return window.__ctMock;
   const params = new URLSearchParams(location.search);
-  const server = new MockServer({ six: params.get('six') === '1', five: params.get('five') === '1', full: params.get('full') === '1', nofiles: params.get('nofiles') === '1' });
+  const flag = (name: string): boolean => params.get(name) === '1';
+  const tunnel = (['starting', 'retrying', 'off'] as const).find((s) => s === params.get('tunnel'));
+  const server = new MockServer({
+    six: flag('six'), five: flag('five'), full: flag('full'), nofiles: flag('nofiles'), nopanes: flag('nopanes'), alone: flag('alone'),
+    ...(tunnel ? { tunnel } : {}),
+  });
   // P3 states from the URL, set before the store's first session check.
   if (params.get('signedOut') === '1') server.setUnauthorized(true);
   if (params.get('limited') === '1') server.setRateLimited(true);
@@ -88,6 +102,9 @@ export function installMock(): MockHandle {
     alert: (paneId = '%1', kind = 'limit') => server.alert(paneId, kind),
     busy: (paneId, on) => server.busy(paneId, on),
     incoming: () => server.files?.incoming(),
+    join: (name, type) => server.devices.join(name, type),
+    tunnel: (state) => server.devices.setTunnel(state),
+    codeExpiry: (ms) => server.devices.setExpiry(ms),
     truncateHistory: (keep = 0) => server.truncateHistory(keep),
     speed: (factor) => server.speed(factor),
     pause: () => server.pause(),

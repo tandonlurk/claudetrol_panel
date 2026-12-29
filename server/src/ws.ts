@@ -5,12 +5,13 @@ import { STATUS_CODES } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { WebSocket, WebSocketServer, type RawData } from 'ws';
 import {
-  FEATURE_FILES, KEYS, MAX_HISTORY_LINES, MAX_INPUT_BYTES, PROTOCOL_VERSION, SETTABLE_MODES, WS_PATH,
+  FEATURE_DEVICES, FEATURE_FILES, KEYS, MAX_HISTORY_LINES, MAX_INPUT_BYTES, PROTOCOL_VERSION, SETTABLE_MODES, WS_PATH,
   type AckMsg, type ClientMsg, type Key, type PaneInfo, type ServerMsg, type SettableMode,
-  type FilesReplyMsg, type FilesResultMsg, type FilesRequest, type HostRequest, type TransfersMsg,
+  type DevicesReplyMsg, type DevicesRequest, type FilesReplyMsg, type FilesResultMsg, type FilesRequest, type HostRequest, type TransfersMsg,
 } from '@claudetrol/shared';
 import { MAX_QUEUE_DEPTH } from './actions';
 import { PEER_NAME_RE } from './config';
+import { parseDevicesRequest } from './devices';
 import { describeError, FilesError } from './files/errors';
 import { parseFilesRequest, parseHostRequest } from './files/parse';
 import { remoteError } from './peers';
@@ -172,6 +173,11 @@ export function parseClientMessage(raw: string): ParseResult {
     return { ok: true, msg: m as unknown as FilesResultMsg };
   }
 
+  if (t === 'devices') {
+    if (!isId(m.id)) return { ok: false, error: 'devices: id must be a non-empty string' };
+    return { ok: true, msg: { t, id: m.id, req: parseDevicesRequest(m.req) as DevicesRequest } }; // answered as a failed request, like `files`
+  }
+
   if (t !== 'input' && t !== 'keys' && t !== 'setMode' && t !== 'history') {
     return { ok: false, error: typeof t === 'string' ? `unknown message type: ${t.slice(0, 32)}` : 'missing message type' };
   }
@@ -230,6 +236,8 @@ interface Client {
   historyCount: number;
   /** File requests being handled. */
   filesRunning: number;
+  /** P19: asked for the device list, so it gets every change. */
+  watchesDevices: boolean;
   /** P16: this client is another Mac's server that shares its files over this socket. */
   hub?: { remote: RemoteHost; pending: Map<string, { resolve(v: unknown): void; reject(e: Error): void; timer: NodeJS.Timeout }> };
 }
@@ -281,7 +289,7 @@ export function historyReplyJson(
 }
 
 export function attachWebSocket(server: Server, deps: ServerDeps, opts: WebSocketOptions = {}): WebSocketHandle {
-  const { store, actions, auth, serverVersion, files } = deps;
+  const { store, actions, auth, serverVersion, files, devices } = deps;
   const idleTimeoutMs = opts.idleTimeoutMs ?? 60_000;
   const sweepIntervalMs = opts.sweepIntervalMs ?? Math.min(10_000, idleTimeoutMs);
   const hardMaxBuffered = opts.maxBufferedBytes ?? HARD_MAX_BUFFERED_BYTES;
@@ -293,6 +301,7 @@ export function attachWebSocket(server: Server, deps: ServerDeps, opts: WebSocke
     handleProtocols: (offered) => (offered.has(WS_PROTOCOL) ? WS_PROTOCOL : false),
   });
   const clients = new Set<Client>();
+  const features = [...(files ? [FEATURE_FILES] : []), ...(devices ? [FEATURE_DEVICES] : [])];
 
   function sendRaw(c: Client, json: string): void {
     if (c.ws.readyState !== WebSocket.OPEN) return;
@@ -469,6 +478,23 @@ export function attachWebSocket(server: Server, deps: ServerDeps, opts: WebSocke
     else p.reject(remoteError(msg.code, msg.error));
   }
 
+  // ----- devices (P19) -----
+  function handleDevices(c: Client, id: string, req: DevicesRequest | undefined): void {
+    const reply = (r: Omit<DevicesReplyMsg, 't' | 'id'>): void => send(c, { t: 'devicesReply', id, ...r });
+    if (!devices || !req) return reply({ ok: false, error: devices ? 'invalid request' : 'not available on this server' });
+    if (req.op === 'list') c.watchesDevices = true;
+    let result: unknown;
+    try {
+      result = devices.handle(c, req);
+    } catch (err) {
+      return reply({ ok: false, error: errorMessage(err) });
+    }
+    if (clients.has(c)) reply({ ok: true, result }); // a client may sign itself out
+  }
+  const offDevices = devices?.onChange(() => {
+    for (const c of clients) if (c.watchesDevices) send(c, { t: 'deviceList', ...devices.list(c.sessionId) });
+  });
+
   // ----- upgrade gate -----
   const onUpgrade = (req: IncomingMessage, socket: Duplex, head: Buffer): void => {
     socket.on('error', () => socket.destroy());
@@ -506,9 +532,10 @@ export function attachWebSocket(server: Server, deps: ServerDeps, opts: WebSocke
   function onConnection(ws: WebSocket, sessionId: string): void {
     const c: Client = {
       id: randomUUID(), ws, sessionId, lastTouch: Date.now(), panes: new Set(), held: new Set(), lastSeen: Date.now(),
-      filesRunning: 0, gone: new AbortController(), historyTail: Promise.resolve(), historyCount: 0,
+      filesRunning: 0, watchesDevices: false, gone: new AbortController(), historyTail: Promise.resolve(), historyCount: 0,
     };
     clients.add(c);
+    devices?.opened(sessionId);
     ws.on('error', () => { /* 'close' follows; nothing to do */ });
     ws.on('close', () => forget(c));
     ws.on('message', (data: RawData, isBinary: boolean) => {
@@ -528,7 +555,7 @@ export function attachWebSocket(server: Server, deps: ServerDeps, opts: WebSocke
       }
     });
     const hosts = store.getHosts?.();
-    send(c, { t: 'hello', protocol: PROTOCOL_VERSION, serverVersion, panes: store.getPanes(), ...(hosts ? { hosts } : {}), ...(files ? { features: [FEATURE_FILES] } : {}) });
+    send(c, { t: 'hello', protocol: PROTOCOL_VERSION, serverVersion, panes: store.getPanes(), ...(hosts ? { hosts } : {}), ...(features.length ? { features } : {}) });
     if (files) send(c, files.snapshot());
   }
 
@@ -542,6 +569,7 @@ export function attachWebSocket(server: Server, deps: ServerDeps, opts: WebSocke
     const msg = parsed.msg;
     if (msg.t === 'ping') return send(c, { t: 'pong' });
     if (msg.t === 'files') return void handleFiles(c, msg.id, msg.req);
+    if (msg.t === 'devices') return handleDevices(c, msg.id, msg.req);
     if (msg.t === 'filesOffer') return acceptOffer(c, msg.name);
     if (msg.t === 'filesResult') return onResult(c, msg);
     if (msg.t === 'subscribe') {
@@ -590,7 +618,7 @@ export function attachWebSocket(server: Server, deps: ServerDeps, opts: WebSocke
   // ----- sessions (P3): logout or idle expiry closes that session's sockets -----
   /** Stops tracking a client that closed or signed out, and anything held back for it. */
   function forget(c: Client): void {
-    clients.delete(c);
+    if (clients.delete(c)) devices?.closed(c);
     c.gone.abort();
     store.removeClient(c.id);
     c.held.clear();
@@ -627,6 +655,7 @@ export function attachWebSocket(server: Server, deps: ServerDeps, opts: WebSocke
     close() {
       clearInterval(sweep);
       offSessionEnd();
+      offDevices?.();
       server.off('upgrade', onUpgrade);
       store.off('panes', onPanes);
       store.off('screen', onScreen);

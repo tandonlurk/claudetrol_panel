@@ -13,8 +13,9 @@
 //   tunnel.ts  (A2) startTunnel(port: number): Promise<{ url: string; stop(): void }>
 import type { EventEmitter } from 'node:events';
 import type {
-  ClaudeAlert, ClaudeMode, ClaudeState, Cursor, HostInfo, Key, PaneEventKind, PaneId, PaneInfo, PaneKind, SettableMode,
+  ClaudeAlert, ClaudeMode, ClaudeState, Cursor, DeviceType, HostInfo, Key, PaneEventKind, PaneId, PaneInfo, PaneKind, SettableMode,
 } from '@claudetrol/shared';
+import type { DevicesService } from './devices';
 import type { FilesService } from './files/service';
 import type { HostPolicy } from './hosts';
 
@@ -215,13 +216,35 @@ export interface LoginCode {
   expiresAt: number;
 }
 
+/** What a session was signed in from (P19). */
+export interface DeviceLabel { name: string; type: DeviceType; browser?: string }
+
+/** A live session, for the list of devices (P19). */
+export interface AuthSession extends DeviceLabel {
+  /** The id used everywhere else in the server. */
+  id: string;
+  /** Random and unrelated to `id` and the cookie: the only one that leaves the server. */
+  publicId: string;
+  signedInAt: number;
+  lastSeen: number;
+}
+
+export interface LoginOptions {
+  /** Default: an unknown browser. */
+  device?: DeviceLabel;
+  /** The sign-in request's Cookie header: the session it holds on this Host is replaced by the new one. */
+  replaces?: string | undefined;
+}
+
 export interface Auth {
   /** Constant-time compare. */
   checkToken(candidate: string): boolean;
-  /** Mint a random one-time login code for `/auth?code=` (P3). Only the newest few stay valid. */
+  /** Mint a random one-time login code for `/auth?code=` (P3). Only the newest eight stay valid. */
   issueCode(): LoginCode;
   /** Consume a login code: true at most once per issued code, and only before it expires. */
   redeemCode(candidate: string): boolean;
+  /** Make an unused code worthless (P19). */
+  revokeCode(code: string): void;
   /**
    * True when cookie `ct_auth` names a live session (F6). A session bound to a Host only counts on that Host
    * (a request without a Host doesn't match it), and one signed in on a loopback Host needs its `key` too
@@ -247,7 +270,15 @@ export interface Auth {
    * Start a new session: its Set-Cookie value and, on a loopback Host, the key that goes with it (F18). Only a
    * digest of the key is kept.
    */
-  login(secure: boolean, host?: string): { cookie: string; key?: string };
+  login(secure: boolean, host?: string, opts?: LoginOptions): { cookie: string; key?: string };
+  /** The live sessions, newest sign-in first, without those that a newer sign-in of the same browser replaced. */
+  sessions(): AuthSession[];
+  /** End the session with this public id. False if there is none. */
+  endPublic(publicId: string): boolean;
+  /** End every session bound to this hostname: a dead tunnel's can't be used again. */
+  endOnHost(hostname: string): void;
+  /** Called after a session starts or ends. Returns an unsubscribe. */
+  onSessionsChange(listener: () => void): () => void;
   /**
    * login() for a caller with no use for the key (on a loopback Host the session is then good for cookie-only
    * requests alone): the Set-Cookie value. secure=true when the request came over https
@@ -289,6 +320,8 @@ export interface ServerDeps {
   memesDir?: string;
   /** P16. Absent when file sharing is off. */
   files?: FilesService;
+  /** P19. Absent in tests that don't need it. */
+  devices?: DevicesService;
 }
 
 export type { ClaudeMode, ClaudeState, Key, PaneId, PaneInfo, PaneKind, SettableMode };

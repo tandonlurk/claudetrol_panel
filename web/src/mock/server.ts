@@ -1,13 +1,14 @@
 // The mock Claudetrol server: implements docs/PROTOCOL.md over in-memory "sockets" so the app can't
 // tell it from the real one. No DOM: timers and callbacks only (drive it from node with tsx).
 import {
-  FEATURE_FILES, KEYS, MAX_HISTORY_LINES, MAX_INPUT_BYTES, PROTOCOL_VERSION, SETTABLE_MODES,
+  FEATURE_DEVICES, FEATURE_FILES, KEYS, MAX_HISTORY_LINES, MAX_INPUT_BYTES, PROTOCOL_VERSION, SETTABLE_MODES,
   type AckMsg, type ClaudeAlertKind, type ClientMsg, type Key, type PaneEventKind, type PaneId, type PaneInfo,
-  type ServerMsg, type SessionInfo, type SettableMode,
+  type ServerMsg, type SessionInfo, type SettableMode, type TunnelState,
 } from '@claudetrol/shared';
 import type { LogoutResult, SessionResult } from '../data/transport';
 import { rand } from './ansi';
 import { ClaudeSim } from './claude';
+import { MockDevices } from './devices';
 import { MockFiles } from './files';
 import { LEDGER_TASKS, PANEL_TASKS } from './content';
 import { ShellSim } from './shell';
@@ -83,7 +84,7 @@ export function parseClientMessage(raw: string): ParseResult {
     if (!isPaneList(m.preview)) return { ok: false, error: 'preview must be an array of pane ids' };
     return { ok: true, msg: { t, live: [...new Set(m.live)], preview: [...new Set(m.preview)] } };
   }
-  if (t === 'files' && typeof m.id === 'string') return { ok: true, msg: m as unknown as ClientMsg };
+  if ((t === 'files' || t === 'devices') && typeof m.id === 'string') return { ok: true, msg: m as unknown as ClientMsg };
   if (t !== 'input' && t !== 'keys' && t !== 'setMode' && t !== 'history') {
     return { ok: false, error: typeof t === 'string' ? `unknown message type: ${t.slice(0, 32)}` : 'missing message type' };
   }
@@ -125,6 +126,12 @@ export interface MockServerOptions {
   full?: boolean;
   /** File sharing is off (`&nofiles=1`). */
   nofiles?: boolean;
+  /** tmux has no session (`&nopanes=1`). */
+  nopanes?: boolean;
+  /** Where the tunnel starts out (`&tunnel=starting`). Default up. */
+  tunnel?: TunnelState;
+  /** Nothing else is signed in yet, as on a first run (`&alone=1`). */
+  alone?: boolean;
 }
 
 export class MockServer {
@@ -145,8 +152,10 @@ export class MockServer {
   private historyKeep?: number;
   private disposed = false;
   readonly files: MockFiles | undefined;
+  readonly devices: MockDevices;
 
   constructor(opts: MockServerOptions = {}) {
+    this.devices = new MockDevices((msg) => this.broadcast(msg), opts.tunnel ?? 'up', opts.alone === true);
     if (!opts.nofiles) this.files = new MockFiles((msg) => this.broadcast(msg), (ms, fn) => this.later(ms, fn), opts.full === true);
     const host = (pane: PaneId) => ({
       clock: this.clock,
@@ -193,7 +202,7 @@ export class MockServer {
         }, host('%5')),
       );
     }
-    for (const sim of sims) {
+    for (const sim of opts.nopanes ? [] : sims) {
       this.recs.set(sim.id, { sim, seq: 0, key: '', lines: [] });
       this.order.push(sim.id);
     }
@@ -315,7 +324,7 @@ export class MockServer {
     const c = new MockConn(peer);
     this.conns.add(c);
     this.refresh();
-    this.send(c, { t: 'hello', protocol: PROTOCOL_VERSION, serverVersion: MOCK_SERVER_VERSION, panes: this.panes, ...(this.files ? { features: [FEATURE_FILES] } : {}) });
+    this.send(c, { t: 'hello', protocol: PROTOCOL_VERSION, serverVersion: MOCK_SERVER_VERSION, panes: this.panes, features: [...(this.files ? [FEATURE_FILES] : []), FEATURE_DEVICES] });
     if (this.files) this.send(c, this.files.snapshot());
     return c;
   }
@@ -342,6 +351,10 @@ export class MockServer {
         if (!this.files) return this.send(c, { t: 'filesReply', id: msg.id, ok: false, code: 'off', error: 'file sharing is off' });
         this.send(c, { t: 'filesReply', id: msg.id, ...this.files.handle(msg.req) });
       });
+      return;
+    }
+    if (msg.t === 'devices') {
+      this.later(rand(40, 160), () => this.send(c, { t: 'devicesReply', id: msg.id, ...this.devices.handle(msg.req) }));
       return;
     }
     if (msg.t === 'filesOffer' || msg.t === 'filesResult') return;

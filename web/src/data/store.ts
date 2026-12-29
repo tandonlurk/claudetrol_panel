@@ -1,12 +1,12 @@
 // The client store: connection state machine, wire message handling and commands.
 // Semantics follow docs/PROTOCOL.md. Kept free of React so it can be driven from a node script.
 import {
-  FEATURE_FILES, MAX_HISTORY_LINES, MAX_INPUT_BYTES, PROTOCOL_VERSION,
-  type ClientMsg, type EventMsg, type FilesRequest, type HostInfo, type Key, type PaneId, type PaneInfo, type ServerMsg, type SettableMode,
+  FEATURE_DEVICES, FEATURE_FILES, MAX_HISTORY_LINES, MAX_INPUT_BYTES, PROTOCOL_VERSION,
+  type ClientMsg, type DeviceList, type DevicesRequest, type EventMsg, type FilesRequest, type HostInfo, type Key, type PaneId, type PaneInfo, type ServerMsg, type SettableMode,
 } from '@claudetrol/shared';
 import { FilesFailure } from '../contracts';
 import type {
-  AckEntry, CommandType, ConnState, FilesState, PaneHistory, PaneScreen, Sent, Store, StoreState,
+  AckEntry, CommandType, ConnState, DevicesState, FilesState, PaneHistory, PaneScreen, Sent, Store, StoreState,
 } from '../contracts';
 import { cleanPane, showBidi, stripBidi } from '../lib/bidi';
 import { defaultTransport, SOCKET_OPEN, type LogoutResult, type SocketLike, type Transport } from './transport';
@@ -33,6 +33,8 @@ const HISTORY_WAIT_MS = 120_000;
 /** Longer than the server's own limit for asking another Mac, so its answer says what went wrong. */
 const FILES_TIMEOUT_MS = 45_000;
 const NO_FILES: FilesState = { on: false, transfers: [], requests: [] };
+const NO_DEVICES: DevicesState = { on: false };
+const DEVICES_TIMEOUT_MS = 15_000;
 const MAX_ACKS = 100;
 const BACKOFF_MS = [500, 1000, 2000, 4000, 8000, 10_000];
 /** conn.lastMessageAt is refreshed at most this often (the exact value drives the watchdog). */
@@ -84,6 +86,7 @@ export function createStore(): StoreImpl {
     panes: [],
     hosts: [],
     files: NO_FILES,
+    devices: NO_DEVICES,
     screens: {},
     history: {},
     acks: {},
@@ -116,7 +119,8 @@ export function createStore(): StoreImpl {
   let sentSub: { live: PaneId[]; preview: PaneId[] } | null = null;
 
   const pending = new Map<string, { resolve: (e: AckEntry) => void; timer: Timer }>();
-  const filesPending = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: Timer }>();
+  /** Requests answered by a `filesReply` or `devicesReply`. */
+  const asked = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: Timer }>();
   let ackOrder: string[] = [];
   let idCounter = 0;
   const idPrefix = Math.random().toString(36).slice(2, 8);
@@ -246,7 +250,7 @@ export function createStore(): StoreImpl {
   function forgetSession(patch: Partial<ConnState>): void {
     lastSeq = new Map();
     sentSub = null;
-    setState({ ...state, conn: connWith(patch), panes: [], hosts: [], files: NO_FILES, screens: {}, history: {} });
+    setState({ ...state, conn: connWith(patch), panes: [], hosts: [], files: NO_FILES, devices: NO_DEVICES, screens: {}, history: {} });
   }
 
   /** P3, 401: signed out. No more automatic checks; the user scans a new code or taps "Check again". */
@@ -311,8 +315,8 @@ export function createStore(): StoreImpl {
       try { ws.close(); } catch { /* already closed */ }
     }
     for (const id of [...pending.keys()]) settle(id, false, 'disconnected');
-    for (const [id, p] of [...filesPending]) {
-      filesPending.delete(id);
+    for (const [id, p] of [...asked]) {
+      asked.delete(id);
       clearTimeout(p.timer);
       p.reject(new FilesFailure('offline', 'connection lost'));
     }
@@ -433,15 +437,12 @@ export function createStore(): StoreImpl {
         console.warn('[claudetrol] server error:', msg.message);
         return;
       case 'pong': return;
-      case 'filesReply': {
-        const p = filesPending.get(msg.id);
-        if (!p) return;
-        filesPending.delete(msg.id);
-        clearTimeout(p.timer);
-        if (msg.ok) p.resolve(msg.result);
-        else p.reject(new FilesFailure(msg.code ?? 'failed', stripBidi(String(msg.error ?? 'failed'))));
-        return;
-      }
+      case 'filesReply':
+        return answered(msg.id, msg.ok, msg.result, () => new FilesFailure(msg.code ?? 'failed', stripBidi(String(msg.error ?? 'failed'))));
+      case 'devicesReply':
+        return answered(msg.id, msg.ok, msg.result, () => new Error(stripBidi(String(msg.error ?? 'failed'))));
+      case 'deviceList':
+        return setDevices(msg);
       case 'transfers':
         if (!Array.isArray(msg.transfers) || !Array.isArray(msg.requests)) return;
         setState({
@@ -461,6 +462,21 @@ export function createStore(): StoreImpl {
     }
   }
 
+  function setDevices(list: DeviceList): void {
+    if (!Array.isArray(list.devices)) return;
+    const { devices, tunnel, tunnelHost } = list;
+    setState({ ...state, devices: { on: true, list: { devices, tunnel, ...(tunnelHost ? { tunnelHost } : {}) } } });
+  }
+
+  function answered(id: string, ok: boolean, result: unknown, error: () => Error): void {
+    const p = asked.get(id);
+    if (!p) return;
+    asked.delete(id);
+    clearTimeout(p.timer);
+    if (ok) p.resolve(result);
+    else p.reject(error());
+  }
+
   function onHello(protocol: number, serverVersion: string, panes: PaneInfo[], hosts?: unknown, features?: unknown): void {
     const ws = sock;
     if (!ws) return;
@@ -474,8 +490,12 @@ export function createStore(): StoreImpl {
     const conn = connWith({
       status: 'open', attempt: 0, retryAt: undefined, serverVersion, error, lastMessageAt: Date.now(),
     });
-    const on = Array.isArray(features) && features.includes(FEATURE_FILES);
-    setState(withPanes({ ...state, conn, files: on ? { ...state.files, on } : NO_FILES }, Array.isArray(panes) ? panes : [], hosts));
+    const has = (f: string): boolean => Array.isArray(features) && features.includes(f);
+    setState(withPanes({
+      ...state, conn,
+      files: has(FEATURE_FILES) ? { ...state.files, on: true } : NO_FILES,
+      devices: has(FEATURE_DEVICES) ? { ...state.devices, on: true } : NO_DEVICES,
+    }, Array.isArray(panes) ? panes : [], hosts));
     if (first) startLiveness(ws);
     sentSub = null;
     flushSubscription();
@@ -579,6 +599,19 @@ export function createStore(): StoreImpl {
     }, ms);
   }
 
+  /** Sends a request that is answered by a reply with its result, not by an ack. */
+  function ask<T>(build: (id: string) => ClientMsg, ms: number, fail: (why: string) => Error): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const id = `${idPrefix}-${(++idCounter).toString(36)}`;
+      if (!sendRaw(build(id))) return reject(fail('not connected'));
+      const timer = setTimeout(() => {
+        asked.delete(id);
+        reject(fail('no answer'));
+      }, ms);
+      asked.set(id, { resolve: resolve as (v: unknown) => void, reject, timer });
+    });
+  }
+
   function command(
     type: CommandType, pane: PaneId, build: (id: string) => ClientMsg,
     extra: Partial<AckEntry> = {}, preError?: string,
@@ -645,15 +678,13 @@ export function createStore(): StoreImpl {
     },
 
     files<T>(req: FilesRequest): Promise<T> {
-      return new Promise<T>((resolve, reject) => {
-        const id = `${idPrefix}-${(++idCounter).toString(36)}`;
-        if (!sendRaw({ t: 'files', id, req })) return reject(new FilesFailure('offline', 'not connected'));
-        const timer = setTimeout(() => {
-          filesPending.delete(id);
-          reject(new FilesFailure('offline', 'no answer'));
-        }, FILES_TIMEOUT_MS);
-        filesPending.set(id, { resolve: resolve as (v: unknown) => void, reject, timer });
-      });
+      return ask<T>((id) => ({ t: 'files', id, req }), FILES_TIMEOUT_MS, (why) => new FilesFailure('offline', why));
+    },
+
+    async devices<T>(req: DevicesRequest): Promise<T> {
+      const result = await ask<T>((id) => ({ t: 'devices', id, req }), DEVICES_TIMEOUT_MS, (why) => new Error(why));
+      if (req.op === 'list') setDevices(result as DeviceList);
+      return result;
     },
 
     reconnectNow,
