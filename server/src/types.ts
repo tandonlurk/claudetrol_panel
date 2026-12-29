@@ -18,6 +18,7 @@ import type {
 import type { DevicesService } from './devices';
 import type { FilesService } from './files/service';
 import type { HostPolicy } from './hosts';
+import type { LinkService } from './link/types';
 
 // ---------- tmux (A1) ----------
 
@@ -154,7 +155,7 @@ export interface PaneStore extends EventEmitter {
   applyHook(ev: HookEvent): void;
   hasPane(pane: PaneId): boolean;
   /** P15. Present only with peers: the Macs behind the pane list. Sent with every `panes` message. */
-  getHosts?(): HostInfo[];
+  getHosts?(): HostInfo[] | undefined;
   // events: 'panes' (PaneInfo[]), 'screen' (ScreenSnapshot), 'event' (PaneEvent)
 }
 
@@ -227,9 +228,13 @@ export interface AuthSession extends DeviceLabel {
   publicId: string;
   signedInAt: number;
   lastSeen: number;
+  /** P20: another Mac's server, signed in over this link (its id in peers.json). */
+  link?: string;
 }
 
 export interface LoginOptions {
+  /** P20: see AuthSession.link. Ends the link's earlier sessions. */
+  link?: string;
   /** Default: an unknown browser. */
   device?: DeviceLabel;
   /** The sign-in request's Cookie header: the session it holds on this Host is replaced by the new one. */
@@ -292,6 +297,8 @@ export interface Auth {
   logout(cookieHeader: string | undefined, host?: string, key?: string): string | undefined;
   /** Called with the id of every session that ends by logout, idle expiry or lifetime. Returns an unsubscribe. */
   onSessionEnd(listener: (id: string) => void): () => void;
+  /** P20: the name of the linked Mac this session belongs to, also while it's being replaced. Undefined for a person's. */
+  linkedAs(id: string): string | undefined;
   /**
    * Rate-limit key for the client: cf-connecting-ip when the TCP peer is loopback (cloudflared), else the
    * socket address. IPv6 is grouped by /64.
@@ -320,6 +327,8 @@ export interface ServerDeps {
   memesDir?: string;
   /** P16. Absent when file sharing is off. */
   files?: FilesService;
+  /** P20: linked Macs sign in and say where they are. Absent in tests that don't need it. */
+  links?: LinkService;
   /** P19. Absent in tests that don't need it. */
   devices?: DevicesService;
 }

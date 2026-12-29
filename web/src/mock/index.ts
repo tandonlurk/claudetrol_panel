@@ -10,6 +10,8 @@
  *
  * `&nopanes=1`: tmux has no session. `&alone=1`: only this browser is signed in, as on a first run.
  * `&tunnel=starting` (or `retrying`, `off`): no code to scan yet (P19).
+ * `&mac=1`: another Mac is in the panel (`&macoffline=1`: but can't be reached). `&viewer=1`: another Mac shows this one's
+ * panes. `&nobody=1`: "Add a Mac" never finds one; otherwise it does after 2.5 s (P20).
  *
  * `&full=1`: the other Mac has almost no room for files; `&nofiles=1`: file sharing is off (P16).
  *
@@ -27,6 +29,9 @@
  *   __ctMock.join(name = 'iPhone', type = 'phone')  someone scans the code on the Devices screen (P19)
  *   __ctMock.tunnel(state)             'up' | 'starting' | 'retrying' | 'off'
  *   __ctMock.codeExpiry(ms)            how long the next codes last
+ *   __ctMock.pairIncoming(mac = 'studio')  another Mac asks to add this one (P20)
+ *   __ctMock.pairFail(error?)          adding a Mac fails
+ *   __ctMock.pairBlocked()             macOS keeps this Mac from looking around the network
  *   __ctMock.truncateHistory(keep = 0) history replies keep only the newest `keep` lines, as too long; false = whole
  *   __ctMock.speed(factor)             scenario speed (2 = twice as fast); protocol timing is unchanged
  *   __ctMock.pause() / resume()        freeze the scenario (input still works)
@@ -58,6 +63,9 @@ export interface MockHandle {
   join(name?: string, type?: DeviceType): void;
   tunnel(state: TunnelState): void;
   codeExpiry(ms: number): void;
+  pairIncoming(mac?: string): void;
+  pairFail(error?: string): void;
+  pairBlocked(): void;
   truncateHistory(keep?: number | false): void;
   speed(factor: number): void;
   pause(): void;
@@ -79,8 +87,11 @@ export function installMock(): MockHandle {
   const flag = (name: string): boolean => params.get(name) === '1';
   const tunnel = (['starting', 'retrying', 'off'] as const).find((s) => s === params.get('tunnel'));
   const server = new MockServer({
-    six: flag('six'), five: flag('five'), full: flag('full'), nofiles: flag('nofiles'), nopanes: flag('nopanes'), alone: flag('alone'),
-    ...(tunnel ? { tunnel } : {}),
+    six: flag('six'), five: flag('five'), full: flag('full'), nofiles: flag('nofiles'), nopanes: flag('nopanes'),
+    devices: {
+      alone: flag('alone'), viewer: flag('viewer'), nobody: flag('nobody'), ...(tunnel ? { tunnel } : {}),
+      ...(flag('macoffline') ? { mac: 'offline' } : flag('mac') ? { mac: 'online' } : {}),
+    },
   });
   // P3 states from the URL, set before the store's first session check.
   if (params.get('signedOut') === '1') server.setUnauthorized(true);
@@ -105,6 +116,9 @@ export function installMock(): MockHandle {
     join: (name, type) => server.devices.join(name, type),
     tunnel: (state) => server.devices.setTunnel(state),
     codeExpiry: (ms) => server.devices.setExpiry(ms),
+    pairIncoming: (mac) => server.devices.pairIncoming(mac),
+    pairFail: (error) => server.devices.pairFail(error),
+    pairBlocked: () => server.devices.pairBlocked(),
     truncateHistory: (keep = 0) => server.truncateHistory(keep),
     speed: (factor) => server.speed(factor),
     pause: () => server.pause(),

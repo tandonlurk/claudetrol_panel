@@ -1,5 +1,5 @@
-// A peer (P15): another Mac running its own Claudetrol server. This server signs in to it with its token, opens
-// its /ws like a phone would, and mirrors its panes and screens. Actions go back over the same socket.
+// A peer (P15): another Mac running its own Claudetrol server. This server signs in to it with its token, or over
+// the link made by adding it in the app (P20), opens its /ws like a phone would, and mirrors its panes and screens. Actions go back over the same socket.
 import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { WebSocket, type RawData } from 'ws';
@@ -13,6 +13,8 @@ import type { PeerConfig } from './config';
 import { WS_KEY_PREFIX, WS_PROTOCOL } from './request';
 import { describeError, FilesError } from './files/errors';
 import { cleanText } from './files/localsend/protocol';
+import { CLOCK_ERROR } from './link/messages';
+import type { LinkService } from './link/types';
 import { capSaved, parseHostRequest } from './files/parse';
 import { capScreen } from './poller';
 import type { Capture, PaneId, ScreenSnapshot, SetModeResult } from './types';
@@ -59,13 +61,17 @@ export interface PeerLink extends EventEmitter {
   /** Answers the peer's own file requests, if peers.json says `share` for it. `self`: this Mac's name. */
   serveFiles(self: string, handler: (req: HostRequest) => Promise<unknown>): void;
   start(): void;
+  /** Connects now, with a freshly read config: its address changed. Does nothing after stop(). */
+  reconnect(): void;
   stop(): void;
-  // events: 'panes' (), 'screen' (ScreenSnapshot), 'event' ({pane, kind, message?, at}), 'status' ()
+  // events, 'panes' and 'transfers' only when they changed: 'panes' (), 'transfers' (), 'screen' (ScreenSnapshot), 'event' ({pane, kind, message?, at}), 'status' ()
 }
 
 export interface PeerLinkOptions {
   /** Re-read at every connection attempt, so editing peers.json (a new address) needs no restart. */
   config: () => PeerConfig | undefined;
+  /** Signs in to a Mac that was added in the app, whose entry has a link id and key instead of a token (P20). */
+  signIn?: LinkService['signIn'];
   /** Test hook: how long to wait before retrying. */
   retryMs?: (attempt: number) => number;
   log?: (msg: string) => void;
@@ -87,6 +93,21 @@ function describe(err: unknown): string {
   if (code === 'EHOSTUNREACH' || code === 'ENETUNREACH') return 'unreachable';
   if (code === 'ETIMEDOUT' || (err instanceof Error && err.name === 'TimeoutError')) return 'timed out';
   return err instanceof Error ? err.message.slice(0, 120) : String(err).slice(0, 120);
+}
+
+// A Mac added in the app is reached through its tunnel, and nobody set up its address by hand: what to do about a
+// failure is another matter there, and it's shown in the app.
+const MOVED = 'Its address changed while you were apart. Put both Macs on the same network once.';
+const UNLINKED = 'It no longer has this Mac on its list. Add it again.';
+
+function describeLinked(err: unknown, refused: boolean): string {
+  const e = err as { code?: string; name?: string; cause?: { code?: string }; message?: string };
+  const code = e?.cause?.code ?? e?.code;
+  if (e?.message === CLOCK_ERROR) return CLOCK_ERROR;
+  if (refused) return /^too many/i.test(e?.message ?? '') ? 'It’s getting too many sign-in attempts. Trying again in a minute.' : UNLINKED;
+  if (code === 'EAI_AGAIN' || code === 'ENETUNREACH' || code === 'ENETDOWN') return 'This Mac can’t reach the internet.';
+  if (code === 'ETIMEDOUT' || e?.name === 'TimeoutError' || e?.name === 'AbortError') return 'It didn’t answer in time.';
+  return MOVED; // no such host, nobody there, Cloudflare's 502 or 530, or someone who can't prove to be that Mac
 }
 
 // Everything the peer sends is data (F60): each object is rebuilt field by field, so a wrong type or a deeply
@@ -185,6 +206,7 @@ export function createPeerLink(opts: PeerLinkOptions): PeerLink {
   let stopped = false;
   let state: { status: PeerStatus; error?: string } = { status: 'connecting' };
   let panes: PaneInfo[] = [];
+  let panesJson = '[]';
   const screens = new Map<PaneId, ScreenSnapshot>();
   const seqs = new Map<PaneId, number>();
   let interest = { live: [] as PaneId[], preview: [] as PaneId[] };
@@ -194,10 +216,13 @@ export function createPeerLink(opts: PeerLinkOptions): PeerLink {
   let pingTimer: NodeJS.Timeout | undefined;
   let lastSeen = 0;
   let abort: AbortController | undefined;
+  /** The latest connect(). One that reconnect() overtook stops after its sign-in. */
+  let run = 0;
   const pending = new Map<string, Pending>();
   // ----- files (P16) -----
   let features: string[] = [];
   let transfers: TransfersMsg | undefined;
+  let transfersJson = '';
   let serve: { self: string; handler: (req: HostRequest) => Promise<unknown> } | undefined;
   let serving = 0;
   const filesPending = new Map<string, { resolve(v: unknown): void; reject(e: Error): void; timer: NodeJS.Timeout }>();
@@ -259,6 +284,7 @@ export function createPeerLink(opts: PeerLinkOptions): PeerLink {
       p.reject(new FilesError('offline', why));
     }
     transfers = undefined;
+    transfersJson = '';
   }
 
   function schedule(ms: number): void {
@@ -283,11 +309,15 @@ export function createPeerLink(opts: PeerLinkOptions): PeerLink {
    * forward, two servers on one Mac), it also wants the key in the Location header (F18); older peers send none.
    */
   async function signIn(cfg: PeerConfig): Promise<{ cookie: string; key?: string }> {
-    abort = new AbortController();
-    const t = setTimeout(() => abort?.abort(), AUTH_TIMEOUT_MS);
+    const ctl = abort = new AbortController();
+    const t = setTimeout(() => ctl.abort(new DOMException('timed out', 'TimeoutError')), AUTH_TIMEOUT_MS);
     try {
-      const res = await fetch(`${cfg.url}/auth?token=${encodeURIComponent(cfg.token)}`, {
-        redirect: 'manual', signal: abort.signal,
+      if (cfg.id !== undefined && cfg.key !== undefined) {
+        if (!opts.signIn) throw new Error('linked Macs are not supported here');
+        return await opts.signIn({ id: cfg.id, key: cfg.key, url: cfg.url }, ctl.signal);
+      }
+      const res = await fetch(`${cfg.url}/auth?token=${encodeURIComponent(cfg.token ?? '')}`, {
+        redirect: 'manual', signal: ctl.signal,
       });
       if (res.status === 429) throw Object.assign(new Error('too many attempts, backing off'), { refused: true });
       if (res.status === 421) throw new Error('refused our Host header (use the Mac\'s .local name or IP, and --host 0.0.0.0)');
@@ -304,15 +334,19 @@ export function createPeerLink(opts: PeerLinkOptions): PeerLink {
 
   async function connect(): Promise<void> {
     if (stopped) return;
+    const mine = ++run;
     const cfg = opts.config();
     if (!cfg) return dropped('removed from peers.json');
+    const why = (err: unknown, refused = false): string => (cfg.key !== undefined ? describeLinked(err, refused) : describe(err));
     let session: { cookie: string; key?: string };
     try {
       session = await signIn(cfg);
     } catch (err) {
-      return dropped(describe(err), (err as { refused?: boolean }).refused === true);
+      const refused = (err as { refused?: boolean } | undefined)?.refused === true;
+      if (mine === run) dropped(why(err, refused), refused);
+      return;
     }
-    if (stopped) return;
+    if (stopped || mine !== run) return;
     const url = new URL(cfg.url);
     // Protocols only with a key: a peer that sends none need not know them.
     const protocols = session.key ? [WS_PROTOCOL, `${WS_KEY_PREFIX}${session.key}`] : [];
@@ -356,10 +390,11 @@ export function createPeerLink(opts: PeerLinkOptions): PeerLink {
       }
     });
     sock.on('unexpected-response', (_req, res) => {
-      closeOnce(res.statusCode === 401 ? 'session refused' : `upgrade answered ${res.statusCode}`, res.statusCode === 401 || res.statusCode === 429);
+      const gateway = cfg.key !== undefined && res.statusCode !== undefined && res.statusCode >= 500; // Cloudflare, with nobody behind it
+      closeOnce(res.statusCode === 401 ? 'session refused' : gateway ? MOVED : `upgrade answered ${res.statusCode}`, res.statusCode === 401 || res.statusCode === 429);
       res.resume();
     });
-    sock.on('error', (err) => closeOnce(describe(err)));
+    sock.on('error', (err) => closeOnce(why(err)));
     sock.on('close', (code) => closeOnce(code === 4401 ? 'signed out by the peer' : 'connection closed'));
   }
 
@@ -369,8 +404,22 @@ export function createPeerLink(opts: PeerLinkOptions): PeerLink {
     return true;
   }
 
-  function keepListedScreens(): void {
+  /**
+   * False if the list is the same as before. Two Macs that list each other pass on every change they're told about:
+   * passing on what isn't one would never end.
+   */
+  function setPanes(v: unknown): boolean {
+    const next = cleanPeerPanes(v);
+    const json = JSON.stringify(next);
+    if (json === panesJson) return false;
+    panes = next;
+    panesJson = json;
     for (const id of [...screens.keys()]) if (!panes.some((p) => p.id === id)) screens.delete(id);
+    return true;
+  }
+
+  function offerFiles(): void {
+    if (state.status === 'online' && features.includes(FEATURE_FILES) && shares()) sendRaw({ t: 'filesOffer', name: serve!.self });
   }
 
   function sendInterest(): void {
@@ -381,19 +430,16 @@ export function createPeerLink(opts: PeerLinkOptions): PeerLink {
     switch (msg.t) {
       case 'hello': {
         attempt = 0;
-        panes = cleanPeerPanes(msg.panes);
+        const changed = setPanes(msg.panes);
         features = Array.isArray(msg.features) ? msg.features.filter((f) => typeof f === 'string').slice(0, 32) : [];
-        keepListedScreens();
         setStatus('online');
-        if (features.includes(FEATURE_FILES) && shares()) sendRaw({ t: 'filesOffer', name: serve!.self });
+        offerFiles();
         sendInterest();
-        ee.emit('panes');
+        if (changed) ee.emit('panes');
         return;
       }
       case 'panes':
-        panes = cleanPeerPanes(msg.panes);
-        keepListedScreens();
-        ee.emit('panes');
+        if (setPanes(msg.panes)) ee.emit('panes');
         return;
       case 'screen': {
         if (typeof msg.pane !== 'string' || !PEER_PANE_RE.test(msg.pane) || !Array.isArray(msg.lines)) return;
@@ -442,14 +488,19 @@ export function createPeerLink(opts: PeerLinkOptions): PeerLink {
         else p.reject(remoteError(msg.code, msg.error));
         return;
       }
-      case 'transfers':
+      case 'transfers': {
         if (typeof msg.self !== 'string' || !Array.isArray(msg.transfers) || !Array.isArray(msg.requests)) return;
-        transfers = {
+        const next: TransfersMsg = {
           t: 'transfers', self: msg.self.slice(0, 200),
           transfers: each(msg.transfers, cleanTransfer), requests: each(msg.requests, cleanRequest),
         };
+        const json = JSON.stringify(next);
+        if (json === transfersJson) return;
+        transfers = next;
+        transfersJson = json;
         ee.emit('transfers');
         return;
+      }
       case 'filesCall':
         if (typeof msg.id === 'string') void answerCall(msg.id, msg.req);
         return;
@@ -522,9 +573,25 @@ export function createPeerLink(opts: PeerLinkOptions): PeerLink {
     hasFiles: () => features.includes(FEATURE_FILES),
     files,
     transfers: () => transfers,
-    serveFiles(self: string, handler: (req: HostRequest) => Promise<unknown>) { serve = { self, handler }; },
+    serveFiles(self: string, handler: (req: HostRequest) => Promise<unknown>) {
+      serve = { self, handler };
+      offerFiles();
+    },
     start() {
       stopped = false;
+      void connect();
+    },
+    reconnect() {
+      if (stopped) return;
+      attempt = 0;
+      clearTimeout(retryTimer);
+      clearInterval(pingTimer);
+      abort?.abort();
+      const old = ws;
+      ws = undefined; // first, so that its close isn't taken for a lost connection
+      old?.terminate();
+      failAll(`${name} is not connected`);
+      setStatus('connecting');
       void connect();
     },
     stop() {

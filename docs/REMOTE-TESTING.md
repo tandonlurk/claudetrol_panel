@@ -9,7 +9,7 @@
 - [ ] Stop the old server (`Ctrl-C` in its window), then `caffeinate -is npm run tunnel`. See the note on a lingering tunnel under [File sharing](#file-sharing).
 - [ ] If you use the hooks, `npm run hooks:install`: Claude Code runs the installed copy of the script.
 - [ ] Scan the new QR code and tap **Sign in**.
-- [ ] Update any other Mac you list as a peer too.
+- [ ] Update your other Macs too.
 
 ## Before you start (at the Mac)
 - [ ] Plugged in, lid open. `pgrep -lf caffeinate` shows a running hold.
@@ -37,6 +37,16 @@
 - [ ] On the phone: Devices → **Connect a phone or tablet**. Scan that code with the iPad and tap **Sign in**. It is listed as an iPad, not a Mac.
 - [ ] Remove the iPad from the phone: it shows "Signed out" at once. Sign it in again.
 - [ ] Portrait and landscape: the pane view shows more than one pane when there's room.
+
+## Two Macs
+- [ ] `npm run panel` on both, same Wi-Fi. Open **Devices → Add a Mac** on both: each lists the other. If not, check the Local Network permission.
+- [ ] Pick one. The six digits match on both screens. **It matches** on one, **Allow** on the other: its panes appear, without a restart.
+- [ ] Open one of its panes and send `echo hello`.
+- [ ] Try once with **Don't allow**, and once letting it run out: nothing is added, and both screens say why.
+- [ ] Put one Mac on the phone's hotspot. Its panes come back by themselves.
+- [ ] Restart Claudetrol on that Mac: its panes come back within a minute, at the new address.
+- [ ] Restart it on both while they're apart: the panel says to put them on the same network. Do that: they reconnect without pairing.
+- [ ] Remove it on one side: it's gone from the other too.
 
 ## Recovery
 - [ ] At the Mac, `pkill -f 'cloudflared tunnel'` (this stops every cloudflared tunnel on the Mac). The server should restart it and print a new QR code. The setup page says that it's trying again, then shows the new code by itself.

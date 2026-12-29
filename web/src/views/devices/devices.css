@@ -101,3 +101,27 @@
   .dv-invite { flex-direction: row; gap: 26px; align-items: center; }
   .dv-qr { flex: 0 0 280px; margin: 0; }
 }
+
+/* Add a Mac (P20) */
+.dv-lists > .dv-btn { align-self: stretch; }
+.dv-pair { display: flex; flex-direction: column; gap: 12px; scroll-margin: 12px; }
+.dv-card.dv-pair .dv-text { margin: 0; }
+.dv-pair strong { color: var(--text); }
+.dv-pair .ctl-spinner--sm { margin-right: 8px; vertical-align: -1px; }
+.dv-h2--ok { color: var(--ok); }
+.dv-h2--err { color: var(--err); }
+.dv-code {
+  margin: 4px 0;
+  font-family: var(--font-mono);
+  font-size: clamp(38px, 12vw, 48px);
+  font-weight: 600;
+  line-height: 1.1;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.dv-pair-row { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; }
+.dv-found { background: var(--bg); }
+.dv-left { font-variant-numeric: tabular-nums; }
+.dv-help { padding: 12px 14px; border-radius: 12px; background: var(--bg-elev-2); color: var(--text-dim); font-size: 14px; }
+.dv-help p { color: var(--text); }
+.dv-help ul { margin: 6px 0 0; padding-left: 1.2em; list-style: disc; display: flex; flex-direction: column; gap: 6px; }

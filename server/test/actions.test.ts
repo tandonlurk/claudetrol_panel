@@ -441,7 +441,7 @@ describe('history that its client left (F20)', () => {
     const t = hangingTmux();
     const asked: unknown[] = [];
     const peer = { name: 'air', history: async (...a: unknown[]) => { asked.push(a); return { lines: [], truncated: true }; } };
-    const actions = createCompositeActions(make(t.tmux).actions, [peer as unknown as PeerLink]);
+    const actions = createCompositeActions(make(t.tmux).actions, (name) => (name === 'air' ? peer as unknown as PeerLink : undefined));
     const gone = new AbortController();
     const local = actions.history('%1', 100, gone.signal).catch((e: Error) => e.message);
     await expect(actions.history('air:%1', 10, gone.signal)).resolves.toEqual({ lines: [], truncated: true });

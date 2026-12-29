@@ -16,13 +16,20 @@ export function splitPaneId(id: PaneId): { host: string; pane: PaneId } | undefi
 }
 
 export interface CompositeStore extends PaneStore {
-  /** The Macs behind the pane list, this one first. */
-  getHosts(): HostInfo[];
+  /** The Macs behind the pane list, this one first. Undefined with no peers: clients then see an ordinary server. */
+  getHosts(): HostInfo[] | undefined;
+  peer(name: string): PeerLink | undefined;
+  /** Lists a Mac's panes from now on (P20), and starts its link if the store is running. Replaces one of that name. */
+  addPeer(peer: PeerLink): void;
+  /** Stops the link and drops its panes. */
+  removePeer(name: string): void;
 }
 
 export function createCompositeStore(opts: { local: PaneStore; localName: string; peers: PeerLink[] }): CompositeStore {
   const { local, localName } = opts;
-  const peers = new Map(opts.peers.map((p) => [p.name, p]));
+  const peers = new Map<string, PeerLink>();
+  const unlisten = new Map<string, () => void>();
+  let running = false;
   const ee = new EventEmitter() as CompositeStore;
   const clients = new Map<string, { live: PaneId[]; preview: PaneId[] }>();
 
@@ -53,24 +60,59 @@ export function createCompositeStore(opts: { local: PaneStore; localName: string
   local.on('panes', emitPanes);
   local.on('screen', (s: ScreenSnapshot) => ee.emit('screen', s));
   local.on('event', (e) => ee.emit('event', e));
-  for (const peer of peers.values()) {
+
+  function add(peer: PeerLink): void {
+    const onScreen = (s: ScreenSnapshot): void => { ee.emit('screen', { ...s, pane: tag(peer.name, s.pane) }); };
+    const onEvent = (e: { pane: PaneId }): void => { ee.emit('event', { ...e, pane: tag(peer.name, e.pane) }); };
     peer.on('panes', emitPanes);
     peer.on('status', emitPanes); // the pane list is the same, but `hosts` isn't
-    peer.on('screen', (s: ScreenSnapshot) => ee.emit('screen', { ...s, pane: tag(peer.name, s.pane) }));
-    peer.on('event', (e: { pane: PaneId }) => ee.emit('event', { ...e, pane: tag(peer.name, e.pane) }));
+    peer.on('screen', onScreen);
+    peer.on('event', onEvent);
+    peers.set(peer.name, peer);
+    unlisten.set(peer.name, () => {
+      peer.off('panes', emitPanes);
+      peer.off('status', emitPanes);
+      peer.off('screen', onScreen);
+      peer.off('event', onEvent);
+    });
   }
+  /** True if there was one. */
+  function remove(name: string): boolean {
+    const peer = peers.get(name);
+    if (!peer) return false;
+    unlisten.get(name)!(); // before stop(), which has nothing to tell anyone any more
+    unlisten.delete(name);
+    peers.delete(name);
+    peer.stop();
+    return true;
+  }
+  for (const peer of opts.peers) add(peer);
 
   Object.assign(ee, {
+    peer: (name: string) => peers.get(name),
+    addPeer(peer: PeerLink) {
+      remove(peer.name);
+      add(peer);
+      pushInterest(); // a phone may be looking at one of its panes already
+      if (running) peer.start();
+      emitPanes();
+    },
+    removePeer(name: string) {
+      if (remove(name)) emitPanes();
+    },
     async start() {
+      running = true;
       for (const peer of peers.values()) peer.start(); // they connect in the background; a down peer never delays startup
       await local.start();
     },
     stop() {
+      running = false;
       for (const peer of peers.values()) peer.stop();
       local.stop();
     },
     getPanes: panes,
-    getHosts(): HostInfo[] {
+    getHosts(): HostInfo[] | undefined {
+      if (!peers.size) return undefined;
       return [
         { name: localName, local: true, status: 'online' },
         ...[...peers.values()].map((p): HostInfo => {
@@ -110,13 +152,13 @@ export function createCompositeStore(opts: { local: PaneStore; localName: string
   return ee;
 }
 
-export function createCompositeActions(local: Actions, peers: PeerLink[]): Actions {
-  const byName = new Map(peers.map((p) => [p.name, p]));
+/** `lookup`: the composite store's `peer`, so that both know the same Macs. */
+export function createCompositeActions(local: Actions, lookup: (name: string) => PeerLink | undefined): Actions {
   /** The peer and its own id for a remote pane; undefined for a local one. */
   function route(id: PaneId): { peer: PeerLink; pane: PaneId } | undefined {
     const r = splitPaneId(id);
     if (!r) return undefined;
-    const peer = byName.get(r.host);
+    const peer = lookup(r.host);
     if (!peer) throw new Error('unknown host');
     return { peer, pane: r.pane };
   }

@@ -464,8 +464,25 @@ export function createStore(): StoreImpl {
 
   function setDevices(list: DeviceList): void {
     if (!Array.isArray(list.devices)) return;
-    const { devices, tunnel, tunnelHost } = list;
-    setState({ ...state, devices: { on: true, list: { devices, tunnel, ...(tunnelHost ? { tunnelHost } : {}) } } });
+    const { devices, tunnel, tunnelHost, macs, viewers, pair } = list;
+    setState({
+      ...state,
+      devices: {
+        on: true,
+        list: {
+          devices, tunnel, ...(tunnelHost ? { tunnelHost } : {}),
+          // P20. Other Macs chose these names.
+          ...(Array.isArray(macs) ? { macs: macs.map((m) => ({ ...m, ...(m.error ? { error: stripBidi(m.error) } : {}) })) } : {}),
+          ...(Array.isArray(viewers) ? { viewers: viewers.map((v) => ({ ...v, name: showBidi(v.name) })) } : {}),
+          ...(pair && Array.isArray(pair.found) ? {
+            pair: {
+              ...pair, found: pair.found.map((f) => ({ ...f, name: showBidi(f.name) })),
+              ...(pair.mac ? { mac: showBidi(pair.mac) } : {}), ...(pair.error ? { error: stripBidi(pair.error) } : {}),
+            },
+          } : {}),
+        },
+      },
+    });
   }
 
   function answered(id: string, ok: boolean, result: unknown, error: () => Error): void {

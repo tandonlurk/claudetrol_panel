@@ -3,12 +3,12 @@
 import {
   FEATURE_DEVICES, FEATURE_FILES, KEYS, MAX_HISTORY_LINES, MAX_INPUT_BYTES, PROTOCOL_VERSION, SETTABLE_MODES,
   type AckMsg, type ClaudeAlertKind, type ClientMsg, type Key, type PaneEventKind, type PaneId, type PaneInfo,
-  type ServerMsg, type SessionInfo, type SettableMode, type TunnelState,
+  type ServerMsg, type SessionInfo, type SettableMode,
 } from '@claudetrol/shared';
 import type { LogoutResult, SessionResult } from '../data/transport';
 import { rand } from './ansi';
 import { ClaudeSim } from './claude';
-import { MockDevices } from './devices';
+import { MockDevices, type MockDevicesOptions } from './devices';
 import { MockFiles } from './files';
 import { LEDGER_TASKS, PANEL_TASKS } from './content';
 import { ShellSim } from './shell';
@@ -128,10 +128,8 @@ export interface MockServerOptions {
   nofiles?: boolean;
   /** tmux has no session (`&nopanes=1`). */
   nopanes?: boolean;
-  /** Where the tunnel starts out (`&tunnel=starting`). Default up. */
-  tunnel?: TunnelState;
-  /** Nothing else is signed in yet, as on a first run (`&alone=1`). */
-  alone?: boolean;
+  /** Signed-in devices, the tunnel and other Macs (P19, P20). */
+  devices?: MockDevicesOptions;
 }
 
 export class MockServer {
@@ -155,7 +153,7 @@ export class MockServer {
   readonly devices: MockDevices;
 
   constructor(opts: MockServerOptions = {}) {
-    this.devices = new MockDevices((msg) => this.broadcast(msg), opts.tunnel ?? 'up', opts.alone === true);
+    this.devices = new MockDevices((msg) => this.broadcast(msg), (ms, fn) => this.later(ms, fn), opts.devices);
     if (!opts.nofiles) this.files = new MockFiles((msg) => this.broadcast(msg), (ms, fn) => this.later(ms, fn), opts.full === true);
     const host = (pane: PaneId) => ({
       clock: this.clock,

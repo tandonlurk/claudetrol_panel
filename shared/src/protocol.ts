@@ -352,6 +352,41 @@ export interface DeviceList {
   tunnel: TunnelState;
   /** The tunnel's hostname while it's up. It changes with every restart, and older links stop working. */
   tunnelHost?: string;
+  /** P20: the other Macs whose panes are in this panel. Absent from a server that can't add Macs. */
+  macs?: LinkedMac[];
+  /** P20: Macs that show this Mac's panes in their panel. */
+  viewers?: ViewingMac[];
+  /** P20: "Add a Mac" is open, on this Mac as a whole: every signed-in device sees the same. */
+  pair?: PairState;
+}
+export interface LinkedMac {
+  /** Also the prefix of its pane ids. */
+  name: string;
+  status: HostInfo['status'];
+  /** Why it isn't online: a sentence for the user. */
+  error?: string;
+}
+export interface ViewingMac { id: string; name: string; online: boolean }
+export interface PairState {
+  /**
+   * `looking` for Macs. `connecting` to the one picked. `compare`: both screens show `code`, and this one waits for
+   * its person. `waiting`: they said yes here, and the other Mac hasn't answered. Then `done` or `failed`.
+   */
+  step: 'looking' | 'connecting' | 'compare' | 'waiting' | 'done' | 'failed';
+  /** Macs with "Add a Mac" open, while looking. */
+  found: { id: string; name: string }[];
+  /** `adding`: this Mac will show the other's panes. `added`: the other Mac asked for ours. */
+  role?: 'adding' | 'added';
+  /** The other Mac's name, once there is one. */
+  mac?: string;
+  /** Six digits. */
+  code?: string;
+  /** `failed`: a sentence for the user. */
+  error?: string;
+  /** Nothing can be sent on the network: usually macOS's Local Network permission. */
+  blocked?: boolean;
+  /** Ms until it closes by itself. */
+  closesIn: number;
 }
 /** A sign-in link for one more device. Works once. */
 export interface Invite {
@@ -364,7 +399,13 @@ export interface Invite {
 export type DevicesRequest =
   | { op: 'list' }                       // -> DeviceList, and a DeviceListMsg on every change from then on
   | { op: 'invite' }                     // -> Invite. Fails unless the tunnel is up
-  | { op: 'signOut'; device: string };   // -> {}. Its sockets close with 4401
+  | { op: 'signOut'; device: string }    // -> {}. Its sockets close with 4401
+  // P20. Each answers {}; what happens next arrives as DeviceListMsg.
+  | { op: 'pair'; act: 'open' | 'close' | 'cancel' }
+  | { op: 'pair'; act: 'confirm'; code: string } // the code on the screen when they tapped
+  | { op: 'pairAdd'; mac: string }       // an id from `found`
+  | { op: 'removeMac'; name: string }    // one of `macs`
+  | { op: 'removeViewer'; id: string };  // one of `viewers`
 /** The answer comes as a DevicesReplyMsg with the same id. */
 export interface DevicesMsg { t: 'devices'; id: string; req: DevicesRequest }
 export interface DevicesReplyMsg { t: 'devicesReply'; id: string; ok: boolean; result?: unknown; error?: string }
